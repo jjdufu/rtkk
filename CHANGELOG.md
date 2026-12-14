@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/jjdufu/rtkk/compare/v1.0.0...v1.1.0) (2026-12-14)
+
+
+### Features
+
+* **platform:** liquid-glass WebUI overhaul, full config import/export, and offline rolling certificate renewal ([f687fe6](https://github.com/jjdufu/rtkk/commit/f687fe6e90674b675634672140afaf0779133eef))
+
 ## [1.0.0](https://github.com/jjdufu/rtkk/compare/v0.0.7...v1.0.0) (2026-12-14)
 
 
