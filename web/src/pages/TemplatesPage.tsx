@@ -123,7 +123,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
 
   if (!activeClusterId) {
     return (
-      <div className="max-w-6xl">
+      <div className="w-full min-w-0">
         <StateView
           loading={false}
           error={null}
@@ -139,7 +139,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
   }
 
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4 w-full min-w-0">
       <div className="park-card p-3.5 flex flex-wrap items-end justify-between gap-3">
         <div className="w-full sm:w-72">
           <Select

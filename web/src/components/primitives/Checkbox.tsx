@@ -22,28 +22,27 @@ export function Checkbox({ checked, onChange, label, ariaLabel, disabled = false
         onChange(details.checked === true);
       }}
       className={`inline-flex items-center gap-2 select-none ${
-        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+        disabled ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
       }`}
     >
       <ArkCheckbox.Control
         aria-label={ariaLabel ?? label}
-        className="w-4 h-4 inline-flex items-center justify-center border shrink-0 transition-colors"
+        className="w-3.5 h-3.5 rounded-[4px] inline-flex items-center justify-center border shrink-0 transition-colors"
         style={{
-          borderRadius: "4px",
-          backgroundColor: isActive ? "var(--accent)" : "var(--bg)",
-          borderColor: isActive ? "var(--accent)" : "var(--border)",
-          color: isActive ? "var(--accent-fg)" : "var(--text)",
+          backgroundColor: isActive ? "var(--accent)" : "var(--control-bg)",
+          borderColor: isActive ? "var(--accent)" : "var(--input)",
+          color: "#ffffff",
         }}
       >
         <ArkCheckbox.Indicator>
-          <Check size={12} strokeWidth={3} />
+          <Check size={10} strokeWidth={3} />
         </ArkCheckbox.Indicator>
         <ArkCheckbox.Indicator indeterminate>
-          <Minus size={12} strokeWidth={3} />
+          <Minus size={10} strokeWidth={3} />
         </ArkCheckbox.Indicator>
       </ArkCheckbox.Control>
       {label ? (
-        <ArkCheckbox.Label className="text-[13px]" style={{ color: "var(--text)" }}>
+        <ArkCheckbox.Label className="text-xs" style={{ color: "var(--text)" }}>
           {label}
         </ArkCheckbox.Label>
       ) : null}

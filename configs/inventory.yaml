@@ -32,7 +32,9 @@ vars:
     layer_concurrency: 4
     http_timeout_secs: 600
   pki_dir: "./pki"
-  # Certificate validity period (99y default; "8760h" / "1y" / "10y" / "365d" also supported)
+  # CA root certificate validity period (99y default; "10y" / "30y" / "867240h" also supported)
+  ca_cert_validity: "867240h"
+  # Leaf certificate validity period (99y default; "8760h" / "1y" / "3y" / "10y" / "365d" also supported)
   cert_validity: "867240h"
   kube_version: "v1.37.2"
   etcd_version: "v3.7.4"

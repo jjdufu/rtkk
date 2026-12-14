@@ -7,7 +7,7 @@
     out_cert: "/etc/kubernetes/pki/cilium/ca.crt"
     is_ca: true
     state: "ifnotpresent"
-    date: '{{ default "867240h" .cert_validity }}'
+    date: '{{ default (default "867240h" .cert_validity) .ca_cert_validity }}'
 - name: Generate Hubble server TLS certificate and key
   gen_cert:
     cn: "*.default.hubble-grpc.cilium.io"

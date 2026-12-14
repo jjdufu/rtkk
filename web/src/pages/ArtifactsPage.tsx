@@ -382,7 +382,7 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
   const selectedImageArray = Array.from(selectedImages);
 
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4 w-full min-w-0">
       <div
         className="park-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
         data-testid="shared-downloads-banner"

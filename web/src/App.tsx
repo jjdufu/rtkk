@@ -173,7 +173,10 @@ function RouterRoot() {
             onConsumeInitialHardenTags={() => setPendingHardenTags([])}
           />
         ) : (
-          <PkiPage />
+          <PkiPage
+            onNavigate={(p) => navigate(p)}
+            onSelectJob={(jobId) => setSelectedJobId(jobId)}
+          />
         )}
       </AppShell>
     </ActiveClusterProvider>

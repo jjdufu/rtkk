@@ -469,7 +469,7 @@
         out_cert: "/etc/ssl/etcd/ssl/ca.pem"
         is_ca: true
         state: "ifnotpresent"
-        date: '{{ default "867240h" .cert_validity }}'
+        date: '{{ default (default "867240h" .cert_validity) .ca_cert_validity }}'
       run_once: true
     - name: Generate API server Etcd client certificate
       gen_cert:

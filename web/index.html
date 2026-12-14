@@ -8,18 +8,31 @@
     <script>
       (function () {
         try {
-          var raw = window.localStorage.getItem("rtkk.theme.v1");
-          if (!raw) return;
-          var parsed = JSON.parse(raw);
-          if (parsed && (parsed.mode === "dark" || parsed.mode === "light")) {
-            if (parsed.mode === "dark") {
-              document.documentElement.setAttribute("data-theme", "dark");
-            } else {
-              document.documentElement.removeAttribute("data-theme");
+          var mode = window.localStorage.getItem("rtkk-theme");
+          if (mode !== "light" && mode !== "dark" && mode !== "auto") {
+            var legacyRaw = window.localStorage.getItem("rtkk.theme.v1");
+            if (legacyRaw) {
+              var parsed = JSON.parse(legacyRaw);
+              if (parsed && (parsed.mode === "dark" || parsed.mode === "light")) {
+                mode = parsed.mode;
+              }
             }
           }
-          if (parsed && typeof parsed.radius === "string") {
-            document.documentElement.style.setProperty("--radius-md", parsed.radius);
+          if (mode !== "light" && mode !== "dark") {
+            mode = "auto";
+          }
+          var isDark =
+            mode === "dark" ||
+            (mode === "auto" &&
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          if (isDark) {
+            root.setAttribute("data-theme", "dark");
+            root.style.colorScheme = "dark";
+          } else {
+            root.removeAttribute("data-theme");
+            root.style.colorScheme = "light";
           }
         } catch (_err) {
           /* ignore storage failure in restricted contexts */

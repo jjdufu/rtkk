@@ -1,0 +1,361 @@
+- name: Stage 0a - Etcd Quorum Check, CA Validity Guard, Backup and Leader Detection
+  hosts: etcd
+  tasks:
+    - name: Verify Etcd CA certificate and private key are present and valid before renewal
+      shell: |
+        set -eu
+        test -s /etc/ssl/etcd/ssl/ca.pem
+        test -s /etc/ssl/etcd/ssl/ca.key
+        openssl x509 -in /etc/ssl/etcd/ssl/ca.pem -checkend 86400 -noout
+      run_once: true
+      changed_when: "false"
+      tags: ["etcd"]
+    - name: Verify Etcd cluster endpoint health before certificate renewal
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      run_once: true
+      changed_when: "false"
+      tags: ["etcd"]
+    - name: Fetch Etcd CA certificate and key into encrypted PKI store
+      fetch:
+        src: "/etc/ssl/etcd/ssl/ca.pem"
+        dest: '{{ default "./pki" .pki_dir }}/etcd/ca.pem'
+      run_once: true
+      tags: ["etcd"]
+    - name: Fetch Etcd CA private key into encrypted PKI store
+      fetch:
+        src: "/etc/ssl/etcd/ssl/ca.key"
+        dest: '{{ default "./pki" .pki_dir }}/etcd/ca.key'
+      run_once: true
+      tags: ["etcd"]
+    - name: Backup current Etcd server certificate before renewal
+      fetch:
+        src: "/etc/ssl/etcd/ssl/etcd.pem"
+        dest: "backup://nodes/{{ .ip }}/pki/etcd-pre-renew.pem"
+      tags: ["etcd"]
+    - name: Detect current Etcd leader IP for Follower-first certificate renewal
+      shell: |
+        set -eu
+        etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint status -w fields | awk '
+          /"Endpoint"/ { ep=$3; gsub(/"/, "", ep) }
+          /"IsLeader"/ && /true/ {
+            sub(/^https?:\/\//, "", ep)
+            sub(/:[0-9]+$/, "", ep)
+            print ep
+            exit
+          }
+        '
+      run_once: true
+      register: etcd_leader_ip
+      set_global: true
+      changed_when: "false"
+      tags: ["etcd"]
+
+- name: Stage 0b - Control-Plane CA Validity Guard, Backup and VIP Holder Detection
+  hosts: kube_control_plane
+  tasks:
+    - name: Verify Kubernetes CA certificates are present and valid before renewal
+      shell: |
+        set -eu
+        test -s /etc/kubernetes/pki/ca.crt
+        test -s /etc/kubernetes/pki/ca.key
+        openssl x509 -in /etc/kubernetes/pki/ca.crt -checkend 86400 -noout
+        if [ -s /etc/kubernetes/pki/front-proxy-ca.crt ]; then
+          openssl x509 -in /etc/kubernetes/pki/front-proxy-ca.crt -checkend 86400 -noout
+        fi
+      changed_when: "false"
+      tags: ["k8s"]
+    - name: Backup current admin.conf kubeconfig before certificate renewal
+      fetch:
+        src: "/etc/kubernetes/admin.conf"
+        dest: "backup://nodes/{{ .ip }}/kubeconfig/admin-pre-renew.conf"
+      tags: ["k8s"]
+    - name: Probe which control-plane node currently holds the cluster VIP
+      shell: |
+        set -eu
+        vip='{{ regexReplaceAll ":[0-9]+$" (default "" .control_plane_endpoint) "" }}'
+        if [ -n "$vip" ] && ip -o addr show | grep -Fq " ${vip}/"; then
+          printf '%s' '{{ .inventory_hostname }}'
+        fi
+      register: vip_probe_local
+      changed_when: "false"
+      tags: ["k8s"]
+    - name: Broadcast VIP holder hostname globally for non-VIP-first renewal
+      shell: |
+        {{- range $h := .groups.kube_control_plane -}}
+        {{- $hv := index $.hostvars $h -}}
+        {{- if and $hv $hv.vip_probe_local (not (empty $hv.vip_probe_local.stdout)) -}}
+        printf '%s' '{{ $hv.vip_probe_local.stdout }}'
+        {{- end -}}
+        {{- end -}}
+      run_once: true
+      register: vip_holder
+      set_global: true
+      changed_when: "false"
+      tags: ["k8s"]
+
+- name: Stage 1a - Renew Shared API Server Etcd Client Leaf Certificate
+  hosts: etcd
+  tasks:
+    - name: Re-issue kube-apiserver Etcd client certificate with existing Etcd CA
+      gen_cert:
+        cn: "kube-apiserver-etcd-client"
+        out_key: "/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem"
+        out_cert: "/etc/ssl/etcd/ssl/apiserver-etcd-client.pem"
+        root_key: "/etc/ssl/etcd/ssl/ca.key"
+        root_cert: "/etc/ssl/etcd/ssl/ca.pem"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+      run_once: true
+      tags: ["etcd"]
+    - name: Fetch renewed API server Etcd client certificate to PKI store
+      fetch:
+        src: "/etc/ssl/etcd/ssl/apiserver-etcd-client.pem"
+        dest: '{{ default "./pki" .pki_dir }}/etcd/apiserver-etcd-client.pem'
+      run_once: true
+      tags: ["etcd"]
+    - name: Fetch renewed API server Etcd client key to PKI store
+      fetch:
+        src: "/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem"
+        dest: '{{ default "./pki" .pki_dir }}/etcd/apiserver-etcd-client-key.pem'
+      run_once: true
+      tags: ["etcd"]
+
+- name: Stage 1b - Distribute Renewed API Server Etcd Client Certificate to Control Plane
+  hosts: kube_control_plane
+  tasks:
+    - name: Ensure control-plane Etcd SSL directory exists
+      shell: "install -d -m 0755 /etc/ssl/etcd/ssl"
+      tags: ["etcd"]
+    - name: Distribute renewed API server Etcd client certificate
+      copy:
+        src: '{{ default "./pki" .pki_dir }}/etcd/apiserver-etcd-client.pem'
+        dest: "/etc/ssl/etcd/ssl/apiserver-etcd-client.pem"
+        mode: "0644"
+      tags: ["etcd"]
+    - name: Distribute renewed API server Etcd client key
+      copy:
+        src: '{{ default "./pki" .pki_dir }}/etcd/apiserver-etcd-client-key.pem'
+        dest: "/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem"
+        mode: "0600"
+      tags: ["etcd"]
+
+- name: Stage 1c - Rolling Etcd Leaf Certificate Renewal (Followers First, serial 1)
+  hosts: etcd
+  serial: 1
+  tasks:
+    - name: Re-issue Etcd server TLS leaf certificate on Follower
+      gen_cert:
+        cn: "{{ .inventory_hostname }}"
+        out_key: "/etc/ssl/etcd/ssl/etcd-key.pem"
+        out_cert: "/etc/ssl/etcd/ssl/etcd.pem"
+        root_key: "/etc/ssl/etcd/ssl/ca.key"
+        root_cert: "/etc/ssl/etcd/ssl/ca.pem"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+        sans:
+          - "127.0.0.1"
+          - "localhost"
+          - "{{ .inventory_hostname }}"
+          - "{{ .ip }}"
+      when: 'or (not .etcd_leader_ip) (ne .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Re-issue Etcd peer TLS leaf certificate on Follower
+      gen_cert:
+        cn: "{{ .inventory_hostname }}"
+        out_key: "/etc/ssl/etcd/ssl/peer-key.pem"
+        out_cert: "/etc/ssl/etcd/ssl/peer.pem"
+        root_key: "/etc/ssl/etcd/ssl/ca.key"
+        root_cert: "/etc/ssl/etcd/ssl/ca.pem"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+        sans:
+          - "127.0.0.1"
+          - "localhost"
+          - "{{ .inventory_hostname }}"
+          - "{{ .ip }}"
+      when: 'or (not .etcd_leader_ip) (ne .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Restart Etcd Follower to load renewed leaf certificates
+      systemd:
+        name: etcd
+        state: restarted
+      when: 'or (not .etcd_leader_ip) (ne .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Wait for Etcd cluster health gate after Follower renewal
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      retries: 30
+      delay: 3
+      when: 'or (not .etcd_leader_ip) (ne .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+
+- name: Stage 1d - Rolling Etcd Leaf Certificate Renewal (Leader Last, serial 1)
+  hosts: etcd
+  serial: 1
+  tasks:
+    - name: Re-issue Etcd server TLS leaf certificate on Leader
+      gen_cert:
+        cn: "{{ .inventory_hostname }}"
+        out_key: "/etc/ssl/etcd/ssl/etcd-key.pem"
+        out_cert: "/etc/ssl/etcd/ssl/etcd.pem"
+        root_key: "/etc/ssl/etcd/ssl/ca.key"
+        root_cert: "/etc/ssl/etcd/ssl/ca.pem"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+        sans:
+          - "127.0.0.1"
+          - "localhost"
+          - "{{ .inventory_hostname }}"
+          - "{{ .ip }}"
+      when: 'and .etcd_leader_ip (eq .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Re-issue Etcd peer TLS leaf certificate on Leader
+      gen_cert:
+        cn: "{{ .inventory_hostname }}"
+        out_key: "/etc/ssl/etcd/ssl/peer-key.pem"
+        out_cert: "/etc/ssl/etcd/ssl/peer.pem"
+        root_key: "/etc/ssl/etcd/ssl/ca.key"
+        root_cert: "/etc/ssl/etcd/ssl/ca.pem"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+        sans:
+          - "127.0.0.1"
+          - "localhost"
+          - "{{ .inventory_hostname }}"
+          - "{{ .ip }}"
+      when: 'and .etcd_leader_ip (eq .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Restart Etcd Leader to load renewed leaf certificates
+      systemd:
+        name: etcd
+        state: restarted
+      when: 'and .etcd_leader_ip (eq .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Wait for Etcd cluster health gate after Leader renewal
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      retries: 30
+      delay: 3
+      when: 'and .etcd_leader_ip (eq .ip .etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+
+- name: Stage 2a - Rolling K8s Control-Plane Leaf Certificate Renewal (Non-VIP First, serial 1)
+  hosts: kube_control_plane
+  serial: 1
+  tasks:
+    - name: Render kubeadm-config.yaml with target certificate validity on Non-VIP node
+      template:
+        src: "templates/kubeadm-config.yaml.gtmpl"
+        dest: "/etc/kubernetes/kubeadm-config.yaml"
+        mode: "0600"
+      when: 'or (not .vip_holder) (empty .vip_holder.stdout) (ne .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Renew all Kubernetes control-plane leaf certificates on Non-VIP node
+      shell: |
+        set -eu
+        kubeadm certs renew all --config /etc/kubernetes/kubeadm-config.yaml
+        for comp in kube-apiserver kube-controller-manager kube-scheduler; do
+          cid="$(crictl --runtime-endpoint unix:///var/run/containerd/containerd.sock ps -q --name "^${comp}$" 2>/dev/null || true)"
+          if [ -n "$cid" ]; then
+            crictl --runtime-endpoint unix:///var/run/containerd/containerd.sock stop "$cid" >/dev/null 2>&1 || true
+          fi
+        done
+      when: 'or (not .vip_holder) (empty .vip_holder.stdout) (ne .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Wait for local kube-apiserver readyz health gate on Non-VIP node
+      shell: "curl -ksSf --max-time 3 https://127.0.0.1:6443/readyz | grep -qx ok"
+      retries: 40
+      delay: 3
+      when: 'or (not .vip_holder) (empty .vip_holder.stdout) (ne .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Sync refreshed admin.conf to root kubeconfig on Non-VIP node
+      shell: |
+        set -eu
+        install -d -m 0700 /root/.kube
+        install -m 0600 /etc/kubernetes/admin.conf /root/.kube/config
+      when: 'or (not .vip_holder) (empty .vip_holder.stdout) (ne .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+
+- name: Stage 2b - Rolling K8s Control-Plane Leaf Certificate Renewal (VIP Holder Last, serial 1)
+  hosts: kube_control_plane
+  serial: 1
+  tasks:
+    - name: Render kubeadm-config.yaml with target certificate validity on VIP holder
+      template:
+        src: "templates/kubeadm-config.yaml.gtmpl"
+        dest: "/etc/kubernetes/kubeadm-config.yaml"
+        mode: "0600"
+      when: 'and .vip_holder (not (empty .vip_holder.stdout)) (eq .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Renew all Kubernetes control-plane leaf certificates on VIP holder
+      shell: |
+        set -eu
+        kubeadm certs renew all --config /etc/kubernetes/kubeadm-config.yaml
+        for comp in kube-apiserver kube-controller-manager kube-scheduler; do
+          cid="$(crictl --runtime-endpoint unix:///var/run/containerd/containerd.sock ps -q --name "^${comp}$" 2>/dev/null || true)"
+          if [ -n "$cid" ]; then
+            crictl --runtime-endpoint unix:///var/run/containerd/containerd.sock stop "$cid" >/dev/null 2>&1 || true
+          fi
+        done
+      when: 'and .vip_holder (not (empty .vip_holder.stdout)) (eq .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Wait for local kube-apiserver readyz health gate on VIP holder
+      shell: "curl -ksSf --max-time 3 https://127.0.0.1:6443/readyz | grep -qx ok"
+      retries: 40
+      delay: 3
+      when: 'and .vip_holder (not (empty .vip_holder.stdout)) (eq .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+    - name: Sync refreshed admin.conf to root kubeconfig on VIP holder
+      shell: |
+        set -eu
+        install -d -m 0700 /root/.kube
+        install -m 0600 /etc/kubernetes/admin.conf /root/.kube/config
+      when: 'and .vip_holder (not (empty .vip_holder.stdout)) (eq .inventory_hostname .vip_holder.stdout)'
+      tags: ["k8s"]
+
+- name: Stage 2c - Persist Refreshed admin.conf Kubeconfig to Encrypted SQLite Backups
+  hosts: kube_control_plane
+  tasks:
+    - name: Persist refreshed admin.conf into encrypted SQLite cluster backups
+      fetch:
+        src: "/etc/kubernetes/admin.conf"
+        dest: "backup://nodes/{{ .ip }}/kubeconfig/admin.conf"
+      when: 'eq .inventory_hostname .first_control_plane'
+      tags: ["k8s"]
+
+- name: Stage 3 - Renew Cilium Hubble Server TLS Leaf Certificate
+  hosts: kube_control_plane
+  tasks:
+    - name: Verify Cilium CA exists before renewing Hubble TLS leaf certificate
+      shell: |
+        set -eu
+        test -s /etc/kubernetes/pki/cilium/ca.crt
+        test -s /etc/kubernetes/pki/cilium/ca.key
+        openssl x509 -in /etc/kubernetes/pki/cilium/ca.crt -checkend 86400 -noout
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      changed_when: "false"
+      tags: ["cilium"]
+    - name: Re-issue Hubble server TLS leaf certificate with existing Cilium CA
+      gen_cert:
+        cn: "*.default.hubble-grpc.cilium.io"
+        out_key: "/etc/kubernetes/pki/cilium/hubble-server.key"
+        out_cert: "/etc/kubernetes/pki/cilium/hubble-server.crt"
+        root_key: "/etc/kubernetes/pki/cilium/ca.key"
+        root_cert: "/etc/kubernetes/pki/cilium/ca.crt"
+        state: "always"
+        date: '{{ default "867240h" .cert_validity }}'
+        sans:
+          - "*.default.hubble-grpc.cilium.io"
+          - "*.kube-system.hubble-grpc.cilium.io"
+          - "127.0.0.1"
+          - "localhost"
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      tags: ["cilium"]
+    - name: Update Kubernetes Hubble TLS secret and trigger rolling reload
+      shell: |
+        set -eu
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system create secret tls hubble-server-certs \
+          --cert=/etc/kubernetes/pki/cilium/hubble-server.crt \
+          --key=/etc/kubernetes/pki/cilium/hubble-server.key \
+          --dry-run=client -o yaml | kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f -
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout restart deploy/hubble-relay >/dev/null 2>&1 || true
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      tags: ["cilium"]

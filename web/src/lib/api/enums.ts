@@ -58,6 +58,7 @@ export type PlaybookName =
   | "harden"
   | "scale-add"
   | "scale-remove"
+  | "renew-certs"
   | "cleanup"
   | "download";
 

@@ -93,15 +93,8 @@ export function DataTable<T>({
 
   if (rows.length === 0) {
     return (
-      <div
-        className="py-10 px-4 text-center border"
-        style={{
-          backgroundColor: "var(--surface)",
-          borderColor: "var(--border)",
-          borderRadius: "var(--radius-md)",
-        }}
-      >
-        <p className="text-[13px] font-medium mb-3" style={{ color: "var(--text-muted)" }}>
+      <div className="park-card py-12 px-4 text-center space-y-3">
+        <p className="text-xs m-0" style={{ color: "var(--text-muted)" }}>
           {emptyText}
         </p>
         {emptyAction ? <div className="inline-flex">{emptyAction}</div> : null}
@@ -110,25 +103,18 @@ export function DataTable<T>({
   }
 
   return (
-    <div
-      className="w-full overflow-x-auto border"
-      style={{
-        backgroundColor: "var(--bg)",
-        borderColor: "var(--border)",
-        borderRadius: "var(--radius-md)",
-      }}
-    >
-      <table className="w-full border-collapse text-left text-[13px]">
+    <div className="w-full overflow-x-auto">
+      <table className="w-full border-separate border-spacing-0 text-left text-xs">
         <thead>
-          <tr
-            className="border-b"
-            style={{
-              backgroundColor: "var(--surface)",
-              borderColor: "var(--border)",
-            }}
-          >
+          <tr style={{ color: "var(--text-muted)" }}>
             {selection ? (
-              <th className="w-10 px-3 py-2.5">
+              <th
+                className="w-10 h-9 px-3 text-center font-medium border-b rounded-l-lg"
+                style={{
+                  backgroundColor: "var(--table-thead-bg)",
+                  borderColor: "var(--border-subtle)",
+                }}
+              >
                 <Checkbox
                   checked={headerCheckState}
                   disabled={selectableVisibleKeys.length === 0}
@@ -137,36 +123,52 @@ export function DataTable<T>({
                 />
               </th>
             ) : null}
-            {columns.map((col) => (
-              <th
-                key={col.key}
-                className={`px-3 py-2.5 text-xs font-semibold whitespace-nowrap ${
-                  col.align === "right" ? "text-right" : "text-left"
-                } ${col.widthClass ?? ""}`}
-                style={{ color: "var(--text-muted)" }}
-              >
-                {col.header}
-              </th>
-            ))}
+            {columns.map((col, idx) => {
+              const isFirst = !selection && idx === 0;
+              const isLast = idx === columns.length - 1;
+              return (
+                <th
+                  key={col.key}
+                  className={`h-9 px-3 text-xs font-medium whitespace-nowrap select-none border-b ${
+                    col.align === "right" ? "text-right pr-4" : "text-left"
+                  } ${isFirst ? "rounded-l-lg" : ""} ${isLast ? "rounded-r-lg" : ""} ${
+                    col.widthClass ?? ""
+                  }`}
+                  style={{
+                    backgroundColor: "var(--table-thead-bg)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  {col.header}
+                </th>
+              );
+            })}
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
+          {rows.map((row, rowIdx) => {
             const rowKey = getRowKey(row);
             const rowSelected = selection ? selection.selectedKeys.has(rowKey) : false;
             const rowSelectable =
               selection && selection.isRowSelectable ? selection.isRowSelectable(row) : true;
+            const isLastRow = rowIdx === rows.length - 1;
+            const cellBorderStyle = isLastRow
+              ? undefined
+              : { borderBottom: "1px solid var(--border-subtle)" };
             return (
               <tr
                 key={rowKey}
-                className="border-b last:border-b-0 transition-colors"
+                className="rtkk-table-row transition-colors"
                 style={{
-                  borderColor: "var(--border)",
-                  backgroundColor: rowSelected ? "var(--surface)" : "transparent",
+                  backgroundColor: rowSelected ? "var(--xblue-soft)" : "transparent",
                 }}
               >
                 {selection ? (
-                  <td className="w-10 px-3 py-2.5 align-middle">
+                  <td
+                    className="w-10 px-3 py-3 text-center align-middle"
+                    style={cellBorderStyle}
+                  >
                     <Checkbox
                       checked={rowSelected}
                       disabled={!rowSelectable}
@@ -178,10 +180,10 @@ export function DataTable<T>({
                 {columns.map((col) => (
                   <td
                     key={col.key}
-                    className={`px-3 py-2.5 align-middle ${
-                      col.align === "right" ? "text-right" : "text-left"
+                    className={`px-3 py-3 align-middle ${
+                      col.align === "right" ? "text-right pr-4" : "text-left"
                     } ${col.tabularNums ? "tabular-nums" : ""} ${col.widthClass ?? ""}`}
-                    style={{ color: "var(--text)" }}
+                    style={{ color: "var(--text)", ...cellBorderStyle }}
                   >
                     {col.render(row)}
                   </td>

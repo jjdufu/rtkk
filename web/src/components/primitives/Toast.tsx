@@ -49,17 +49,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div
             key={item.id}
             role="status"
-            className="pointer-events-auto px-3.5 py-2.5 border shadow-lg flex items-center gap-2.5 text-[13px]"
+            className="pointer-events-auto px-3.5 py-2.5 rounded-lg border rtkk-glass-popover rtkk-modal-enter flex items-center gap-2.5 text-xs"
             style={{
-              backgroundColor: "var(--bg)",
               color: "var(--text)",
               borderColor:
                 item.tone === "error"
-                  ? "var(--danger)"
+                  ? "var(--status-err-border)"
                   : item.tone === "success"
-                    ? "var(--success)"
-                    : "var(--border)",
-              borderRadius: "var(--radius-md)",
+                    ? "var(--status-ok-border)"
+                    : undefined,
             }}
           >
             <span
@@ -67,10 +65,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               style={{
                 color:
                   item.tone === "error"
-                    ? "var(--danger)"
+                    ? "var(--status-err-fg)"
                     : item.tone === "success"
-                      ? "var(--success)"
-                      : "var(--text)",
+                      ? "var(--status-ok-fg)"
+                      : "var(--xblue)",
               }}
             >
               {item.tone === "error" ? (
@@ -86,10 +84,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               type="button"
               aria-label="关闭"
               onClick={() => dismiss(item.id)}
-              className="shrink-0 p-0.5 cursor-pointer"
-              style={{ color: "var(--text-muted)" }}
+              className="shrink-0 inline-flex h-5 w-5 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer"
             >
-              <X size={13} />
+              <X size={12} />
             </button>
           </div>
         ))}

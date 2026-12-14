@@ -432,7 +432,7 @@ export function OperationsPage({
 
   if (!activeClusterId) {
     return (
-      <div className="max-w-6xl">
+      <div className="w-full min-w-0">
         <StateView
           loading={false}
           error={null}
@@ -452,7 +452,7 @@ export function OperationsPage({
   const isJobRunning = effectiveStatus === "running" || effectiveStatus === "queued";
 
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4 w-full min-w-0">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
         <div className="park-card p-4 flex flex-col justify-between gap-3">
           <div className="space-y-1.5">

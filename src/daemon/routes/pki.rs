@@ -1,7 +1,11 @@
 //! Cluster-scoped diskless X.509 PKI certificate management and `AES-256-GCM` encrypted backup
 //! export routes (`/api/v1/clusters/{cid}/pki/*` and `/api/v1/clusters/{cid}/backups/*`).
 
-use crate::cert::{generate_certificate_in_memory, parse_duration_hours, verify_certificate_pem};
+use crate::cert::{
+    generate_certificate_in_memory, parse_duration_hours, parse_x509_metadata_pem,
+    verify_certificate_pem,
+};
+use crate::connector::{TargetConfig, create_connector};
 use crate::daemon::auth::RequireAuth;
 use crate::daemon::routes::clusters::ensure_cluster_exists;
 use crate::daemon::state::{ApiError, DaemonState};
@@ -17,7 +21,10 @@ use axum::response::Response;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
 /// Public metadata for a single X.509 certificate stored in `SQLite` (private keys are never queried).
 #[derive(Debug, Serialize)]
@@ -47,6 +54,78 @@ pub struct CertificateMetadataItem {
 pub struct ListCertificatesResponse {
     /// Discovered public certificates sorted by `rel_path`.
     pub items: Vec<CertificateMetadataItem>,
+}
+
+/// Live certificate entry parsed directly from a target cluster node over SSH.
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveClusterCertItem {
+    /// Target inventory hostname.
+    pub host: String,
+    /// Target node IP address.
+    pub ip: String,
+    /// Certificate component group (`"k8s"`, `"etcd"`, or `"cilium"`).
+    pub group: String,
+    /// Logical component name (e.g. `"apiserver"`, `"etcd-server"`, `"admin.conf"`).
+    pub component: String,
+    /// On-disk certificate or kubeconfig path.
+    pub path: String,
+    /// Whether `BasicConstraints` marks `CA:TRUE`.
+    pub is_ca: bool,
+    /// Subject Common Name (`CN`).
+    pub cn: String,
+    /// Issuer Common Name (`CN`).
+    pub issuer: String,
+    /// RFC 3339 / UTC expiry timestamp.
+    pub not_after: String,
+    /// Whole days remaining from current wall clock (negative if expired).
+    pub days_remaining: i64,
+    /// Health tier (`"ok"`, `"warn"`, `"critical"`, or `"expired"`).
+    pub status: String,
+}
+
+/// Per-host diagnostic error encountered while scanning live cluster certificates.
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveCertHostError {
+    /// Target inventory hostname.
+    pub host: String,
+    /// Target node IP address.
+    pub ip: String,
+    /// Failure diagnostic message.
+    pub error: String,
+}
+
+/// Aggregate summary returned by `GET /api/v1/clusters/{cid}/pki/live`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LiveClusterCertSummary {
+    /// Total live certificates parsed across reachable control-plane and etcd nodes.
+    pub total: usize,
+    /// Certificates with `>= 90` days remaining.
+    pub ok: usize,
+    /// Certificates with `30..90` days remaining.
+    pub warn: usize,
+    /// Certificates with `0..30` days remaining.
+    pub critical: usize,
+    /// Already expired certificates (`< 0` days remaining).
+    pub expired: usize,
+    /// Minimum remaining days among non-CA leaf certificates, if any.
+    pub min_leaf_days_remaining: Option<i64>,
+    /// Minimum remaining days among CA certificates, if any.
+    pub min_ca_days_remaining: Option<i64>,
+    /// Number of cluster nodes successfully scanned.
+    pub scanned_hosts: usize,
+    /// Number of cluster nodes unreachable during scan.
+    pub unreachable_hosts: usize,
+}
+
+/// Response returned by `GET /api/v1/clusters/{cid}/pki/live`.
+#[derive(Debug, Serialize)]
+pub struct LiveClusterCertsResponse {
+    /// Aggregate certificate health summary.
+    pub summary: LiveClusterCertSummary,
+    /// Parsed live certificates sorted by remaining validity ascending.
+    pub items: Vec<LiveClusterCertItem>,
+    /// Unreachable or errored hosts, if any.
+    pub host_errors: Vec<LiveCertHostError>,
 }
 
 /// Request body for `POST /api/v1/clusters/{cid}/pki/generate`.
@@ -199,6 +278,277 @@ pub async fn list_certificates(
         .collect();
 
     Ok(Json(ListCertificatesResponse { items }))
+}
+
+const LIVE_CERT_SCAN_SCRIPT: &str = r#"set -u
+emit_pem() {
+  grp="$1"; comp="$2"; fpath="$3"
+  if [ -r "$fpath" ] && [ -s "$fpath" ]; then
+    printf '===RTKK_CERT|%s|%s|%s===\n' "$grp" "$comp" "$fpath"
+    cat "$fpath"
+    printf '\n'
+  fi
+}
+emit_kubeconf() {
+  comp="$1"; fpath="$2"
+  if [ -r "$fpath" ] && [ -s "$fpath" ]; then
+    b64="$(awk '/client-certificate-data:/ { print $2; exit }' "$fpath" 2>/dev/null || true)"
+    if [ -n "$b64" ]; then
+      printf '===RTKK_CERT|k8s|%s|%s===\n' "$comp" "$fpath"
+      printf '%s' "$b64" | base64 -d 2>/dev/null || true
+      printf '\n'
+    fi
+  fi
+}
+emit_pem k8s kubernetes-ca /etc/kubernetes/pki/ca.crt
+emit_pem k8s front-proxy-ca /etc/kubernetes/pki/front-proxy-ca.crt
+emit_pem k8s apiserver /etc/kubernetes/pki/apiserver.crt
+emit_pem k8s apiserver-kubelet-client /etc/kubernetes/pki/apiserver-kubelet-client.crt
+emit_pem k8s front-proxy-client /etc/kubernetes/pki/front-proxy-client.crt
+emit_kubeconf admin.conf /etc/kubernetes/admin.conf
+emit_kubeconf controller-manager.conf /etc/kubernetes/controller-manager.conf
+emit_kubeconf scheduler.conf /etc/kubernetes/scheduler.conf
+emit_pem etcd etcd-ca /etc/ssl/etcd/ssl/ca.pem
+emit_pem etcd etcd-server /etc/ssl/etcd/ssl/etcd.pem
+emit_pem etcd etcd-peer /etc/ssl/etcd/ssl/peer.pem
+emit_pem etcd apiserver-etcd-client /etc/ssl/etcd/ssl/apiserver-etcd-client.pem
+emit_pem cilium cilium-ca /etc/kubernetes/pki/cilium/ca.crt
+emit_pem cilium hubble-server /etc/kubernetes/pki/cilium/hubble-server.crt
+exit 0"#;
+
+fn classify_cert_status(days_remaining: i64) -> &'static str {
+    if days_remaining < 0 {
+        "expired"
+    } else if days_remaining < 30 {
+        "critical"
+    } else if days_remaining < 90 {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+fn parse_live_cert_blocks(
+    host: &str,
+    ip: &str,
+    stdout: &str,
+    now_secs: i64,
+) -> Vec<LiveClusterCertItem> {
+    let mut items = Vec::new();
+    let mut cur_meta: Option<(String, String, String)> = None;
+    let mut cur_pem = String::new();
+
+    let flush = |meta: Option<(String, String, String)>,
+                 pem: &mut String,
+                 out: &mut Vec<LiveClusterCertItem>| {
+        let Some((group, component, path)) = meta else {
+            pem.clear();
+            return;
+        };
+        if let Ok(parsed) = parse_x509_metadata_pem(pem) {
+            let not_after_secs = parsed.not_after_ms / 1_000;
+            let days_remaining = (not_after_secs - now_secs) / 86_400;
+            out.push(LiveClusterCertItem {
+                host: host.to_owned(),
+                ip: ip.to_owned(),
+                group,
+                component,
+                path,
+                is_ca: parsed.is_ca,
+                cn: parsed.cn,
+                issuer: parsed.issuer,
+                not_after: format_epoch_ms(parsed.not_after_ms),
+                days_remaining,
+                status: classify_cert_status(days_remaining).to_owned(),
+            });
+        }
+        pem.clear();
+    };
+
+    for line in stdout.lines() {
+        if let Some(rest) = line
+            .strip_prefix("===RTKK_CERT|")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            flush(cur_meta.take(), &mut cur_pem, &mut items);
+            let mut parts = rest.splitn(3, '|');
+            if let (Some(g), Some(c), Some(p)) = (parts.next(), parts.next(), parts.next()) {
+                cur_meta = Some((g.to_owned(), c.to_owned(), p.to_owned()));
+            }
+        } else if cur_meta.is_some() {
+            cur_pem.push_str(line);
+            cur_pem.push('\n');
+        }
+    }
+    flush(cur_meta.take(), &mut cur_pem, &mut items);
+    items
+}
+
+async fn scan_single_host_live_certs(
+    host: String,
+    ip: String,
+    tc: TargetConfig,
+    sem: Arc<Semaphore>,
+    now_secs: i64,
+) -> Result<Vec<LiveClusterCertItem>, LiveCertHostError> {
+    let _permit = sem.acquire_owned().await.map_err(|_| LiveCertHostError {
+        host: host.clone(),
+        ip: ip.clone(),
+        error: "certificate scanner semaphore closed".to_owned(),
+    })?;
+    let fut = async move {
+        let conn = create_connector(&tc).await.map_err(|e| e.to_string())?;
+        let res = conn
+            .execute_shell(LIVE_CERT_SCAN_SCRIPT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = conn.close().await;
+        Ok::<_, String>(res)
+    };
+    match tokio::time::timeout(Duration::from_secs(10), fut).await {
+        Ok(Ok(res)) if res.exit_code == 0 => {
+            let stdout_text = String::from_utf8_lossy(&res.stdout);
+            Ok(parse_live_cert_blocks(&host, &ip, &stdout_text, now_secs))
+        }
+        Ok(Ok(res)) => Err(LiveCertHostError {
+            host,
+            ip,
+            error: format!(
+                "remote cert scan failed (exit {}): {}",
+                res.exit_code,
+                String::from_utf8_lossy(&res.stderr).trim()
+            ),
+        }),
+        Ok(Err(err)) => Err(LiveCertHostError {
+            host,
+            ip,
+            error: err,
+        }),
+        Err(_) => Err(LiveCertHostError {
+            host,
+            ip,
+            error: "SSH certificate scan timed out (10s)".to_owned(),
+        }),
+    }
+}
+
+fn summarize_live_certs(
+    items: &[LiveClusterCertItem],
+    scanned_hosts: usize,
+    unreachable_hosts: usize,
+) -> LiveClusterCertSummary {
+    let mut summary = LiveClusterCertSummary {
+        total: items.len(),
+        scanned_hosts,
+        unreachable_hosts,
+        ..LiveClusterCertSummary::default()
+    };
+    for item in items {
+        match item.status.as_str() {
+            "expired" => summary.expired += 1,
+            "critical" => summary.critical += 1,
+            "warn" => summary.warn += 1,
+            _ => summary.ok += 1,
+        }
+        let slot = if item.is_ca {
+            &mut summary.min_ca_days_remaining
+        } else {
+            &mut summary.min_leaf_days_remaining
+        };
+        *slot = Some(slot.map_or(item.days_remaining, |cur| cur.min(item.days_remaining)));
+    }
+    summary
+}
+
+/// Scans real on-disk Kubernetes, External Etcd, and Cilium public certificates across
+/// control-plane and etcd nodes over read-only SSH (`GET /api/v1/clusters/{cid}/pki/live`).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`400`, `404`, or `500`) if the cluster is missing or inventory fails to load.
+pub async fn inspect_live_cluster_certificates(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+    AxumPath(cid): AxumPath<String>,
+) -> Result<Json<LiveClusterCertsResponse>, ApiError> {
+    let _ = ensure_cluster_exists(state.store(), &cid).await?;
+    let loaded = load_inventory_from_cluster_store(state.store(), &cid, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+
+    let mut target_hosts = BTreeSet::new();
+    for group in ["kube_control_plane", "etcd"] {
+        if let Some(members) = loaded.flat.groups.get(group) {
+            for h in members {
+                if h != "localhost" {
+                    target_hosts.insert(h.clone());
+                }
+            }
+        }
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handles = Vec::new();
+    let mut seen_ips = HashSet::new();
+
+    for host in target_hosts {
+        let Some(tc) = loaded.target_configs.get(&host).cloned() else {
+            continue;
+        };
+        let ip = loaded
+            .flat
+            .host_vars
+            .get(&host)
+            .and_then(|v| v.get("ip"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&host)
+            .to_owned();
+        if !seen_ips.insert(format!("{host}:{ip}")) {
+            continue;
+        }
+        handles.push(tokio::spawn(scan_single_host_live_certs(
+            host,
+            ip,
+            tc,
+            Arc::clone(&sem),
+            now_secs,
+        )));
+    }
+
+    let mut items = Vec::new();
+    let mut host_errors = Vec::new();
+    let mut scanned_hosts = 0_usize;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(host_items)) => {
+                scanned_hosts += 1;
+                items.extend(host_items);
+            }
+            Ok(Err(host_err)) => host_errors.push(host_err),
+            Err(join_err) => host_errors.push(LiveCertHostError {
+                host: "unknown".to_owned(),
+                ip: String::new(),
+                error: format!("scan task join error: {join_err}"),
+            }),
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.days_remaining
+            .cmp(&b.days_remaining)
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.component.cmp(&b.component))
+    });
+    let summary = summarize_live_certs(&items, scanned_hosts, host_errors.len());
+
+    Ok(Json(LiveClusterCertsResponse {
+        summary,
+        items,
+        host_errors,
+    }))
 }
 
 /// Generates a new ECDSA P-256 CA or leaf certificate in memory and persists it encrypted in `SQLite`

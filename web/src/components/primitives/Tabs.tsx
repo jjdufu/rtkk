@@ -23,11 +23,9 @@ export function Tabs({ value, onChange, items, className = "" }: TabsProps) {
       className={className}
     >
       <ArkTabs.List
-        className="flex flex-wrap items-center gap-1 p-1 border mb-4"
+        className="inline-flex flex-wrap items-center gap-0.5 p-0.5 rounded-lg mb-4"
         style={{
-          backgroundColor: "var(--surface)",
-          borderColor: "var(--border)",
-          borderRadius: "var(--radius-md)",
+          backgroundColor: "color-mix(in srgb, var(--muted) 88%, transparent)",
         }}
       >
         {items.map((tab) => {
@@ -36,21 +34,29 @@ export function Tabs({ value, onChange, items, className = "" }: TabsProps) {
             <ArkTabs.Trigger
               key={tab.value}
               value={tab.value}
-              className="px-3 py-1.5 text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              style={{
-                borderRadius: "var(--radius-md)",
-                backgroundColor: active ? "var(--accent)" : "transparent",
-                color: active ? "var(--accent-fg)" : "var(--text)",
-              }}
+              className={`h-7 px-2.5 rounded-md text-xs inline-flex items-center gap-1.5 cursor-pointer select-none transition-[background-color,color,box-shadow] duration-150 ${
+                active ? "font-semibold" : "font-medium rtkk-nav-item"
+              }`}
+              style={
+                active
+                  ? {
+                      backgroundColor: "var(--card)",
+                      color: "var(--text)",
+                      boxShadow: "0 1px 2px rgba(15, 23, 42, 0.08)",
+                    }
+                  : {
+                      backgroundColor: "transparent",
+                      color: "var(--text-muted)",
+                    }
+              }
             >
               <span>{tab.label}</span>
               {tab.badge !== undefined ? (
                 <span
-                  className="tabular-nums text-[11px] px-1.5 py-0.5"
+                  className="tabular-nums font-mono-code text-[10px] px-1.5 py-0.2 rounded-full"
                   style={{
-                    borderRadius: "var(--radius-md)",
-                    backgroundColor: active ? "rgba(127, 127, 127, 0.25)" : "var(--surface-2)",
-                    color: active ? "var(--accent-fg)" : "var(--text-muted)",
+                    backgroundColor: active ? "var(--xblue-soft)" : "var(--surface-2)",
+                    color: active ? "var(--xblue)" : "var(--text-muted)",
                   }}
                 >
                   {tab.badge}

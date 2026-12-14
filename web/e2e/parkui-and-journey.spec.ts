@@ -104,18 +104,6 @@ interface ContrastSample {
   ratio: number;
 }
 
-const THEME_COMBINATIONS: ReadonlyArray<{
-  neutral: string;
-  accent: string;
-}> = [
-  { neutral: "Zinc", accent: "Monochrome" },
-  { neutral: "Neutral", accent: "Blue" },
-  { neutral: "Slate", accent: "Emerald" },
-  { neutral: "Sand", accent: "Amber" },
-  { neutral: "Zinc", accent: "Teal" },
-  { neutral: "Slate", accent: "Rose" },
-];
-
 const WORKSPACE_ROUTES: ReadonlyArray<{
   key: string;
   path: string;
@@ -204,19 +192,29 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await page.keyboard.press("Escape");
     await expect(openMenu).toBeHidden();
 
-    // Pure keyboard navigation on Theme Editor Drawer
+    // Pure keyboard navigation on Command Palette and single-click Theme toggle (no template ThemeEditorDrawer)
     const cmdPaletteBtn = page.locator('header button[aria-label="快捷导航"]');
     await cmdPaletteBtn.focus();
-    await page.keyboard.press("Tab");
-    const themeTriggerBtn = page.locator("header button", { hasText: "主题" });
-    await expect(themeTriggerBtn).toBeFocused();
+    await expect(cmdPaletteBtn).toBeFocused();
     await page.keyboard.press("Enter");
-    const themeDrawerTitle = page.locator('[data-scope="dialog"][data-part="title"]', {
-      hasText: "主题设置",
-    });
-    await expect(themeDrawerTitle).toBeVisible();
+    const paletteDialog = page.locator('[data-scope="dialog"][data-part="content"]');
+    await expect(paletteDialog).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(themeDrawerTitle).toBeHidden();
+    await expect(paletteDialog).toBeHidden();
+
+    await cmdPaletteBtn.focus();
+    await page.keyboard.press("Tab");
+    const themeToggleBtn = page.getByTestId("topbar-theme-btn");
+    await expect(themeToggleBtn).toBeFocused();
+    const initialThemeAttr = await page.evaluate(() =>
+      document.documentElement.getAttribute("data-theme"),
+    );
+    await page.keyboard.press("Enter");
+    const toggledThemeAttr = await page.evaluate(() =>
+      document.documentElement.getAttribute("data-theme"),
+    );
+    expect(toggledThemeAttr).not.toBe(initialThemeAttr);
+    await expect(page.locator("header button", { hasText: "主题" })).toHaveCount(0);
 
     // <768px (375x812) responsive zero horizontal overflow across all 6 workspaces
     await page.setViewportSize({ width: 375, height: 812 });
@@ -244,7 +242,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await page.setViewportSize({ width: 1280, height: 800 });
   });
 
-  test("Gate 2: WCAG 2.1 contrast >= 4.5:1 across Light & Dark modes and Neutral/Accent combinations", async ({
+  test("Gate 2: WCAG 2.1 contrast >= 4.5:1 across Light & Dark modes", async ({
     page,
   }) => {
     const token = getAdminToken();
@@ -253,145 +251,155 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await page.locator('aside button[data-nav-item="studio"]').click();
     await waitPageSettled(page);
 
-    await page.locator("header button", { hasText: "主题" }).click();
-    const drawerContent = page.locator('[data-scope="dialog"][data-part="content"]');
-    await expect(drawerContent).toBeVisible();
+    const themeBtn = page.getByTestId("topbar-theme-btn");
+    const targetModes: ReadonlyArray<"light" | "dark"> = ["light", "dark"];
 
-    const modeLabels: ReadonlyArray<"浅色" | "深色"> = ["浅色", "深色"];
-
-    for (const modeLabel of modeLabels) {
-      await drawerContent.locator("button", { hasText: modeLabel }).click();
-
-      for (const combo of THEME_COMBINATIONS) {
-        await drawerContent.locator("button", { hasText: combo.neutral }).click();
-        await drawerContent.locator("button", { hasText: combo.accent }).click();
-
-        await page.evaluate(async () => {
-          await new Promise<void>((resolve) => {
-            window.requestAnimationFrame(() => {
-              window.requestAnimationFrame(() => resolve());
-            });
-          });
-          const transitions = document
-            .getAnimations()
-            .filter((anim) => "transitionProperty" in anim);
-          await Promise.all(transitions.map((t) => t.finished.catch(() => undefined)));
-        });
-
-        const samples = await page.evaluate((): ContrastSample[] => {
-          type Rgba = [number, number, number, number];
-
-          const parseCssColor = (raw: string): Rgba | null => {
-            const trimmed = raw.trim();
-            if (trimmed === "transparent") {
-              return [0, 0, 0, 0];
-            }
-            const rgbaMatch = trimmed.match(
-              /^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,/\s]+([0-9.]+))?\s*\)$/i,
-            );
-            if (!rgbaMatch) {
-              return null;
-            }
-            const r = Number.parseFloat(rgbaMatch[1] ?? "0") / 255;
-            const g = Number.parseFloat(rgbaMatch[2] ?? "0") / 255;
-            const b = Number.parseFloat(rgbaMatch[3] ?? "0") / 255;
-            const a = rgbaMatch[4] !== undefined ? Number.parseFloat(rgbaMatch[4]) : 1;
-            return [r, g, b, a];
-          };
-
-          const compositeOver = (fg: Rgba, bg: [number, number, number]): [number, number, number] => {
-            const alpha = Math.max(0, Math.min(1, fg[3]));
-            return [
-              fg[0] * alpha + bg[0] * (1 - alpha),
-              fg[1] * alpha + bg[1] * (1 - alpha),
-              fg[2] * alpha + bg[2] * (1 - alpha),
-            ];
-          };
-
-          const resolveEffectiveBackground = (el: Element): { rgb: [number, number, number]; css: string } => {
-            const layers: Rgba[] = [];
-            let cur: Element | null = el;
-            let baseCss = "rgb(255, 255, 255)";
-            while (cur) {
-              const bgStr = window.getComputedStyle(cur).backgroundColor;
-              const parsed = parseCssColor(bgStr);
-              if (parsed && parsed[3] > 0) {
-                layers.push(parsed);
-                if (parsed[3] >= 0.999) {
-                  baseCss = bgStr;
-                  break;
-                }
-              }
-              cur = cur.parentElement;
-            }
-            let acc: [number, number, number] = [1, 1, 1];
-            for (let i = layers.length - 1; i >= 0; i -= 1) {
-              const layer = layers[i];
-              if (layer) {
-                acc = compositeOver(layer, acc);
-              }
-            }
-            return { rgb: acc, css: baseCss };
-          };
-
-          const luminance = (rgb: [number, number, number]): number => {
-            const lin = (c: number): number =>
-              c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-            return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
-          };
-
-          const ratioBetween = (
-            a: [number, number, number],
-            b: [number, number, number],
-          ): number => {
-            const l1 = luminance(a);
-            const l2 = luminance(b);
-            const hi = Math.max(l1, l2);
-            const lo = Math.min(l1, l2);
-            return (hi + 0.05) / (lo + 0.05);
-          };
-
-          const targets: ReadonlyArray<{ name: string; selector: string }> = [
-            { name: "primary-button", selector: 'main [data-park-button="primary"]' },
-            { name: "text-input", selector: "main input.park-input" },
-            { name: "sidebar-active-item", selector: 'aside button[aria-current="page"]' },
-            { name: "drawer-title", selector: '[data-scope="dialog"][data-part="title"]' },
-          ];
-
-          return targets.map((t) => {
-            const el = document.querySelector(t.selector);
-            if (!el) {
-              return { target: t.name, fg: "missing", bg: "missing", ratio: 0 };
-            }
-            const fgStr = window.getComputedStyle(el).color;
-            const fgParsed = parseCssColor(fgStr);
-            const bgResolved = resolveEffectiveBackground(el);
-            if (!fgParsed) {
-              return { target: t.name, fg: fgStr, bg: bgResolved.css, ratio: 0 };
-            }
-            const fgRgb = compositeOver(fgParsed, bgResolved.rgb);
-            return {
-              target: t.name,
-              fg: fgStr,
-              bg: bgResolved.css,
-              ratio: ratioBetween(fgRgb, bgResolved.rgb),
-            };
-          });
-        });
-
-        expect(samples).toHaveLength(4);
-        for (const s of samples) {
-          expect(
-            s.ratio,
-            `WCAG contrast < 4.5 in mode=${modeLabel} neutral=${combo.neutral} accent=${combo.accent} on ${s.target} (fg=${s.fg}, bg=${s.bg})`,
-          ).toBeGreaterThanOrEqual(4.5);
+    for (const targetMode of targetModes) {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const curDark = await page.evaluate(
+          () => document.documentElement.getAttribute("data-theme") === "dark",
+        );
+        if ((targetMode === "dark") === curDark) {
+          break;
         }
+        await themeBtn.click();
       }
-    }
 
-    await drawerContent.locator("button", { hasText: "重置默认" }).click();
-    await page.keyboard.press("Escape");
-    await expect(drawerContent).toBeHidden();
+      const isDarkNow = await page.evaluate(
+        () => document.documentElement.getAttribute("data-theme") === "dark",
+      );
+      expect(isDarkNow).toBe(targetMode === "dark");
+
+      // Open create cluster dialog briefly to measure modal title contrast alongside page controls
+      await page
+        .getByTestId("cluster-switcher")
+        .locator('button[aria-label="新建集群"], button:has-text("新建集群")')
+        .first()
+        .click();
+      const dlg = page.locator('[data-scope="dialog"][data-part="content"]');
+      await expect(dlg).toBeVisible();
+
+      await page.evaluate(async () => {
+        await new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+          });
+        });
+      });
+
+      const samples = await page.evaluate((): ContrastSample[] => {
+        type Rgba = [number, number, number, number];
+
+        const parseCssColor = (raw: string): Rgba | null => {
+          const trimmed = raw.trim();
+          if (trimmed === "transparent") {
+            return [0, 0, 0, 0];
+          }
+          const rgbaMatch = trimmed.match(
+            /^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,/\s]+([0-9.]+))?\s*\)$/i,
+          );
+          if (!rgbaMatch) {
+            return null;
+          }
+          const r = Number.parseFloat(rgbaMatch[1] ?? "0") / 255;
+          const g = Number.parseFloat(rgbaMatch[2] ?? "0") / 255;
+          const b = Number.parseFloat(rgbaMatch[3] ?? "0") / 255;
+          const a = rgbaMatch[4] !== undefined ? Number.parseFloat(rgbaMatch[4]) : 1;
+          return [r, g, b, a];
+        };
+
+        const compositeOver = (fg: Rgba, bg: [number, number, number]): [number, number, number] => {
+          const alpha = Math.max(0, Math.min(1, fg[3]));
+          return [
+            fg[0] * alpha + bg[0] * (1 - alpha),
+            fg[1] * alpha + bg[1] * (1 - alpha),
+            fg[2] * alpha + bg[2] * (1 - alpha),
+          ];
+        };
+
+        const resolveEffectiveBackground = (el: Element): { rgb: [number, number, number]; css: string } => {
+          const layers: Rgba[] = [];
+          let cur: Element | null = el;
+          let baseCss = "rgb(255, 255, 255)";
+          while (cur) {
+            const bgStr = window.getComputedStyle(cur).backgroundColor;
+            const parsed = parseCssColor(bgStr);
+            if (parsed && parsed[3] > 0) {
+              layers.push(parsed);
+              if (parsed[3] >= 0.999) {
+                baseCss = bgStr;
+                break;
+              }
+            }
+            cur = cur.parentElement;
+          }
+          const isDarkDoc = document.documentElement.getAttribute("data-theme") === "dark";
+          let acc: [number, number, number] = isDarkDoc ? [0.067, 0.075, 0.094] : [0.957, 0.965, 0.976];
+          for (let i = layers.length - 1; i >= 0; i -= 1) {
+            const layer = layers[i];
+            if (layer) {
+              acc = compositeOver(layer, acc);
+            }
+          }
+          return { rgb: acc, css: baseCss };
+        };
+
+        const luminance = (rgb: [number, number, number]): number => {
+          const lin = (c: number): number =>
+            c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+        };
+
+        const ratioBetween = (
+          a: [number, number, number],
+          b: [number, number, number],
+        ): number => {
+          const l1 = luminance(a);
+          const l2 = luminance(b);
+          const hi = Math.max(l1, l2);
+          const lo = Math.min(l1, l2);
+          return (hi + 0.05) / (lo + 0.05);
+        };
+
+        const targets: ReadonlyArray<{ name: string; selector: string }> = [
+          { name: "primary-button", selector: 'main [data-park-button="primary"]' },
+          { name: "text-input", selector: "main input.park-input" },
+          { name: "sidebar-active-item", selector: 'aside button[aria-current="page"]' },
+          { name: "dialog-title", selector: '[data-scope="dialog"][data-part="title"]' },
+        ];
+
+        return targets.map((t) => {
+          const el = document.querySelector(t.selector);
+          if (!el) {
+            return { target: t.name, fg: "missing", bg: "missing", ratio: 0 };
+          }
+          const fgStr = window.getComputedStyle(el).color;
+          const fgParsed = parseCssColor(fgStr);
+          const bgResolved = resolveEffectiveBackground(el);
+          if (!fgParsed) {
+            return { target: t.name, fg: fgStr, bg: bgResolved.css, ratio: 0 };
+          }
+          const fgRgb = compositeOver(fgParsed, bgResolved.rgb);
+          return {
+            target: t.name,
+            fg: fgStr,
+            bg: bgResolved.css,
+            ratio: ratioBetween(fgRgb, bgResolved.rgb),
+          };
+        });
+      });
+
+      expect(samples).toHaveLength(4);
+      for (const s of samples) {
+        expect(
+          s.ratio,
+          `WCAG contrast < 4.5 in mode=${targetMode} on ${s.target} (fg=${s.fg}, bg=${s.bg})`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+
+      await page.keyboard.press("Escape");
+      await expect(dlg).toBeHidden();
+    }
   });
 
   test("Gate 5: Multi-cluster zero-file journey (Studio topology/secrets/manifests -> Templates -> PKI -> Operations SSE)", async ({

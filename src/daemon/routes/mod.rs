@@ -223,6 +223,10 @@ fn build_cluster_runtime_routes() -> Router<DaemonState> {
             get(pki::list_certificates),
         )
         .route(
+            "/api/v1/clusters/{cid}/pki/live",
+            get(pki::inspect_live_cluster_certificates),
+        )
+        .route(
             "/api/v1/clusters/{cid}/pki/generate",
             post(pki::post_generate_certificate),
         )

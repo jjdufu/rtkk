@@ -1,4 +1,4 @@
-import { forwardRef, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from "react";
+import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md";
@@ -13,32 +13,19 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   { variant = "secondary", size = "md", icon, children, className = "", style, disabled, type = "button", ...rest },
   ref,
 ) {
-  const variantStyle: CSSProperties =
+  const variantClass =
     variant === "primary"
-      ? {
-          backgroundColor: "var(--accent)",
-          color: "var(--accent-fg)",
-          borderColor: "var(--accent)",
-        }
+      ? "rtkk-btn-primary border-transparent"
       : variant === "danger"
-        ? {
-            backgroundColor: "var(--danger)",
-            color: "var(--danger-fg)",
-            borderColor: "var(--danger)",
-          }
+        ? "rtkk-btn-danger border"
         : variant === "ghost"
-          ? {
-              backgroundColor: "transparent",
-              color: "var(--text)",
-              borderColor: "transparent",
-            }
-          : {
-              backgroundColor: "var(--surface)",
-              color: "var(--text)",
-              borderColor: "var(--border)",
-            };
+          ? "rtkk-btn-ghost border-transparent"
+          : "rtkk-btn-tonal border-transparent text-[var(--text)]";
 
-  const sizeClass = size === "sm" ? "min-h-[30px] px-2.5 py-1 text-xs" : "min-h-[36px] px-3.5 py-1.5 text-[13px]";
+  const sizeClass =
+    size === "sm"
+      ? "h-7 px-2.5 text-xs"
+      : "h-8 px-3 text-xs";
 
   return (
     <button
@@ -46,14 +33,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       type={type}
       disabled={disabled}
       data-park-button={variant}
-      className={`inline-flex items-center justify-center gap-1.5 font-medium border transition-opacity select-none whitespace-nowrap ${
-        disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer hover:opacity-90"
-      } ${sizeClass} ${className}`}
-      style={{
-        borderRadius: "var(--radius-md)",
-        ...variantStyle,
-        ...style,
-      }}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap shrink-0 select-none transition-[background-color,color,box-shadow,opacity,transform] duration-150 ease-out ${
+        disabled ? "opacity-45 pointer-events-none" : "cursor-pointer"
+      } ${variantClass} ${sizeClass} ${className}`}
+      style={style}
       {...rest}
     >
       {icon ? <span className="inline-flex shrink-0 items-center">{icon}</span> : null}

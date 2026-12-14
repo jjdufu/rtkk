@@ -1,3 +1,4 @@
 cni_plugin: "cilium"
+ca_cert_validity: "867240h"
 cert_validity: "867240h"
 cluster_pool_mask_size: "24"

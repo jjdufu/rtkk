@@ -47,6 +47,12 @@ const OFFICIAL_PLAYBOOKS: &[(&str, &str, &str, &str)] = &[
         "Drain, delete, and clean up removed kube_node worker hosts",
     ),
     (
+        "renew-certs",
+        "playbooks/renew-certs.yaml",
+        "cluster",
+        "Zero-downtime offline rolling renewal of cluster leaf certificates (Etcd, K8s control plane, Cilium)",
+    ),
+    (
         "cleanup",
         "playbooks/cleanup.yaml",
         "cluster",
@@ -63,7 +69,7 @@ const OFFICIAL_PLAYBOOKS: &[(&str, &str, &str, &str)] = &[
 /// Metadata item returned by `GET /api/v1/playbooks`.
 #[derive(Debug, Serialize)]
 pub struct PlaybookCatalogItem {
-    /// Logical playbook name (`deploy`, `harden`, `scale-add`, `scale-remove`, `cleanup`, `download`).
+    /// Logical playbook name (`deploy`, `harden`, `scale-add`, `scale-remove`, `renew-certs`, `cleanup`, `download`).
     pub name: String,
     /// Built-in asset path inside `builtin_assets`.
     pub asset_path: String,
@@ -78,7 +84,7 @@ pub struct PlaybookCatalogItem {
 /// Response returned by `GET /api/v1/playbooks`.
 #[derive(Debug, Serialize)]
 pub struct ListPlaybooksResponse {
-    /// All 6 official read-only built-in playbooks.
+    /// All 7 official read-only built-in playbooks.
     pub items: Vec<PlaybookCatalogItem>,
 }
 
@@ -93,7 +99,7 @@ pub struct PrepHostsRequest {
 /// Request body for `POST /api/v1/clusters/{cid}/operations/run`.
 #[derive(Debug, Deserialize)]
 pub struct RunPlaybookRequest {
-    /// Built-in cluster playbook name (`"deploy"`, `"harden"`, `"scale-add"`, `"scale-remove"`, `"cleanup"`).
+    /// Built-in cluster playbook name (`"deploy"`, `"harden"`, `"scale-add"`, `"scale-remove"`, `"renew-certs"`, `"cleanup"`).
     pub playbook: String,
     /// Optional tag filter list.
     #[serde(default)]
@@ -116,7 +122,7 @@ fn resolve_official_asset_path(name: &str) -> Result<&'static str, ApiError> {
         }
     }
     Err(ApiError::not_found(format!(
-        "Unsupported playbook '{trimmed}' (expected deploy, harden, scale-add, scale-remove, cleanup, or download)"
+        "Unsupported playbook '{trimmed}' (expected deploy, harden, scale-add, scale-remove, renew-certs, cleanup, or download)"
     )))
 }
 
@@ -192,7 +198,7 @@ fn validate_scale_add_targets(
     Ok(())
 }
 
-/// Lists all 6 official read-only built-in playbooks (`GET /api/v1/playbooks`).
+/// Lists all 7 official read-only built-in playbooks (`GET /api/v1/playbooks`).
 ///
 /// # Errors
 ///
@@ -302,7 +308,7 @@ fn spawn_post_op_baseline_watcher(
 ) {
     let baseline_trigger = if pb_name == "deploy" && !is_readonly_check {
         Some(InspectionTrigger::PostDeploy)
-    } else if pb_name == "harden" {
+    } else if matches!(pb_name, "harden" | "renew-certs") {
         Some(InspectionTrigger::PostHarden)
     } else {
         None
@@ -329,6 +335,25 @@ fn spawn_post_op_baseline_watcher(
             }
         }
     });
+}
+
+fn validate_playbook_extra_vars(
+    pb_name: &str,
+    extra_vars: &HashMap<String, Value>,
+) -> Result<Vec<(String, String)>, ApiError> {
+    if pb_name == "renew-certs"
+        && let Some(cv) = extra_vars.get("cert_validity")
+    {
+        crate::cert::parse_duration_value(cv).map_err(|e| {
+            ApiError::invalid_argument(format!(
+                "Invalid cert_validity override for renew-certs: {e}"
+            ))
+        })?;
+    }
+    Ok(extra_vars
+        .iter()
+        .map(|(k, v)| (k.clone(), value_to_override_string(v)))
+        .collect())
 }
 
 fn resolve_playbook_lock_plan(
@@ -444,11 +469,7 @@ pub async fn post_run_playbook(
     let (concurrency_class, lock_plan) =
         resolve_playbook_lock_plan(&cid, &pb_name, is_readonly_check);
 
-    let overrides: Vec<(String, String)> = req
-        .extra_vars
-        .iter()
-        .map(|(k, v)| (k.clone(), value_to_override_string(v)))
-        .collect();
+    let overrides = validate_playbook_extra_vars(&pb_name, &req.extra_vars)?;
     let forks_val = req.forks.unwrap_or(20).max(1);
     let title = if clean_tags.is_empty() {
         format!("Run {pb_name}.yaml")

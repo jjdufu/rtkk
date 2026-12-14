@@ -383,13 +383,59 @@ test_v007_yaml_import_and_agent_curl() {
   json_field "$GATE_HTTP_BODY" '.secret_fingerprints.registry_password' >/dev/null
   assert_not_contains "$(cat "$GATE_HTTP_BODY")" "YWRtaW46Y2hhbmdlLW1l" "imported config API must never echo plaintext auth_basic"
 
-  # Export sanitized YAML and verify zero secrets/masks
-  local exp_code
+  # Attach SSH private key, Registry CA, custom manifest & monitoring, then verify 1-click full export -> re-import round-trip
+  local key_code ca_code mf_code mon_code
+  key_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/ssh-key" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"private_key_pem":"-----BEGIN OPENSSH PRIVATE KEY-----\nUk9VTkRUUklQLUtFWS0xMjM=\n-----END OPENSSH PRIVATE KEY-----","passphrase":"roundtrip-pass"}')"
+  assert_eq "$key_code" "200" "PUT ssh-key before export must return 200"
+
+  ca_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/registry-ca" \
+    -H "$auth_hdr" -H "Content-Type: text/plain" \
+    --data-binary $'-----BEGIN CERTIFICATE-----\nUk9VTkRUUklQLUNBLTQ1Ng==\n-----END CERTIFICATE-----')"
+  assert_eq "$ca_code" "200" "PUT registry-ca before export must return 200"
+
+  mf_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/manifests/10-roundtrip.yaml" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"content":"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: roundtrip-ns\n","enabled":true,"apply_order":50,"is_template":false}')"
+  assert_eq "$mf_code" "200" "PUT custom manifest before export must return 200"
+
+  mon_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/monitoring" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"monitor_enabled":true,"monitor_interval_s":600}')"
+  assert_eq "$mon_code" "200" "PATCH monitoring before export must return 200"
+
+  local exp_code exp_file
+  exp_file="${GATE_TMP_DIR}/full-export-roundtrip.yaml"
   exp_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/config/export" -H "$auth_hdr")"
-  assert_eq "$exp_code" "200" "GET imported config export must return 200"
-  assert_contains "$(cat "$GATE_HTTP_BODY")" "10.0.0.68:6443" "exported YAML must preserve control_plane_endpoint"
-  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "change-me" "exported YAML must strip passwords"
-  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "YWRtaW46Y2hhbmdlLW1l" "exported YAML must strip auth_basic"
+  assert_eq "$exp_code" "200" "GET full config export must return 200"
+  cp "$GATE_HTTP_BODY" "$exp_file"
+  assert_contains "$(cat "$exp_file")" "10.0.0.68:6443" "exported YAML must preserve control_plane_endpoint"
+  assert_contains "$(cat "$exp_file")" "change-me" "exported YAML must preserve passwords for 1-click re-import"
+  assert_contains "$(cat "$exp_file")" "Uk9VTkRUUklQLUtFWS0xMjM=" "exported YAML must preserve ssh_private_key_pem"
+  assert_contains "$(cat "$exp_file")" "roundtrip-pass" "exported YAML must preserve ssh_private_key_passphrase"
+  assert_contains "$(cat "$exp_file")" "Uk9VTkRUUklQLUNBLTQ1Ng==" "exported YAML must preserve registry.ca_cert_pem"
+  assert_contains "$(cat "$exp_file")" "10-roundtrip.yaml" "exported YAML must preserve custom manifests"
+  assert_not_contains "$(cat "$exp_file")" "********" "exported YAML must not contain mask placeholders"
+
+  local reimp_code reimp_cid
+  reimp_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters?name=reimported-full-ha" \
+    -H "$auth_hdr" -H "Content-Type: application/x-yaml" --data-binary "@${exp_file}")"
+  assert_eq "$reimp_code" "201" "1-click re-import of exported YAML must return 201"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "true" "re-imported cluster must immediately report configured=true"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.monitor_enabled')" "true" "re-imported cluster must restore monitor_enabled"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.monitor_interval_s')" "600" "re-imported cluster must restore monitor_interval_s"
+  reimp_cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+
+  http_status GET "${GATE_BASE_URL}/api/v1/clusters/${reimp_cid}/config" -H "$auth_hdr" >/dev/null
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.ssh_password' >/dev/null
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.registry_password' >/dev/null
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.ssh_private_key' >/dev/null
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.ssh_private_key_passphrase' >/dev/null
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.registry_ca_crt' >/dev/null
+
+  http_status GET "${GATE_BASE_URL}/api/v1/clusters/${reimp_cid}/manifests" -H "$auth_hdr" >/dev/null
+  assert_contains "$(cat "$GATE_HTTP_BODY")" "10-roundtrip.yaml" "re-imported cluster must restore custom manifests"
 
   # Verify Clone defaults copy_secrets=false
   local clone_code clone_id

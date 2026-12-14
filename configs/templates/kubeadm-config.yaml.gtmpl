@@ -17,7 +17,7 @@ dns:
   imageTag: {{ .coredns_version }}
 {{- end }}
 certificateValidityPeriod: {{ durationHours (default (default "867240h" .cert_validity_hours_str) .cert_validity) }}
-caCertificateValidityPeriod: {{ durationHours (default (default "867240h" .cert_validity_hours_str) .cert_validity) }}
+caCertificateValidityPeriod: {{ durationHours (default (default (default "867240h" .cert_validity_hours_str) .cert_validity) .ca_cert_validity) }}
 etcd:
   external:
     endpoints:

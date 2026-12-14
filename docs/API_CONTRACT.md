@@ -60,8 +60,8 @@
 
 ## 4. 敏感凭据加密托管、指纹脱敏与保密回滚
 
-1. **零明文落库**：集群配置保存（`POST /clusters` YAML 导入、`PUT`/`PATCH .../config`）自动剥离 `ansible_ssh_pass`、`ansible_become_pass`、`registry.password`、`registry.auth_basic`、`source_auths.*.password` 及主机级密码，以 12B 随机 Nonce `AES-256-GCM` 密文写入 `cluster_secrets`；SSH 私钥（含可选 `passphrase`）与私库 CA 通过 `PUT .../secrets/{ssh-key,registry-ca}` 直接加密入库。
-2. **只写不回显**：`GET .../config` 仅通过 `"********"` 与 12 位 `SHA-256` `secret_fingerprints` 标示凭据存在；`GET .../pki/certificates` 严禁查询私钥密文列；`GET .../config/export` 输出纯净脱敏 YAML/JSON。
+1. **零明文落库**：集群配置保存（`POST /clusters` YAML 导入、`PUT`/`PATCH .../config`）自动提取 `ansible_ssh_pass`、`ansible_become_pass`、`ssh_private_key_pem`、`ssh_private_key_passphrase`、`registry.password`、`registry.auth_basic`、`registry.ca_cert_pem`、`source_auths.*.password` 及主机级密码，以 12B 随机 Nonce `AES-256-GCM` 密文写入 `cluster_secrets`；同时支持一并还原 `manifests` 与 `monitoring` 策略。
+2. **表单掩码与全量迁移导出**：`GET .../config` 通过 `"********"` 与 12 位 `SHA-256` `secret_fingerprints` 支撑 WebUI 增量编辑且保留未改动凭据；`GET .../pki/certificates` 严禁查询私钥密文列；`GET .../config/export` 输出可直接一键完整导入还原的全量 YAML/JSON（含解密后的集群凭据、SSH 私钥/口令、私库 CA、自定义清单与巡检策略，不含掩码占位符）。
 3. **保密回滚与安全克隆**：`POST .../config/rollback` 恢复历史拓扑与参数但**保留当前有效 `cluster_secrets`**；`POST .../clone` 默认 `copy_secrets: false` 且绝不复制源集群 `certificates` 与 `backups`。
 
 ---

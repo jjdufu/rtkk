@@ -7,8 +7,8 @@ use crate::daemon::mask::{SECRET_MASK, contains_mask_placeholder};
 use crate::daemon::state::{ApiError, DaemonState};
 use crate::db::SqliteStore;
 use crate::db::models::{
-    ClusterRecord, ClusterRevisionRecord, ClusterStatus, CreateClusterInput, CreateRevisionInput,
-    RevisionSource, UpdateClusterInput, UpsertManifestInput,
+    ClusterManifestRecord, ClusterRecord, ClusterRevisionRecord, ClusterStatus, CreateClusterInput,
+    CreateRevisionInput, RevisionSource, UpdateClusterInput, UpsertManifestInput,
 };
 use crate::inventory::{
     FlatInventory, Inventory, build_target_configs_with_options, inventory_from_revision,
@@ -267,7 +267,41 @@ enum StructuredOrYamlPayload {
     Yaml { raw_yaml: String },
 }
 
-/// Normalized four-section cluster configuration extracted from JSON or `YAML`.
+fn default_manifest_enabled() -> bool {
+    true
+}
+
+fn default_manifest_order() -> i64 {
+    100
+}
+
+fn default_monitor_interval() -> i64 {
+    300
+}
+
+/// Custom manifest entry carried in full cluster export/import documents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ImportedManifestEntry {
+    pub name: String,
+    #[serde(default = "default_manifest_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_manifest_order")]
+    pub apply_order: i64,
+    #[serde(default)]
+    pub is_template: bool,
+    pub content: String,
+}
+
+/// Monitoring policy carried in full cluster export/import documents.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct ImportedMonitoringConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_monitor_interval")]
+    pub interval_s: i64,
+}
+
+/// Normalized cluster configuration extracted from JSON or `YAML` (including secrets, manifests & monitoring).
 #[derive(Debug, Clone)]
 pub(crate) struct NormalizedClusterDoc {
     pub vars: Value,
@@ -275,6 +309,8 @@ pub(crate) struct NormalizedClusterDoc {
     pub roles: Value,
     pub role_vars: Value,
     pub extracted_secrets: Vec<(String, String)>,
+    pub manifests: Vec<ImportedManifestEntry>,
+    pub monitoring: Option<ImportedMonitoringConfig>,
 }
 
 fn generate_cluster_id() -> String {
@@ -442,6 +478,16 @@ fn extract_and_strip_secrets(vars: &mut Value, hosts: &mut Value) -> Vec<(String
         if let Some(pw) = take_secret_string(vobj, "ansible_become_pass") {
             out.push(("become_password".to_owned(), pw));
         }
+        if let Some(key) = take_secret_string(vobj, "ssh_private_key_pem")
+            .or_else(|| take_secret_string(vobj, "ansible_ssh_private_key_pem"))
+        {
+            out.push(("ssh_private_key".to_owned(), key));
+        }
+        if let Some(passphrase) = take_secret_string(vobj, "ssh_private_key_passphrase")
+            .or_else(|| take_secret_string(vobj, "ansible_ssh_private_key_passphrase"))
+        {
+            out.push(("ssh_private_key_passphrase".to_owned(), passphrase));
+        }
         if let Some(reg_obj) = vobj.get_mut("registry").and_then(Value::as_object_mut) {
             if let Some(pw) = take_secret_string(reg_obj, "password") {
                 out.push(("registry_password".to_owned(), pw));
@@ -483,6 +529,46 @@ fn extract_and_strip_secrets(vars: &mut Value, hosts: &mut Value) -> Vec<(String
     out
 }
 
+fn parse_imported_extras(
+    root: &Map<String, Value>,
+) -> Result<(Vec<ImportedManifestEntry>, Option<ImportedMonitoringConfig>), ApiError> {
+    let manifests = if let Some(raw_manifests) = root.get("manifests") {
+        let entries: Vec<ImportedManifestEntry> = serde_json::from_value(raw_manifests.clone())
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid manifests section: {e}")))?;
+        for entry in &entries {
+            if entry.name.trim().is_empty() {
+                return Err(ApiError::invalid_argument(
+                    "Imported manifest name cannot be empty",
+                ));
+            }
+            if entry.content.trim().is_empty() {
+                return Err(ApiError::invalid_argument(format!(
+                    "Imported manifest '{}' content cannot be empty",
+                    entry.name
+                )));
+            }
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+
+    let monitoring = if let Some(raw_mon) = root.get("monitoring") {
+        let mon: ImportedMonitoringConfig = serde_json::from_value(raw_mon.clone())
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid monitoring section: {e}")))?;
+        if mon.interval_s < 300 {
+            return Err(ApiError::invalid_argument(
+                "monitoring.interval_s must be >= 300 seconds",
+            ));
+        }
+        Some(mon)
+    } else {
+        None
+    };
+
+    Ok((manifests, monitoring))
+}
+
 fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError> {
     let Some(root) = raw.as_object() else {
         return Err(ApiError::invalid_argument(
@@ -513,7 +599,14 @@ fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError
     for (k, v) in root {
         if matches!(
             k.as_str(),
-            "vars" | "hosts" | "roles" | "role_vars" | "all" | "groups"
+            "vars"
+                | "hosts"
+                | "roles"
+                | "role_vars"
+                | "all"
+                | "groups"
+                | "manifests"
+                | "monitoring"
         ) {
             continue;
         }
@@ -546,6 +639,7 @@ fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError
         role_vars = Value::Object(Map::new());
     }
 
+    let (manifests, monitoring) = parse_imported_extras(root)?;
     let extracted_secrets = extract_and_strip_secrets(&mut vars, &mut hosts);
     Ok(NormalizedClusterDoc {
         vars,
@@ -553,6 +647,8 @@ fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError
         roles,
         role_vars,
         extracted_secrets,
+        manifests,
+        monitoring,
     })
 }
 
@@ -625,13 +721,31 @@ fn validate_normalized_doc(
     crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
 
     for (hname, hvars) in &flat.host_vars {
+        let mut leaf_hours: Option<u64> = None;
         if let Some(cv) = hvars.get("cert_validity")
             && !cv.is_null()
             && cv.as_str().is_none_or(|s| !s.trim().is_empty())
         {
-            crate::cert::parse_duration_value(cv).map_err(|e| {
+            let h = crate::cert::parse_duration_value(cv).map_err(|e| {
                 ApiError::invalid_argument(format!("Invalid cert_validity on host '{hname}': {e}"))
             })?;
+            leaf_hours = Some(h);
+        }
+        if let Some(ca_cv) = hvars.get("ca_cert_validity")
+            && !ca_cv.is_null()
+            && ca_cv.as_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            let ca_h = crate::cert::parse_duration_value(ca_cv).map_err(|e| {
+                ApiError::invalid_argument(format!(
+                    "Invalid ca_cert_validity on host '{hname}': {e}"
+                ))
+            })?;
+            let effective_leaf = leaf_hours.unwrap_or(crate::cert::DEFAULT_CERT_VALIDITY_HOURS);
+            if ca_h < effective_leaf {
+                return Err(ApiError::invalid_argument(format!(
+                    "ca_cert_validity ({ca_h}h) must be >= cert_validity ({effective_leaf}h) on host '{hname}'"
+                )));
+            }
         }
     }
 
@@ -733,6 +847,189 @@ async fn persist_extracted_secrets(
     Ok(())
 }
 
+async fn persist_imported_manifests(
+    store: &SqliteStore,
+    cid: &str,
+    manifests: &[ImportedManifestEntry],
+) -> Result<(), ApiError> {
+    for entry in manifests {
+        store
+            .upsert_manifest(UpsertManifestInput {
+                cluster_id: cid.to_owned(),
+                name: entry.name.trim().to_owned(),
+                enabled: entry.enabled,
+                apply_order: entry.apply_order,
+                is_template: entry.is_template,
+                content: entry.content.clone(),
+            })
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!(
+                    "failed to persist imported manifest '{}': {e}",
+                    entry.name
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+fn secret_utf8<'a>(secrets: &'a HashMap<String, Vec<u8>>, key: &str) -> Option<&'a str> {
+    secrets
+        .get(key)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn ensure_nested_object<'a>(
+    parent: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    let entry = parent
+        .entry(key.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    entry.as_object_mut()
+}
+
+fn hydrate_export_var_secrets(
+    vars_obj: &mut Map<String, Value>,
+    secrets: &HashMap<String, Vec<u8>>,
+) {
+    if let Some(pw) = secret_utf8(secrets, "ssh_password") {
+        vars_obj.insert("ansible_ssh_pass".to_owned(), Value::String(pw.to_owned()));
+    }
+    if let Some(pw) = secret_utf8(secrets, "become_password") {
+        vars_obj.insert(
+            "ansible_become_pass".to_owned(),
+            Value::String(pw.to_owned()),
+        );
+    }
+    if let Some(key) = secret_utf8(secrets, "ssh_private_key") {
+        vars_obj.insert(
+            "ssh_private_key_pem".to_owned(),
+            Value::String(key.to_owned()),
+        );
+    }
+    if let Some(pp) = secret_utf8(secrets, "ssh_private_key_passphrase") {
+        vars_obj.insert(
+            "ssh_private_key_passphrase".to_owned(),
+            Value::String(pp.to_owned()),
+        );
+    }
+
+    let reg_pw = secret_utf8(secrets, "registry_password");
+    let reg_ab = secret_utf8(secrets, "registry_auth_basic");
+    let reg_ca = secret_utf8(secrets, "registry_ca_crt");
+    if (reg_pw.is_some() || reg_ab.is_some() || reg_ca.is_some())
+        && let Some(reg_obj) = ensure_nested_object(vars_obj, "registry")
+    {
+        if let Some(pw) = reg_pw {
+            reg_obj.insert("password".to_owned(), Value::String(pw.to_owned()));
+        }
+        if let Some(ab) = reg_ab {
+            reg_obj.insert("auth_basic".to_owned(), Value::String(ab.to_owned()));
+        }
+        if let Some(ca) = reg_ca {
+            reg_obj.insert("ca_cert_pem".to_owned(), Value::String(ca.to_owned()));
+        }
+    }
+
+    for (k, raw_bytes) in secrets {
+        let Ok(plain) = std::str::from_utf8(raw_bytes) else {
+            continue;
+        };
+        if plain.is_empty() {
+            continue;
+        }
+        if let Some(rest) = k.strip_prefix("source_auth:")
+            && let Some(reg_host) = rest.strip_suffix(":password")
+            && let Some(img_sync) = ensure_nested_object(vars_obj, "image_sync")
+            && let Some(source_auths) = ensure_nested_object(img_sync, "source_auths")
+            && let Some(entry_obj) = ensure_nested_object(source_auths, reg_host)
+        {
+            entry_obj.insert("password".to_owned(), Value::String(plain.to_owned()));
+        }
+    }
+}
+
+fn hydrate_export_host_secrets(
+    hosts_obj: &mut Map<String, Value>,
+    secrets: &HashMap<String, Vec<u8>>,
+) {
+    for (k, raw_bytes) in secrets {
+        let Ok(plain) = std::str::from_utf8(raw_bytes) else {
+            continue;
+        };
+        if plain.is_empty() {
+            continue;
+        }
+        let Some(rest) = k.strip_prefix("host:") else {
+            continue;
+        };
+        let (hname, field) = if let Some(h) = rest.strip_suffix(":ssh_password") {
+            (h, "ansible_ssh_pass")
+        } else if let Some(h) = rest.strip_suffix(":become_password") {
+            (h, "ansible_become_pass")
+        } else {
+            continue;
+        };
+        if let Some(host_val) = hosts_obj.get_mut(hname) {
+            if let Some(ip_str) = host_val.as_str().map(str::to_owned) {
+                let mut m = Map::new();
+                m.insert("ip".to_owned(), Value::String(ip_str));
+                m.insert(field.to_owned(), Value::String(plain.to_owned()));
+                *host_val = Value::Object(m);
+            } else if let Some(hm) = host_val.as_object_mut() {
+                hm.insert(field.to_owned(), Value::String(plain.to_owned()));
+            }
+        }
+    }
+}
+
+fn build_full_export_json(
+    cluster: &ClusterRecord,
+    rev: &ClusterRevisionRecord,
+    secrets: &HashMap<String, Vec<u8>>,
+    manifests: &[ClusterManifestRecord],
+) -> Value {
+    let mut doc = revision_to_inventory_json(rev, None);
+    if let Some(root) = doc.as_object_mut() {
+        if let Some(vars_obj) = ensure_nested_object(root, "vars") {
+            hydrate_export_var_secrets(vars_obj, secrets);
+        }
+        if let Some(hosts_obj) = ensure_nested_object(root, "hosts") {
+            hydrate_export_host_secrets(hosts_obj, secrets);
+        }
+
+        root.insert(
+            "monitoring".to_owned(),
+            serde_json::json!({
+                "enabled": cluster.monitor_enabled,
+                "interval_s": cluster.monitor_interval_s,
+            }),
+        );
+
+        if !manifests.is_empty() {
+            let list: Vec<ImportedManifestEntry> = manifests
+                .iter()
+                .map(|m| ImportedManifestEntry {
+                    name: m.name.clone(),
+                    enabled: m.enabled,
+                    apply_order: m.apply_order,
+                    is_template: m.is_template,
+                    content: m.content.clone(),
+                })
+                .collect();
+            if let Ok(val) = serde_json::to_value(list) {
+                root.insert("manifests".to_owned(), val);
+            }
+        }
+    }
+    doc
+}
+
 /// Lists all managed clusters (`GET /api/v1/clusters`).
 ///
 /// # Errors
@@ -815,6 +1112,9 @@ pub async fn create_cluster(
     };
     let cid = generate_cluster_id();
 
+    let monitor_enabled = norm.monitoring.is_some_and(|m| m.enabled);
+    let monitor_interval_s = norm.monitoring.map_or(300, |m| m.interval_s);
+
     let created = state
         .store()
         .create_cluster(CreateClusterInput {
@@ -823,8 +1123,8 @@ pub async fn create_cluster(
             description,
             status,
             configured,
-            monitor_enabled: false,
-            monitor_interval_s: 300,
+            monitor_enabled,
+            monitor_interval_s,
         })
         .await
         .map_err(|e| ApiError::internal(format!("failed to create cluster: {e}")))?;
@@ -846,6 +1146,7 @@ pub async fn create_cluster(
         .map_err(|e| ApiError::internal(format!("failed to persist initial revision: {e}")))?;
 
     persist_extracted_secrets(state.store(), &cid, &norm.extracted_secrets).await?;
+    persist_imported_manifests(state.store(), &cid, &norm.manifests).await?;
 
     let refreshed = state
         .store()
@@ -1090,6 +1391,8 @@ pub async fn get_cluster_config(
         roles: rev.roles_json.clone(),
         role_vars: rev.role_vars_json.clone(),
         extracted_secrets: Vec::new(),
+        manifests: Vec::new(),
+        monitoring: None,
     };
     let (flat, configured, warnings) = validate_normalized_doc(&norm)?;
     let inventory = revision_to_inventory_json(&rev, Some(&secret_fingerprints));
@@ -1168,6 +1471,21 @@ pub async fn put_cluster_config(
         .map_err(|e| ApiError::internal(format!("failed to save revision: {e}")))?;
 
     persist_extracted_secrets(state.store(), &cid, &norm.extracted_secrets).await?;
+    persist_imported_manifests(state.store(), &cid, &norm.manifests).await?;
+    if let Some(mon) = norm.monitoring {
+        let _ = state
+            .store()
+            .update_cluster(
+                &cid,
+                UpdateClusterInput {
+                    monitor_enabled: Some(mon.enabled),
+                    monitor_interval_s: Some(mon.interval_s),
+                    ..UpdateClusterInput::default()
+                },
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to apply monitoring config: {e}")))?;
+    }
     let secret_fingerprints = state
         .store()
         .secret_fingerprints(&cid)
@@ -1239,6 +1557,21 @@ pub async fn patch_cluster_config(
         .map_err(|e| ApiError::internal(format!("failed to save patched revision: {e}")))?;
 
     persist_extracted_secrets(state.store(), &cid, &norm.extracted_secrets).await?;
+    persist_imported_manifests(state.store(), &cid, &norm.manifests).await?;
+    if let Some(mon) = norm.monitoring {
+        let _ = state
+            .store()
+            .update_cluster(
+                &cid,
+                UpdateClusterInput {
+                    monitor_enabled: Some(mon.enabled),
+                    monitor_interval_s: Some(mon.interval_s),
+                    ..UpdateClusterInput::default()
+                },
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to apply monitoring config: {e}")))?;
+    }
     let secret_fingerprints = state
         .store()
         .secret_fingerprints(&cid)
@@ -1298,13 +1631,13 @@ pub async fn reset_cluster_config(
     }))
 }
 
-/// Exports a sanitized `YAML` or `JSON` configuration document (`GET /api/v1/clusters/{cid}/config/export`).
-///
-/// Exported documents never include plaintext secrets or `master.key`-bound ciphertexts.
+/// Exports a complete, directly re-importable `YAML` or `JSON` configuration document
+/// (`GET /api/v1/clusters/{cid}/config/export`), including decrypted cluster credentials,
+/// SSH private key/CA, custom manifests, and monitoring policy.
 ///
 /// # Errors
 ///
-/// Returns [`ApiError`] (`404` or `500`) if the cluster or revision is missing.
+/// Returns [`ApiError`] (`404` or `500`) if the cluster, revision, or secrets fail to load.
 pub async fn export_cluster_config(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
@@ -1318,19 +1651,27 @@ pub async fn export_cluster_config(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Cluster '{cid}' has no configuration")))?;
+    let plain_secrets =
+        state.store().decrypt_all_secrets(&cid).await.map_err(|e| {
+            ApiError::internal(format!("failed to decrypt secrets for export: {e}"))
+        })?;
+    let manifests = state
+        .store()
+        .list_manifests(&cid, false)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to list manifests for export: {e}")))?;
 
-    // Pure sanitized export (no secrets, no ciphertexts)
-    let clean_doc = revision_to_inventory_json(&rev, None);
+    let full_doc = build_full_export_json(&cluster, &rev, &plain_secrets, &manifests);
     let as_json = query
         .format
         .as_deref()
         .is_some_and(|f| f.eq_ignore_ascii_case("json"));
     let (content, mime, ext) = if as_json {
-        let s = serde_json::to_string_pretty(&clean_doc)
+        let s = serde_json::to_string_pretty(&full_doc)
             .map_err(|e| ApiError::internal(format!("JSON export error: {e}")))?;
         (s, "application/json", "json")
     } else {
-        let s = serde_yml::to_string(&clean_doc)
+        let s = serde_yml::to_string(&full_doc)
             .map_err(|e| ApiError::internal(format!("YAML export error: {e}")))?;
         (s, "application/x-yaml", "yaml")
     };
@@ -1407,6 +1748,8 @@ pub async fn rollback_cluster_config(
         roles: rolled.roles_json.clone(),
         role_vars: rolled.role_vars_json.clone(),
         extracted_secrets: Vec::new(),
+        manifests: Vec::new(),
+        monitoring: None,
     };
     let (_flat, configured, _warnings) = validate_normalized_doc(&norm)?;
     let status = if configured {

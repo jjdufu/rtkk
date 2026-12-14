@@ -85,11 +85,18 @@ const CILIUM_ROUTING_MODE_OPTIONS: readonly SelectOption[] = [
   { value: "native", label: "同二层直连 (native)" },
 ];
 
-const VALIDITY_OPTIONS: readonly SelectOption[] = [
-  { value: "867240h", label: "99 年 (867240h)" },
-  { value: "87600h", label: "10 年 (87600h)" },
-  { value: "26280h", label: "3 年 (26280h)" },
-  { value: "8760h", label: "1 年 (8760h)" },
+const CA_VALIDITY_PRESETS: readonly { readonly value: string; readonly label: string }[] = [
+  { value: "867240h", label: "99 年" },
+  { value: "30y", label: "30 年" },
+  { value: "10y", label: "10 年" },
+];
+
+const LEAF_VALIDITY_PRESETS: readonly { readonly value: string; readonly label: string }[] = [
+  { value: "867240h", label: "99 年" },
+  { value: "10y", label: "10 年" },
+  { value: "5y", label: "5 年" },
+  { value: "3y", label: "3 年" },
+  { value: "1y", label: "1 年" },
 ];
 
 function asRecord(val: unknown): Record<string, unknown> {
@@ -556,7 +563,7 @@ export function ClusterStudioPage() {
 
   if (!activeClusterId) {
     return (
-      <div className="max-w-6xl">
+      <div className="w-full min-w-0">
         <StateView
           loading={false}
           error={null}
@@ -692,7 +699,7 @@ export function ClusterStudioPage() {
   const evictionHard = asRecord(activeRoleVars["eviction_hard"]);
 
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4 w-full min-w-0">
       <div className="park-card p-3.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="font-semibold">{activeCluster?.name ?? activeClusterId}</span>
@@ -970,12 +977,68 @@ export function ClusterStudioPage() {
                           className="park-input font-mono-code"
                         />
                       </div>
-                      <Select
-                        label="证书有效期"
-                        value={asString(varsRec["cert_validity"], "867240h")}
-                        options={VALIDITY_OPTIONS}
-                        onChange={(v) => updateVarField("cert_validity", v)}
-                      />
+                      <div className="space-y-1.5">
+                        <label htmlFor="studio-ca-validity" className="block text-xs font-medium">
+                          CA 有效期
+                        </label>
+                        <input
+                          id="studio-ca-validity"
+                          type="text"
+                          value={asString(varsRec["ca_cert_validity"], "867240h")}
+                          onChange={(e) => updateVarField("ca_cert_validity", e.target.value)}
+                          placeholder="867240h / 30y / 10y"
+                          className="park-input font-mono-code tabular-nums"
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {CA_VALIDITY_PRESETS.map((p) => {
+                            const active =
+                              asString(varsRec["ca_cert_validity"], "867240h") === p.value;
+                            return (
+                              <button
+                                key={p.value}
+                                type="button"
+                                onClick={() => updateVarField("ca_cert_validity", p.value)}
+                                className={`park-badge cursor-pointer transition-colors ${
+                                  active ? "park-badge-blue" : ""
+                                }`}
+                              >
+                                {p.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <label htmlFor="studio-leaf-validity" className="block text-xs font-medium">
+                          叶证书有效期
+                        </label>
+                        <input
+                          id="studio-leaf-validity"
+                          type="text"
+                          value={asString(varsRec["cert_validity"], "867240h")}
+                          onChange={(e) => updateVarField("cert_validity", e.target.value)}
+                          placeholder="867240h / 3y / 1y"
+                          className="park-input font-mono-code tabular-nums"
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {LEAF_VALIDITY_PRESETS.map((p) => {
+                            const active =
+                              asString(varsRec["cert_validity"], "867240h") === p.value;
+                            return (
+                              <button
+                                key={p.value}
+                                type="button"
+                                onClick={() => updateVarField("cert_validity", p.value)}
+                                className={`park-badge cursor-pointer transition-colors ${
+                                  active ? "park-badge-blue" : ""
+                                }`}
+                              >
+                                {p.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
                     <div>
                       <label className="block mb-1 text-xs font-medium">NTP 服务器（逗号分隔）</label>

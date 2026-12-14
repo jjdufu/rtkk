@@ -1,22 +1,23 @@
-import { AlertCircle, Eye, EyeOff, KeyRound, Palette } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, KeyRound, Moon, Sun } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { ThemeEditorDrawer } from "../components/layout/ThemeEditorDrawer";
+import { AutoThemeIcon } from "../components/layout/TopBar";
 import { Button } from "../components/primitives/Button";
 import { fetchHealth, loginWithToken, type HealthResponse } from "../lib/api/auth";
 import { ApiClientError } from "../lib/api/client";
 import { formatUptimeSecs } from "../lib/format";
+import { formatThemeLabel, useTheme } from "../lib/theme";
 
 export interface LoginPageProps {
   onLoginSuccess: () => void;
 }
 
 export function LoginPage({ onLoginSuccess }: LoginPageProps) {
+  const { mode, toggleTheme } = useTheme();
   const [token, setToken] = useState("");
   const [reveal, setReveal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [themeOpen, setThemeOpen] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -53,129 +54,132 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
     }
   };
 
+  const themeLabel = formatThemeLabel(mode);
+
   return (
     <div
-      className="min-h-screen w-full flex flex-col justify-between p-4"
-      style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
+      className="min-h-screen w-full flex flex-col rtkk-auth-stage overflow-hidden"
+      style={{ color: "var(--text)" }}
     >
-      <div className="flex items-center justify-between max-w-5xl w-full mx-auto py-2">
-        <div className="flex items-center gap-2">
-          <span
-            className="w-7 h-7 inline-flex items-center justify-center text-xs font-bold"
-            style={{
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-fg)",
-              borderRadius: "var(--radius-md)",
-            }}
-          >
-            R
-          </span>
-          <span className="font-semibold text-sm">RTKK</span>
+      <header className="relative z-10 flex items-center justify-between gap-2 px-5 md:px-6 py-4 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           {health ? (
             <span className="park-badge tabular-nums font-mono-code">
               v{health.version} · {formatUptimeSecs(health.uptime_secs)}
             </span>
           ) : null}
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          icon={<Palette size={14} />}
-          onClick={() => setThemeOpen(true)}
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={`切换主题：${themeLabel}`}
+          title={`主题：${themeLabel}`}
+          data-testid="login-theme-btn"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer transition-colors"
         >
-          主题
-        </Button>
-      </div>
+          {mode === "auto" ? (
+            <AutoThemeIcon />
+          ) : mode === "dark" ? (
+            <Moon size={16} />
+          ) : (
+            <Sun size={16} />
+          )}
+        </button>
+      </header>
 
-      <div className="w-full max-w-md mx-auto my-8">
-        <div className="park-card p-6 space-y-5">
-          <div className="flex items-center gap-2.5">
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center px-4 pb-12">
+        <div className="w-full max-w-[400px] space-y-6">
+          <div className="flex flex-col items-center text-center space-y-2.5 select-none">
             <span
-              className="w-9 h-9 inline-flex items-center justify-center border shrink-0"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl"
               style={{
-                backgroundColor: "var(--bg)",
-                borderColor: "var(--border)",
-                borderRadius: "var(--radius-md)",
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-fg)",
+                boxShadow:
+                  "0 10px 28px -6px color-mix(in srgb, var(--accent) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.32)",
               }}
             >
-              <KeyRound size={17} />
+              <KeyRound size={20} />
             </span>
-            <div>
-              <h1 className="text-base font-semibold m-0" style={{ color: "var(--text)" }}>
+            <div className="space-y-1">
+              <div className="text-xl font-semibold tracking-tight" style={{ color: "var(--text)" }}>
+                RTKK
+              </div>
+              <h1 className="text-xs font-medium m-0" style={{ color: "var(--text-muted)" }}>
                 控制台认证
               </h1>
-              <p className="text-xs m-0 mt-0.5 font-mono-code" style={{ color: "var(--text-muted)" }}>
-                admin.token
-              </p>
             </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label
-                htmlFor="rtkk-admin-token"
-                className="block mb-1.5 text-xs font-medium"
-                style={{ color: "var(--text)" }}
-              >
-                管理令牌
-              </label>
-              <div className="relative flex items-center">
-                <input
-                  id="rtkk-admin-token"
-                  name="token"
-                  type={reveal ? "text" : "password"}
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                  placeholder="粘贴 43 位管理令牌"
-                  autoComplete="current-password"
-                  autoFocus
-                  className="park-input font-mono-code pr-9"
-                />
-                <button
-                  type="button"
-                  aria-label={reveal ? "隐藏令牌" : "显示令牌"}
-                  onClick={() => setReveal((prev) => !prev)}
-                  className="absolute right-2 p-1 inline-flex items-center cursor-pointer"
-                  style={{ color: "var(--text-muted)" }}
+          <div className="w-full rounded-2xl border p-6 sm:p-7 rtkk-glass-card">
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="rtkk-admin-token"
+                  className="block mb-1.5 text-xs font-medium"
+                  style={{ color: "var(--text)" }}
                 >
-                  {reveal ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
+                  管理令牌
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    id="rtkk-admin-token"
+                    name="token"
+                    type={reveal ? "text" : "password"}
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                    placeholder="admin.token"
+                    autoComplete="current-password"
+                    autoFocus
+                    className="park-input h-9 font-mono-code pr-9"
+                  />
+                  <button
+                    type="button"
+                    aria-label={reveal ? "隐藏令牌" : "显示令牌"}
+                    onClick={() => setReveal((prev) => !prev)}
+                    className="absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer"
+                  >
+                    {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
               </div>
-            </div>
 
-            {errorMsg ? (
-              <div
-                role="alert"
-                className="p-2.5 border flex items-start gap-2 text-xs"
-                style={{
-                  backgroundColor: "var(--bg)",
-                  borderColor: "var(--danger)",
-                  color: "var(--danger)",
-                  borderRadius: "var(--radius-md)",
-                }}
-              >
-                <AlertCircle size={15} className="shrink-0 mt-0.5" />
-                <span className="break-words">{errorMsg}</span>
+              {errorMsg ? (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-md border flex items-start gap-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--status-err-bg)",
+                    borderColor: "var(--status-err-border)",
+                    color: "var(--status-err-fg)",
+                  }}
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                  <span className="break-words">{errorMsg}</span>
+                </div>
+              ) : null}
+
+              <div className="pt-1">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={submitting}
+                  className="w-full h-9"
+                >
+                  {submitting ? "验证中…" : "登录"}
+                </Button>
               </div>
-            ) : null}
-
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={submitting}
-              className="w-full"
-            >
-              {submitting ? "验证中…" : "登录"}
-            </Button>
-          </form>
+            </form>
+          </div>
         </div>
-      </div>
+      </main>
 
-      <div className="text-center text-xs py-2 tabular-nums font-mono-code" style={{ color: "var(--text-muted)" }}>
+      <footer
+        className="relative z-10 text-center text-[11px] py-3 tabular-nums font-mono-code"
+        style={{ color: "color-mix(in srgb, var(--text-muted) 75%, transparent)" }}
+      >
         127.0.0.1:19912
-      </div>
-
-      <ThemeEditorDrawer open={themeOpen} onOpenChange={setThemeOpen} />
+      </footer>
     </div>
   );
 }

@@ -30,33 +30,28 @@ export function Dialog({
     >
       <Portal>
         <ArkDialog.Backdrop
-          className="fixed inset-0"
-          style={{ backgroundColor: "rgba(9, 9, 11, 0.55)", zIndex: 80 }}
+          className="fixed inset-0 rtkk-glass-backdrop rtkk-backdrop-enter"
+          style={{ zIndex: 80 }}
         />
         <ArkDialog.Positioner
           className="fixed inset-0 flex items-center justify-center p-4 overflow-y-auto"
           style={{ zIndex: 81 }}
         >
           <ArkDialog.Content
-            className={`w-full ${maxWidthClass} border shadow-xl p-5`}
-            style={{
-              backgroundColor: "var(--bg)",
-              color: "var(--text)",
-              borderColor: "var(--border)",
-              borderRadius: "var(--radius-md)",
-            }}
+            className={`w-full ${maxWidthClass} max-h-[88vh] rounded-xl border flex flex-col overflow-hidden rtkk-glass-dialog rtkk-modal-enter`}
+            style={{ color: "var(--text)" }}
           >
-            <div className="flex items-start justify-between gap-3 mb-3">
-              <div className="min-w-0">
+            <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-2.5 shrink-0">
+              <div className="min-w-0 space-y-0.5">
                 <ArkDialog.Title
-                  className="text-base font-semibold leading-snug"
+                  className="text-sm font-semibold leading-snug"
                   style={{ color: "var(--text)" }}
                 >
                   {title}
                 </ArkDialog.Title>
                 {description ? (
                   <ArkDialog.Description
-                    className="mt-1 text-xs leading-relaxed"
+                    className="text-xs leading-relaxed"
                     style={{ color: "var(--text-muted)" }}
                   >
                     {description}
@@ -65,16 +60,19 @@ export function Dialog({
               </div>
               <ArkDialog.CloseTrigger
                 aria-label="关闭"
-                className="inline-flex items-center justify-center p-1 cursor-pointer"
-                style={{ color: "var(--text-muted)", borderRadius: "var(--radius-md)" }}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer shrink-0"
               >
-                <X size={16} />
+                <X size={15} />
               </ArkDialog.CloseTrigger>
             </div>
 
-            <div className="text-[13px]">{children}</div>
+            <div className="flex-1 overflow-y-auto px-5 py-3 text-xs">{children}</div>
 
-            {footer ? <div className="mt-5 flex items-center justify-end gap-2">{footer}</div> : null}
+            {footer ? (
+              <div className="px-5 pt-2.5 pb-4 flex items-center justify-end gap-2 shrink-0">
+                {footer}
+              </div>
+            ) : null}
           </ArkDialog.Content>
         </ArkDialog.Positioner>
       </Portal>

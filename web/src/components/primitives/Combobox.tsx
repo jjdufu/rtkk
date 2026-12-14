@@ -65,28 +65,19 @@ export function Combobox({
         </ArkCombobox.Label>
       ) : null}
       <ArkCombobox.Control className="relative flex items-center">
-        <ArkCombobox.Input
-          placeholder={placeholder}
-          className="park-input pr-8"
-        />
+        <ArkCombobox.Input placeholder={placeholder} className="park-input pr-8" />
         <ArkCombobox.Trigger
           aria-label={label ?? "展开选项"}
-          className="absolute right-2 inline-flex items-center justify-center p-1 cursor-pointer"
-          style={{ color: "var(--text-muted)" }}
+          className="absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer"
         >
-          <ChevronsUpDown size={14} />
+          <ChevronsUpDown size={13} />
         </ArkCombobox.Trigger>
       </ArkCombobox.Control>
       <Portal>
-        <ArkCombobox.Positioner style={{ zIndex: 70 }}>
+        <ArkCombobox.Positioner style={{ zIndex: 90 }}>
           <ArkCombobox.Content
-            className="max-h-60 overflow-y-auto p-1 border shadow-lg"
-            style={{
-              backgroundColor: "var(--bg)",
-              color: "var(--text)",
-              borderColor: "var(--border)",
-              borderRadius: "var(--radius-md)",
-            }}
+            className="max-h-60 overflow-y-auto p-1 rounded-lg border rtkk-glass-popover space-y-0.5"
+            style={{ color: "var(--text)" }}
           >
             {collection.items.length === 0 ? (
               <div className="px-2.5 py-2 text-xs" style={{ color: "var(--text-muted)" }}>
@@ -97,16 +88,11 @@ export function Combobox({
                 <ArkCombobox.Item
                   key={item.value}
                   item={item}
-                  className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[13px] cursor-pointer"
-                  style={{
-                    borderRadius: "var(--radius-md)",
-                    backgroundColor: item.value === value ? "var(--surface-2)" : "transparent",
-                    color: "var(--text)",
-                  }}
+                  className="rtkk-select-item px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors"
                 >
                   <ArkCombobox.ItemText className="truncate">{item.label}</ArkCombobox.ItemText>
-                  <ArkCombobox.ItemIndicator>
-                    <Check size={14} />
+                  <ArkCombobox.ItemIndicator style={{ color: "var(--accent)" }}>
+                    <Check size={13} />
                   </ArkCombobox.ItemIndicator>
                 </ArkCombobox.Item>
               ))

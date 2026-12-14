@@ -61,9 +61,9 @@ fn collect_shell_commands(tasks: &[Task], out: &mut Vec<String>) {
 
 #[tokio::test]
 async fn harden_and_scale_playbooks_compile_and_enforce_safety_invariants() -> Result<(), String> {
-    if BUILTIN_ASSETS.len() != 28 {
+    if BUILTIN_ASSETS.len() != 29 {
         return Err(format!(
-            "expected 28 built-in assets in Stage 3.3, got {}",
+            "expected 29 built-in assets, got {}",
             BUILTIN_ASSETS.len()
         ));
     }
@@ -75,6 +75,23 @@ async fn harden_and_scale_playbooks_compile_and_enforce_safety_invariants() -> R
     let (harden_pb, _) = compile_playbook_from_store(&store, "harden").await?;
     let (scale_add_pb, _) = compile_playbook_from_store(&store, "scale-add").await?;
     let (scale_rem_pb, _) = compile_playbook_from_store(&store, "scale-remove").await?;
+    let (renew_pb, _) = compile_playbook_from_store(&store, "renew-certs").await?;
+
+    let renew_serial_etcd = renew_pb
+        .0
+        .iter()
+        .filter(|p| p.hosts == "etcd" && p.serial == Some(json!(1)))
+        .count();
+    let renew_serial_cp = renew_pb
+        .0
+        .iter()
+        .filter(|p| p.hosts == "kube_control_plane" && p.serial == Some(json!(1)))
+        .count();
+    if renew_serial_etcd < 2 || renew_serial_cp < 2 {
+        return Err(format!(
+            "renew-certs.yaml must roll etcd (Follower->Leader) and control plane (non-VIP->VIP) with serial:1, got etcd={renew_serial_etcd}, cp={renew_serial_cp}"
+        ));
+    }
 
     let serial_etcd_plays = harden_pb
         .0
@@ -121,6 +138,7 @@ async fn harden_and_scale_playbooks_compile_and_enforce_safety_invariants() -> R
         ("harden", &harden_pb),
         ("scale-add", &scale_add_pb),
         ("scale-remove", &scale_rem_pb),
+        ("renew-certs", &renew_pb),
     ] {
         let mut cmds = Vec::new();
         for p in &pb.0 {

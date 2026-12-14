@@ -206,8 +206,8 @@ export function OverviewPage({
             onSelectJob(row.id);
             onNavigate("/operations");
           }}
-          className="font-mono-code text-xs underline cursor-pointer"
-          style={{ color: "var(--text)" }}
+          className="font-mono-code text-xs hover:underline cursor-pointer"
+          style={{ color: "var(--xblue)" }}
         >
           {row.id}
         </button>
@@ -232,15 +232,15 @@ export function OverviewPage({
       header: "状态",
       render: (row) => (
         <span
-          className="park-badge"
-          style={{
-            borderColor:
-              row.status === "failed"
-                ? "var(--danger)"
-                : row.status === "succeeded"
-                  ? "var(--success)"
-                  : "var(--border)",
-          }}
+          className={`park-badge ${
+            row.status === "failed"
+              ? "park-badge-err"
+              : row.status === "succeeded"
+                ? "park-badge-ok"
+                : row.status === "running"
+                  ? "park-badge-blue"
+                  : ""
+          }`}
         >
           {jobStatusLabel(row.status)}
         </span>
@@ -270,7 +270,7 @@ export function OverviewPage({
   ];
 
   return (
-    <div className="space-y-5 max-w-6xl">
+    <div className="space-y-5 w-full min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
           {data ? (
@@ -331,13 +331,13 @@ export function OverviewPage({
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold m-0">全局多集群态势</h2>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
-                  <span className="park-badge" style={{ borderColor: "var(--success)" }}>
+                  <span className="park-badge park-badge-ok">
                     健康 {data.status_counts.healthy}
                   </span>
-                  <span className="park-badge" style={{ borderColor: "var(--warning)" }}>
+                  <span className="park-badge park-badge-warn">
                     降级 {data.status_counts.degraded}
                   </span>
-                  <span className="park-badge" style={{ borderColor: "var(--danger)" }}>
+                  <span className="park-badge park-badge-err">
                     异常 {data.status_counts.error}
                   </span>
                   <span className="park-badge">
@@ -372,10 +372,14 @@ export function OverviewPage({
                         key={cluster.id}
                         type="button"
                         onClick={() => setActiveClusterId(cluster.id)}
-                        className="park-card p-4 text-left space-y-2.5 cursor-pointer transition-colors"
+                        className="park-card park-card-interactive p-4 text-left space-y-2.5 cursor-pointer"
                         style={{
-                          borderColor: isActive ? "var(--accent)" : "var(--border)",
-                          boxShadow: isActive ? "0 0 0 1px var(--accent)" : "none",
+                          borderColor: isActive
+                            ? "color-mix(in srgb, var(--xblue) 60%, transparent)"
+                            : undefined,
+                          boxShadow: isActive
+                            ? "0 0 0 3px color-mix(in srgb, var(--xblue) 12%, transparent)"
+                            : undefined,
                         }}
                       >
                         <div className="flex items-center justify-between gap-2">

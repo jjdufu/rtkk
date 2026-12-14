@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 已挂载路由表（Mounted Routes · 共 61 条 · `check_routes.py` 双向强校验）
+## 1. 已挂载路由表（Mounted Routes · 共 62 条 · `check_routes.py` 双向强校验）
 
 <!-- MOUNTED_ROUTES_START -->
 | 方法 | 路由路径 | 鉴权级别 | 并发锁策略 | 处理模块 | 接口摘要 |
@@ -34,7 +34,7 @@
 | `PUT` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 全量替换集群配置并递增修订号，自动拆分敏感凭据加密入 `cluster_secrets` |
 | `PATCH` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 按 RFC 7396 Merge Patch 增量合并配置并递增修订号 |
 | `DELETE` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 将集群配置重置为干净空态骨架（生成新修订） |
-| `GET` | `/api/v1/clusters/{cid}/config/export` | `authenticated` | 无锁 | `routes/clusters.rs` | 导出纯净脱敏 `.yaml` / `.json`（不含明文或绑定 `master.key` 的密文） |
+| `GET` | `/api/v1/clusters/{cid}/config/export` | `authenticated` | 无锁 | `routes/clusters.rs` | 导出可直接一键重导的全量 `.yaml` / `.json`（含凭据、私钥/CA、自定义清单与巡检策略） |
 | `GET` | `/api/v1/clusters/{cid}/config/revisions` | `authenticated` | 无锁 | `routes/clusters.rs` | 分页列出集群历史配置修订快照 |
 | `POST` | `/api/v1/clusters/{cid}/config/rollback` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 生成 `source = 'rollback'` 新修订恢复历史拓扑，保留当前有效 `cluster_secrets` |
 | `POST` | `/api/v1/clusters/{cid}/config/validate` | `authenticated` | 无锁 | `routes/clusters.rs` | 只读校验候选集群配置并返回派生变量与告警 |
@@ -57,7 +57,7 @@
 | `DELETE` | `/api/v1/clusters/{cid}/harbor/projects/{project}/artifacts` | `authenticated` | 无锁 | `routes/harbor.rs` | 删除指定 Harbor 仓库下的目标 Artifact / Tag |
 | `POST` | `/api/v1/clusters/{cid}/harbor/mirror/plan` | `authenticated` | 无锁 | `routes/harbor.rs` | 批量解析原始镜像地址并预览 Harbor 透明目标路径 |
 | `POST` | `/api/v1/clusters/{cid}/harbor/mirror/import` | `authenticated` | `GlobalArtifacts::Write` | `routes/harbor.rs` | 异步拉取上游镜像并导入集群 Harbor 透明映射目录 |
-| `POST` | `/api/v1/clusters/{cid}/operations/run` | `authenticated` | 动态分作用域锁 | `routes/operations.rs` | 异步执行集群官方剧本（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`） |
+| `POST` | `/api/v1/clusters/{cid}/operations/run` | `authenticated` | 动态分作用域锁 | `routes/operations.rs` | 异步执行集群官方剧本（`deploy`/`harden`/`scale-add`/`scale-remove`/`renew-certs`/`cleanup`） |
 | `POST` | `/api/v1/clusters/{cid}/operations/prep-hosts` | `authenticated` | `ClusterLock(cid)` | `routes/operations.rs` | 异步执行集群主机名采集与 `/etc/hosts` 同步 |
 | `GET` | `/api/v1/clusters/{cid}/jobs` | `authenticated` | 无锁 | `routes/jobs.rs` | 分页检索指定集群的历史与运行中任务 |
 | `POST` | `/api/v1/clusters/{cid}/inspections/run` | `authenticated` | 避让 `ClusterLock(cid)` | `routes/inspections.rs` | 立即执行 12 项只读健康探针并落库评分与去重 `harden_tags`（写锁忙返 `409`） |
@@ -65,6 +65,7 @@
 | `GET` | `/api/v1/clusters/{cid}/inspections` | `authenticated` | 无锁 | `routes/inspections.rs` | 分页查询集群历史巡检报告 |
 | `PATCH` | `/api/v1/clusters/{cid}/monitoring` | `authenticated` | 无锁 | `routes/inspections.rs` | 开关定时巡检与调整周期（强制 `monitor_interval_s >= 300`） |
 | `GET` | `/api/v1/clusters/{cid}/pki/certificates` | `authenticated` | 无锁 | `routes/pki.rs` | 读取 SQLite `certificates` 公开元数据（严禁查询私钥密文列） |
+| `GET` | `/api/v1/clusters/{cid}/pki/live` | `authenticated` | 无锁 | `routes/pki.rs` | 只读 SSH 实时采集控制面、External etcd 与 Cilium 节点生效证书到期态 |
 | `POST` | `/api/v1/clusters/{cid}/pki/generate` | `authenticated` | `ClusterLock(cid)` | `routes/pki.rs` | 内存签发 ECDSA P-256 CA 或叶证书并加密私钥存入 SQLite |
 | `POST` | `/api/v1/clusters/{cid}/pki/verify` | `authenticated` | 无锁 | `routes/pki.rs` | 内存校验 SQLite 中证书、私钥匹配与 CA 签名链 |
 | `GET` | `/api/v1/clusters/{cid}/backups` | `authenticated` | 无锁 | `routes/pki.rs` | 列出集群加密灾备快照清单（仅元数据） |

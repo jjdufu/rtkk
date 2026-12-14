@@ -116,12 +116,12 @@ test_inventory_preserve_unmodified_secret() {
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.secret_fingerprints.ssh_password')" "$ssh_fp_before" "unmodified ssh secret fingerprint must remain identical"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.secret_fingerprints.registry_password')" "$reg_fp_before" "unmodified registry secret fingerprint must remain identical"
 
-  # Export must never leak plaintext secrets or mask placeholders
+  # Export must preserve real credentials (no mask placeholders) for 1-click full re-import
   local exp_code
   exp_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/config/export" -H "$AUTH_HDR")"
   assert_eq "$exp_code" "200" "GET config export must return 200"
   assert_contains "$(cat "$GATE_HTTP_BODY")" "10.0.0.222" "export must reflect updated dns_upstream"
-  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "$SEED_SSH_SECRET" "export must never contain plaintext ssh password"
+  assert_contains "$(cat "$GATE_HTTP_BODY")" "$SEED_SSH_SECRET" "export must include real ssh password for full re-import"
   assert_not_contains "$(cat "$GATE_HTTP_BODY")" "********" "export must not contain mask placeholders"
 
   local val_code

@@ -66,6 +66,13 @@ pub const BUILTIN_ASSETS: &[BuiltinAssetSeed] = &[
         content: include_str!("../../configs/scale-remove.yaml"),
     },
     BuiltinAssetSeed {
+        asset_path: "playbooks/renew-certs.yaml",
+        kind: AssetKind::Playbook,
+        logical_name: "renew-certs",
+        format: AssetFormat::Yaml,
+        content: include_str!("../../configs/renew-certs.yaml"),
+    },
+    BuiltinAssetSeed {
         asset_path: "roles/addon-metrics-server/defaults/main.yaml",
         kind: AssetKind::RoleDefaults,
         logical_name: "addon-metrics-server",

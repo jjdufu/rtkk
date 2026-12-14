@@ -17,6 +17,46 @@ export interface CertificatesListResponse {
   items: CertificateItem[];
 }
 
+export type LiveCertStatus = "ok" | "warn" | "critical" | "expired";
+
+export interface LiveClusterCertItem {
+  host: string;
+  ip: string;
+  group: string;
+  component: string;
+  path: string;
+  is_ca: boolean;
+  cn: string;
+  issuer: string;
+  not_after: string;
+  days_remaining: number;
+  status: LiveCertStatus;
+}
+
+export interface LiveCertHostError {
+  host: string;
+  ip: string;
+  error: string;
+}
+
+export interface LiveClusterCertSummary {
+  total: number;
+  ok: number;
+  warn: number;
+  critical: number;
+  expired: number;
+  min_leaf_days_remaining: number | null;
+  min_ca_days_remaining: number | null;
+  scanned_hosts: number;
+  unreachable_hosts: number;
+}
+
+export interface LiveClusterCertsResponse {
+  summary: LiveClusterCertSummary;
+  items: LiveClusterCertItem[];
+  host_errors: LiveCertHostError[];
+}
+
 export interface GenerateCertificatePayload {
   name: string;
   cn: string;
@@ -65,6 +105,13 @@ export function fetchCertificates(
   signal?: AbortSignal,
 ): Promise<CertificatesListResponse> {
   return apiRequest<CertificatesListResponse>(`${clusterBase(cid)}/pki/certificates`, { signal });
+}
+
+export function fetchLiveClusterCertificates(
+  cid: string,
+  signal?: AbortSignal,
+): Promise<LiveClusterCertsResponse> {
+  return apiRequest<LiveClusterCertsResponse>(`${clusterBase(cid)}/pki/live`, { signal });
 }
 
 export function generateCertificate(

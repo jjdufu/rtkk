@@ -1,6 +1,17 @@
-import { CheckCircle2, Download, KeyRound, Plus, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "../components/primitives/Button";
+import { Checkbox } from "../components/primitives/Checkbox";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
 import { Dialog } from "../components/primitives/Dialog";
 import { Select, type SelectOption } from "../components/primitives/Select";
@@ -9,18 +20,68 @@ import { Switch } from "../components/primitives/Switch";
 import { useToast } from "../components/primitives/Toast";
 import { useActiveCluster } from "../hooks/useActiveCluster";
 import { ApiClientError } from "../lib/api/client";
+import { startPlaybookOperation } from "../lib/api/operations";
 import {
   fetchBackupsList,
   fetchCertificates,
+  fetchLiveClusterCertificates,
   generateCertificate,
   triggerBackupsArchiveDownload,
   triggerKubeconfigDownload,
   verifyCertificate,
   type BackupItem,
   type CertificateItem,
+  type LiveCertStatus,
+  type LiveClusterCertItem,
+  type LiveClusterCertsResponse,
   type VerifyCertificateResponse,
 } from "../lib/api/pki";
 import { formatBytes, formatTimestampMs } from "../lib/format";
+
+const RENEW_SCOPE_OPTIONS: readonly { readonly tag: string; readonly label: string }[] = [
+  { tag: "k8s", label: "K8s 控制面" },
+  { tag: "etcd", label: "External etcd" },
+  { tag: "cilium", label: "Cilium Hubble" },
+];
+
+const RENEW_VALIDITY_PRESETS: readonly { readonly value: string; readonly label: string }[] = [
+  { value: "", label: "沿用配置" },
+  { value: "1y", label: "1 年" },
+  { value: "3y", label: "3 年" },
+  { value: "5y", label: "5 年" },
+  { value: "10y", label: "10 年" },
+  { value: "867240h", label: "99 年" },
+];
+
+function liveStatusLabel(status: LiveCertStatus): string {
+  switch (status) {
+    case "ok":
+      return "正常";
+    case "warn":
+      return "即将到期";
+    case "critical":
+      return "危急";
+    case "expired":
+      return "已过期";
+  }
+}
+
+function liveStatusBadgeClass(status: LiveCertStatus): string {
+  switch (status) {
+    case "ok":
+      return "park-badge park-badge-ok";
+    case "warn":
+      return "park-badge park-badge-warn";
+    case "critical":
+    case "expired":
+      return "park-badge park-badge-err";
+  }
+}
+
+export interface PkiPageProps {
+  onNavigate?: (path: string) => void;
+  onSelectJob?: (jobId: string) => void;
+}
 
 const CERT_VALIDITY_OPTIONS: readonly SelectOption[] = [
   { value: "867240h", label: "99 年 (867240h)" },
@@ -33,13 +94,21 @@ function stripCertNameFromPath(relPath: string): string {
   return file.replace(/\.(crt|pem)$/i, "");
 }
 
-export function PkiPage() {
+export function PkiPage({ onNavigate, onSelectJob }: PkiPageProps = {}) {
   const { pushToast } = useToast();
-  const { activeClusterId, setCreateModalOpen } = useActiveCluster();
+  const { activeClusterId, activeCluster, setCreateModalOpen } = useActiveCluster();
   const [certs, setCerts] = useState<CertificateItem[]>([]);
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [liveData, setLiveData] = useState<LiveClusterCertsResponse | null>(null);
+  const [scanningLive, setScanningLive] = useState(false);
+
+  const [renewOpen, setRenewOpen] = useState(false);
+  const [renewScopes, setRenewScopes] = useState<string[]>(["etcd", "k8s", "cilium"]);
+  const [renewValidity, setRenewValidity] = useState("");
+  const [renewing, setRenewing] = useState(false);
 
   const [genOpen, setGenOpen] = useState(false);
   const [certName, setCertName] = useState("");
@@ -80,8 +149,71 @@ export function PkiPage() {
   }, [activeClusterId]);
 
   useEffect(() => {
+    setLiveData(null);
     void loadAll();
   }, [loadAll]);
+
+  const handleScanLiveCerts = async () => {
+    if (!activeClusterId) {
+      return;
+    }
+    setScanningLive(true);
+    try {
+      const res = await fetchLiveClusterCertificates(activeClusterId);
+      setLiveData(res);
+      pushToast(
+        res.host_errors.length > 0 ? "info" : "success",
+        `已扫描 ${res.summary.scanned_hosts} 台节点 · 发现 ${res.summary.total} 份证书`,
+      );
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : "扫描节点证书失败");
+    } finally {
+      setScanningLive(false);
+    }
+  };
+
+  const toggleRenewScope = (tag: string, checked: boolean) => {
+    setRenewScopes((prev) => {
+      if (checked) {
+        return prev.includes(tag) ? prev : [...prev, tag];
+      }
+      return prev.filter((item) => item !== tag);
+    });
+  };
+
+  const handleStartRenew = async () => {
+    if (!activeClusterId) {
+      return;
+    }
+    if (renewScopes.length === 0) {
+      pushToast("error", "至少勾选一项续期范围");
+      return;
+    }
+    setRenewing(true);
+    try {
+      const extraVars: Record<string, unknown> = {};
+      if (renewValidity.trim()) {
+        extraVars["cert_validity"] = renewValidity.trim();
+      }
+      const res = await startPlaybookOperation(activeClusterId, {
+        playbook: "renew-certs",
+        tags: renewScopes,
+        extra_vars: extraVars,
+      });
+      setRenewOpen(false);
+      pushToast("success", `已启动证书滚动续期 (${res.job_id})`);
+      if (onSelectJob) {
+        onSelectJob(res.job_id);
+      }
+      if (onNavigate) {
+        onNavigate("/operations");
+      }
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : "启动续期任务失败");
+    } finally {
+      setRenewing(false);
+    }
+  };
 
   const caOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [{ value: "__self__", label: "自签名（无上级 CA）" }];
@@ -158,7 +290,7 @@ export function PkiPage() {
 
   if (!activeClusterId) {
     return (
-      <div className="max-w-6xl">
+      <div className="w-full min-w-0">
         <StateView
           loading={false}
           error={null}
@@ -289,18 +421,102 @@ export function PkiPage() {
     },
   ];
 
+  const liveColumns: DataTableColumn<LiveClusterCertItem>[] = [
+    {
+      key: "host",
+      header: "节点",
+      tabularNums: true,
+      render: (c) => (
+        <div className="font-mono-code text-xs">
+          <div className="font-medium">{c.host}</div>
+          <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            {c.ip}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "group",
+      header: "作用域",
+      render: (c) => <span className="park-badge font-mono-code">{c.group}</span>,
+    },
+    {
+      key: "component",
+      header: "组件",
+      render: (c) => (
+        <div className="min-w-0">
+          <div className="font-mono-code text-xs font-medium">{c.component}</div>
+          <div className="font-mono-code text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+            {c.path}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "type",
+      header: "类型",
+      render: (c) => <span className="park-badge">{c.is_ca ? "根 CA" : "叶证书"}</span>,
+    },
+    {
+      key: "cn",
+      header: "CN / 签发方",
+      render: (c) => (
+        <div className="font-mono-code text-xs min-w-0">
+          <div className="truncate">{c.cn}</div>
+          <div className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+            {c.issuer}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "expiry",
+      header: "到期 / 剩余",
+      tabularNums: true,
+      render: (c) => (
+        <span className="font-mono-code text-xs tabular-nums">
+          {c.not_after.slice(0, 10)} · {c.days_remaining} 天
+        </span>
+      ),
+    },
+    {
+      key: "status",
+      header: "状态",
+      align: "right",
+      render: (c) => <span className={liveStatusBadgeClass(c.status)}>{liveStatusLabel(c.status)}</span>,
+    },
+  ];
+
   const hasKubeconfig = backups.some((b) => b.category === "kubeconfig");
 
   return (
-    <div className="space-y-5 max-w-6xl">
+    <div className="space-y-5 w-full min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="park-badge tabular-nums">证书 {certs.length}</span>
+          <span className="park-badge tabular-nums">托管证书 {certs.length}</span>
           <span className="park-badge tabular-nums">加密备份 {backups.length}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            variant="secondary"
+            size="sm"
+            icon={<Activity size={13} />}
+            disabled={scanningLive || !activeCluster?.configured}
+            onClick={() => void handleScanLiveCerts()}
+          >
+            {scanningLive ? "扫描中…" : "扫描节点证书"}
+          </Button>
+          <Button
             variant="primary"
+            size="sm"
+            icon={<RotateCw size={13} />}
+            disabled={!activeCluster?.configured}
+            onClick={() => setRenewOpen(true)}
+          >
+            滚动续期
+          </Button>
+          <Button
+            variant="secondary"
             size="sm"
             icon={<Plus size={14} />}
             onClick={() => setGenOpen(true)}
@@ -338,6 +554,84 @@ export function PkiPage() {
 
       <StateView loading={loading} error={error} onRetry={() => void loadAll()}>
         <div className="space-y-6">
+          <section className="space-y-2.5" data-testid="live-cluster-certs-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
+                <Activity size={15} />
+                <span>集群在线证书</span>
+              </h2>
+              {liveData ? (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                  <span className="park-badge park-badge-ok">正常 {liveData.summary.ok}</span>
+                  <span className="park-badge park-badge-warn">
+                    预警 {liveData.summary.warn}
+                  </span>
+                  <span className="park-badge park-badge-err">
+                    危急 / 过期 {liveData.summary.critical + liveData.summary.expired}
+                  </span>
+                  {liveData.summary.min_leaf_days_remaining !== null ? (
+                    <span className="park-badge font-mono-code">
+                      叶证书最短 {liveData.summary.min_leaf_days_remaining} 天
+                    </span>
+                  ) : null}
+                  {liveData.summary.min_ca_days_remaining !== null ? (
+                    <span className="park-badge font-mono-code">
+                      CA 最短 {liveData.summary.min_ca_days_remaining} 天
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            {liveData && liveData.host_errors.length > 0 ? (
+              <div
+                className="park-card p-3 space-y-1 text-xs"
+                style={{ borderColor: "var(--status-warn-border)" }}
+              >
+                <div
+                  className="font-semibold inline-flex items-center gap-1.5"
+                  style={{ color: "var(--status-warn-fg)" }}
+                >
+                  <AlertTriangle size={13} />
+                  <span>部分节点扫描失败 ({liveData.host_errors.length})</span>
+                </div>
+                {liveData.host_errors.map((he) => (
+                  <div
+                    key={`${he.host}-${he.ip}`}
+                    className="font-mono-code text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {he.host} ({he.ip}): {he.error}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {liveData ? (
+              <DataTable
+                rows={liveData.items}
+                getRowKey={(c) => `${c.host}:${c.group}:${c.component}`}
+                columns={liveColumns}
+                emptyText="目标节点未检测到已部署证书"
+              />
+            ) : (
+              <div className="park-card p-5 flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  按需通过 SSH 实时采集 K8s 控制面、External etcd 与 Cilium 证书到期状态
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Activity size={13} />}
+                  disabled={scanningLive || !activeCluster?.configured}
+                  onClick={() => void handleScanLiveCerts()}
+                >
+                  {scanningLive ? "扫描中…" : "扫描节点证书"}
+                </Button>
+              </div>
+            )}
+          </section>
+
           <section className="space-y-2.5">
             <h2 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
               <ShieldCheck size={15} />
@@ -367,6 +661,77 @@ export function PkiPage() {
           </section>
         </div>
       </StateView>
+
+      <Dialog
+        open={renewOpen}
+        onOpenChange={setRenewOpen}
+        title="集群证书滚动续期"
+        footer={
+          <>
+            <Button variant="secondary" disabled={renewing} onClick={() => setRenewOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={renewing || renewScopes.length === 0}
+              onClick={() => void handleStartRenew()}
+            >
+              {renewing ? "启动中…" : "开始续期"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <div className="text-xs font-medium">续期范围</div>
+            <div className="flex flex-wrap gap-4">
+              {RENEW_SCOPE_OPTIONS.map((opt) => (
+                <Checkbox
+                  key={opt.tag}
+                  checked={renewScopes.includes(opt.tag)}
+                  label={opt.label}
+                  onChange={(checked) => toggleRenewScope(opt.tag, checked)}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="renew-cert-validity" className="block text-xs font-medium">
+              叶证书有效期（留空沿用集群配置）
+            </label>
+            <input
+              id="renew-cert-validity"
+              type="text"
+              value={renewValidity}
+              onChange={(e) => setRenewValidity(e.target.value)}
+              placeholder="1y / 3y / 10y / 867240h"
+              className="park-input font-mono-code tabular-nums"
+            />
+            <div className="flex flex-wrap gap-1">
+              {RENEW_VALIDITY_PRESETS.map((p) => {
+                const active = renewValidity === p.value;
+                return (
+                  <button
+                    key={p.value || "default"}
+                    type="button"
+                    onClick={() => setRenewValidity(p.value)}
+                    className={`park-badge cursor-pointer transition-colors ${
+                      active ? "park-badge-blue" : ""
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+            复用现存根 CA 仅续期叶证书；前置自动加密备份旧证书并按 Follower → Leader、非 VIP → VIP 逐台滚动重启，高可用集群业务零中断，全程离线执行。
+          </div>
+        </div>
+      </Dialog>
 
       <Dialog
         open={genOpen}

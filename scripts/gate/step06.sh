@@ -28,7 +28,14 @@ test_playbook_outline_and_tagged_run() {
   local cat_code
   cat_code="$(http_status GET "${GATE_BASE_URL}/api/v1/playbooks" -H "$AUTH_HDR")"
   assert_eq "$cat_code" "200" "GET /api/v1/playbooks must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.items | length')" "6" "must expose all 6 official read-only playbooks"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.items | length')" "7" "must expose all 7 official read-only playbooks"
+
+  local renew_outline_code
+  renew_outline_code="$(http_status GET "${GATE_BASE_URL}/api/v1/playbooks/renew-certs/outline" -H "$AUTH_HDR")"
+  assert_eq "$renew_outline_code" "200" "GET /api/v1/playbooks/renew-certs/outline must return 200"
+  assert_contains "$(cat "$GATE_HTTP_BODY")" '"etcd"' "renew-certs outline must expose etcd tag"
+  assert_contains "$(cat "$GATE_HTTP_BODY")" '"k8s"' "renew-certs outline must expose k8s tag"
+  assert_contains "$(cat "$GATE_HTTP_BODY")" '"cilium"' "renew-certs outline must expose cilium tag"
 
   local code
   code="$(http_status GET "${GATE_BASE_URL}/api/v1/playbooks/deploy/outline" -H "$AUTH_HDR")"
@@ -120,6 +127,18 @@ test_pki_api_gen_inspect_verify() {
     -d '{"cert_rel_path":"custom/harbor-tls.crt","key_rel_path":"custom/harbor-tls.key","ca_rel_path":"custom/registry-ca.crt"}')"
   assert_eq "$ver_code" "200" "POST pki/verify must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.valid')" "true" "leaf cert + key + CA chain must verify valid=true"
+
+  local live_code
+  live_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/live" -H "$AUTH_HDR")"
+  assert_eq "$live_code" "200" "GET pki/live must return 200"
+  json_field "$GATE_HTTP_BODY" '.summary.scanned_hosts' >/dev/null
+
+  # Reject ca_cert_validity shorter than cert_validity
+  local bad_ca_code
+  bad_ca_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"vars":{"ca_cert_validity":"1y","cert_validity":"3y"}}')"
+  assert_eq "$bad_ca_code" "400" "ca_cert_validity < cert_validity must return 400"
 }
 
 test_backup_archive_stream() {

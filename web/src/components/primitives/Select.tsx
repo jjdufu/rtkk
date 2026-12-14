@@ -65,58 +65,45 @@ export function Select({
       <ArkSelect.Control>
         <ArkSelect.Trigger
           aria-label={ariaLabel ?? label}
-          className="w-full min-h-[36px] px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[13px] border cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
-          style={{
-            backgroundColor: "var(--bg)",
-            color: "var(--text)",
-            borderColor: "var(--border)",
-            borderRadius: "var(--radius-md)",
-          }}
+          className="rtkk-select-trigger w-full h-8 px-2.5 py-1 flex items-center justify-between gap-2 text-left text-xs rounded-md border cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <ArkSelect.ValueText placeholder={placeholder} className="truncate" />
-          <ArkSelect.Indicator className="shrink-0 inline-flex items-center" style={{ color: "var(--text-muted)" }}>
-            <ChevronDown size={15} />
+          <ArkSelect.Indicator
+            className="shrink-0 inline-flex items-center"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <ChevronDown size={14} />
           </ArkSelect.Indicator>
         </ArkSelect.Trigger>
       </ArkSelect.Control>
       <Portal>
-        <ArkSelect.Positioner style={{ zIndex: 70 }}>
+        <ArkSelect.Positioner style={{ zIndex: 90 }}>
           <ArkSelect.Content
-            className="max-h-64 overflow-y-auto p-1 border shadow-lg"
-            style={{
-              backgroundColor: "var(--bg)",
-              color: "var(--text)",
-              borderColor: "var(--border)",
-              borderRadius: "var(--radius-md)",
-            }}
+            className="max-h-64 overflow-y-auto p-1 rounded-lg border rtkk-glass-popover space-y-0.5"
+            style={{ color: "var(--text)" }}
           >
-            {collection.items.map((item) => {
-              const isSelected = item.value === value;
-              return (
-                <ArkSelect.Item
-                  key={item.value}
-                  item={item}
-                  className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[13px] cursor-pointer data-[highlighted]:opacity-90"
-                  style={{
-                    borderRadius: "var(--radius-md)",
-                    backgroundColor: isSelected ? "var(--surface-2)" : "transparent",
-                    color: "var(--text)",
-                  }}
+            {collection.items.map((item) => (
+              <ArkSelect.Item
+                key={item.value}
+                item={item}
+                className="rtkk-select-item px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors"
+              >
+                <div className="min-w-0 flex-1">
+                  <ArkSelect.ItemText className="block truncate">{item.label}</ArkSelect.ItemText>
+                  {item.description ? (
+                    <span className="block text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
+                      {item.description}
+                    </span>
+                  ) : null}
+                </div>
+                <ArkSelect.ItemIndicator
+                  className="shrink-0 inline-flex items-center"
+                  style={{ color: "var(--accent)" }}
                 >
-                  <div className="min-w-0 flex-1">
-                    <ArkSelect.ItemText className="block truncate font-medium">{item.label}</ArkSelect.ItemText>
-                    {item.description ? (
-                      <span className="block text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
-                        {item.description}
-                      </span>
-                    ) : null}
-                  </div>
-                  <ArkSelect.ItemIndicator className="shrink-0 inline-flex items-center">
-                    <Check size={14} />
-                  </ArkSelect.ItemIndicator>
-                </ArkSelect.Item>
-              );
-            })}
+                  <Check size={13} />
+                </ArkSelect.ItemIndicator>
+              </ArkSelect.Item>
+            ))}
           </ArkSelect.Content>
         </ArkSelect.Positioner>
       </Portal>

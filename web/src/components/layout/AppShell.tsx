@@ -1,11 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { AuthMeResponse } from "../../lib/api/auth";
+import { safeGetStorageItem, safeSetStorageItem } from "../../lib/storage";
 import { resolveRouteByPath } from "../../modules/registry";
 import { Drawer } from "../primitives/Drawer";
 import { CommandPalette } from "./CommandPalette";
 import { DesktopSidebar, SidebarNav } from "./Sidebar";
-import { ThemeEditorDrawer } from "./ThemeEditorDrawer";
 import { TopBar } from "./TopBar";
+
+const SIDEBAR_COLLAPSED_KEY = "rtkk-sidebar-collapsed";
 
 export interface AppShellProps {
   currentPath: string;
@@ -25,10 +27,40 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [themeOpen, setThemeOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mainScrolled, setMainScrolled] = useState(false);
+  const [collapsed, setCollapsed] = useState<boolean>(
+    () => safeGetStorageItem(SIDEBAR_COLLAPSED_KEY) === "1",
+  );
 
   const activeRoute = resolveRouteByPath(currentPath);
+
+  useEffect(() => {
+    safeSetStorageItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0");
+  }, [collapsed]);
+
+  useEffect(() => {
+    setMainScrolled(false);
+  }, [currentPath]);
+
+  useEffect(() => {
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if ((evt.metaKey || evt.ctrlKey) && !evt.shiftKey && !evt.altKey) {
+        const key = evt.key.toLowerCase();
+        if (key === "b") {
+          const target = evt.target as HTMLElement | null;
+          const tag = target?.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
+            return;
+          }
+          evt.preventDefault();
+          setCollapsed((prev) => !prev);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const handleNavigate = (path: string) => {
     setMobileMenuOpen(false);
@@ -36,10 +68,12 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen w-full flex overflow-x-hidden" style={{ backgroundColor: "var(--bg)" }}>
+    <div className="flex h-screen w-full overflow-hidden rtkk-frame-surface">
       <DesktopSidebar
         activePath={currentPath}
         authInfo={authInfo}
+        collapsed={collapsed}
+        onToggleCollapse={() => setCollapsed((prev) => !prev)}
         onNavigate={handleNavigate}
         onLogout={onLogout}
       />
@@ -55,30 +89,41 @@ export function AppShell({
           <SidebarNav
             activePath={currentPath}
             authInfo={authInfo}
+            collapsed={false}
+            showLogout
             onNavigate={handleNavigate}
             onLogout={onLogout}
           />
         </div>
       </Drawer>
 
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="flex-1 min-w-0 flex flex-col rtkk-canvas-surface rtkk-inset-sheet md:my-2 md:mr-2 md:rounded-xl overflow-hidden">
         <TopBar
           pageTitle={activeRoute.label}
           activeJobsCount={activeJobsCount}
+          scrolled={mainScrolled}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenThemeEditor={() => setThemeOpen(true)}
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onNavigateToOperations={() => handleNavigate("/operations")}
+          onLogout={onLogout}
         />
-        <main className="flex-1 min-w-0 p-4 md:p-6 overflow-x-hidden">{children}</main>
+        <main
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 8;
+            if (next !== mainScrolled) {
+              setMainScrolled(next);
+            }
+          }}
+          className="relative z-10 flex flex-col flex-1 overflow-y-auto overflow-x-hidden px-4 pb-5 pt-[56px] md:px-6 md:pb-6 md:pt-[58px] min-w-0"
+        >
+          {children}
+        </main>
       </div>
 
-      <ThemeEditorDrawer open={themeOpen} onOpenChange={setThemeOpen} />
       <CommandPalette
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         onNavigate={handleNavigate}
-        onOpenThemeEditor={() => setThemeOpen(true)}
       />
     </div>
   );
