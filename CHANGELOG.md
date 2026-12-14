@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0](https://github.com/jjdufu/rtkk/compare/v0.0.7...v1.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **platform:** Removed operational CLI subcommands (run, prep, cert, serve, healthcheck, pull-images, push-images, sync-images) and legacy /api/v1/inventory* routes in favor of the pure Daemon multi-cluster platform.
+
+### Features
+
+* **phase2:** harden K8s cluster delivery, Cilium KPR/LRP, clean-slate bootstrap, and Agent cURL API ([9253776](https://github.com/jjdufu/rtkk/commit/92537769863ded9c8315a02809471d4617ba4915))
+* **platform:** launch v1.0 embedded SQLite multi-cluster Daemon platform ([f27bf3c](https://github.com/jjdufu/rtkk/commit/f27bf3ca22f2cc6fe9c805310464f4e222fe04bc))
+
 ## [0.0.7](https://github.com/jjdufu/rtkk/compare/v0.0.6...v0.0.7) (2026-11-27)
 
 
