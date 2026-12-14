@@ -8,15 +8,15 @@
 
 | 动作 | 文件路径 | 变更内容说明 |
 | :---: | :--- | :--- |
-| 修改 | [configs/inventory.yaml](../../configs/inventory.yaml) | 清空全部预置测试主机、虚构私库/VIP/DNS 地址与占位口令，收敛为干净空态拓扑骨架（`hosts: {}`、空角色列表、空凭据串），保留软件组件版本基线并增补 NTP、`sysctl`、`kube-vip`、`etcd`、Kubelet 默认调优变量 |
+| 修改 | [configs/inventory.yaml](../../../configs/inventory.yaml) | 清空全部预置测试主机、虚构私库/VIP/DNS 地址与占位口令，收敛为干净空态拓扑骨架（`hosts: {}`、空角色列表、空凭据串），保留软件组件版本基线并增补 NTP、`sysctl`、`kube-vip`、`etcd`、Kubelet 默认调优变量 |
 | 删除 | `configs/inventory.yaml.full` | 移除生产 `configs/` 目录下的实验室测试拓扑副本（6 节点 HA 测试样本统一迁入 `test/fixtures/`） |
-| 修改 | [configs/roles/debian13-preflight/defaults/main.yaml](../../configs/roles/debian13-preflight/defaults/main.yaml) | 补充 `ntp_servers: []`、`require_time_sync: false` 默认值 |
-| 修改 | [configs/roles/debian13-preflight/tasks/main.yaml](../../configs/roles/debian13-preflight/tasks/main.yaml) | 下发 `systemd-timesyncd` / `chrony` 内网授时源配置并校验 `NTPSynchronized` 状态 |
+| 修改 | [configs/roles/debian13-preflight/defaults/main.yaml](../../../configs/roles/debian13-preflight/defaults/main.yaml) | 补充 `ntp_servers: []`、`require_time_sync: false` 默认值 |
+| 修改 | [configs/roles/debian13-preflight/tasks/main.yaml](../../../configs/roles/debian13-preflight/tasks/main.yaml) | 下发 `systemd-timesyncd` / `chrony` 内网授时源配置并校验 `NTPSynchronized` 状态 |
 | 新建 | `configs/templates/kube-vip.yaml.gtmpl` | 统一抽取首/从控制面 `kube-vip` 静态 Pod 模板，租约参数化默认 `15 / 10 / 2` |
-| 修改 | [configs/templates/etcd.service.gtmpl](../../configs/templates/etcd.service.gtmpl) | 增加 `--quota-backend-bytes`、`--auto-compaction-mode`、`--auto-compaction-retention` 与 `LimitNOFILE=1048576` |
-| 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../configs/templates/kubeadm-config.yaml.gtmpl) | `KubeletConfiguration` 补齐 `systemReserved`、`kubeReserved`、`evictionHard`、可选 `evictionSoft`、并行拉取与容器日志轮转 |
-| 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 0 增补 `rtkk-etcd-snapshot.{timer,service}` 重装清理；Play 1 增补 5 项 `sysctl`；Play 3 部署可选 `rtkk-etcd-snapshot.{service,timer}`；Play 4/5 切换 `templates/kube-vip.yaml.gtmpl`、启用 `kubelet --config-dir=/etc/kubernetes/kubelet.conf.d`（落盘 `90-rtkk-tuning.conf`）及可选非 `root` kubeconfig 同步 |
-| 修改 | [configs/cleanup.yaml](../../configs/cleanup.yaml) | Play 1（`k8s_cluster`）与 Play 2（独立外部 `etcd`）同步停止并清理 `rtkk-etcd-snapshot.timer` 与 `rtkk-etcd-snapshot.service` |
+| 修改 | [configs/templates/etcd.service.gtmpl](../../../configs/templates/etcd.service.gtmpl) | 增加 `--quota-backend-bytes`、`--auto-compaction-mode`、`--auto-compaction-retention` 与 `LimitNOFILE=1048576` |
+| 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../../configs/templates/kubeadm-config.yaml.gtmpl) | `KubeletConfiguration` 补齐 `systemReserved`、`kubeReserved`、`evictionHard`、可选 `evictionSoft`、并行拉取与容器日志轮转 |
+| 修改 | [configs/deploy.yaml](../../../configs/deploy.yaml) | Play 0 增补 `rtkk-etcd-snapshot.{timer,service}` 重装清理；Play 1 增补 5 项 `sysctl`；Play 3 部署可选 `rtkk-etcd-snapshot.{service,timer}`；Play 4/5 切换 `templates/kube-vip.yaml.gtmpl`、启用 `kubelet --config-dir=/etc/kubernetes/kubelet.conf.d`（落盘 `90-rtkk-tuning.conf`）及可选非 `root` kubeconfig 同步 |
+| 修改 | [configs/cleanup.yaml](../../../configs/cleanup.yaml) | Play 1（`k8s_cluster`）与 Play 2（独立外部 `etcd`）同步停止并清理 `rtkk-etcd-snapshot.timer` 与 `rtkk-etcd-snapshot.service` |
 
 ---
 
@@ -104,7 +104,7 @@ roles:
 
 ### 3.1 内网 NTP 授时收敛与预检断言（GAP-01）
 
-在 [configs/roles/debian13-preflight/tasks/main.yaml](../../configs/roles/debian13-preflight/tasks/main.yaml) 新增两项任务：
+在 [configs/roles/debian13-preflight/tasks/main.yaml](../../../configs/roles/debian13-preflight/tasks/main.yaml) 新增两项任务：
 
 1. **下发授时源配置**（`tags: ["preflight", "ntp"]`，`when: "not (empty .ntp_servers)"`）：
    - 采用严格 `if / elif` 互斥分支，防止双授时守护进程互相抢占停机：
@@ -116,7 +116,7 @@ roles:
 
 ### 3.2 内核脏页与连接队列 `sysctl` 收敛（GAP-06）
 
-在 [configs/deploy.yaml](../../configs/deploy.yaml) Play 1（紧随 `modprobe nf_conntrack` 与既有 `ip_forward` / `inotify` 之后）追加 5 项幂等 `sysctl` 任务（统一落盘 `/etc/sysctl.d/99-kubernetes.conf`，`tags: ["preflight", "baseline"]`）：
+在 [configs/deploy.yaml](../../../configs/deploy.yaml) Play 1（紧随 `modprobe nf_conntrack` 与既有 `ip_forward` / `inotify` 之后）追加 5 项幂等 `sysctl` 任务（统一落盘 `/etc/sysctl.d/99-kubernetes.conf`，`tags: ["preflight", "baseline"]`）：
 - `vm.swappiness` = `{{ default "1" .sysctl_vm_swappiness }}`
 - `vm.dirty_background_bytes` = `{{ default "67108864" .sysctl_vm_dirty_background_bytes }}`（先写后台回写阈值 `64 MiB`，再写前台阻塞阈值 `256 MiB`，自动清零内核默认 `dirty_ratio=10`）
 - `vm.dirty_bytes` = `{{ default "268435456" .sysctl_vm_dirty_bytes }}`
@@ -163,7 +163,7 @@ roles:
 2. **异构规格节点 `.conf` 分档覆盖与引导后重载时序**：
    - Play 4 与 Play 5 的 `kubelet.service` 在 `ExecStart` 中追加 `--config-dir=/etc/kubernetes/kubelet.conf.d`（`register: kubelet_unit`），在 `kubeadm init` / `kubeadm join` 之前仅执行 `enabled: true` 与 `daemon_reload: true` 而不提前启动 `kubelet`；
    - 在 Play 4（首控 `kubeadm init` 与从控 `kubeadm join` 完成后）及 Play 5（工作节点 `kubeadm join` 完成后）创建 `/etc/kubernetes/kubelet.conf.d` 目录，渲染 `/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf`（遵循 Kubelet `dropinFileExtension = ".conf"` 规范，内含完整 `apiVersion: kubelet.config.k8s.io/v1beta1` 与 `kind: KubeletConfiguration` 头，`mode: "0644"`，`register: kubelet_dropin`）；
-   - 配合 Step 04 [src/inventory/resolver.rs](../../src/inventory/resolver.rs) 的扁平角色组变量合并机制，使 `inventory.yaml` 中针对 `<role>.vars`（如 `kube_control_plane` 16G Master、`kube_node` 48G/64G Worker）或 `hosts.<host>` 设置的分档参数精确覆盖全局 `cm/kubelet-config`，并在 `kubelet_unit.changed` 或 `kubelet_dropin.changed`（且 `/var/lib/kubelet/config.yaml` 已就绪）时触发 `kubelet` 重启生效。
+   - 配合 Step 04 [src/inventory/resolver.rs](../../../src/inventory/resolver.rs) 的扁平角色组变量合并机制，使 `inventory.yaml` 中针对 `<role>.vars`（如 `kube_control_plane` 16G Master、`kube_node` 48G/64G Worker）或 `hosts.<host>` 设置的分档参数精确覆盖全局 `cm/kubelet-config`，并在 `kubelet_unit.changed` 或 `kubelet_dropin.changed`（且 `/var/lib/kubelet/config.yaml` 已就绪）时触发 `kubelet` 重启生效。
 
 ### 3.6 非 `root` SSH 登录用户可选同步 `kubeconfig`（GAP-08）
 

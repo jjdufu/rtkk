@@ -8,16 +8,16 @@
 
 | 动作 | 文件路径 | 变更内容说明 |
 | :---: | :--- | :--- |
-| 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 5b 控制面去污点任务补齐 `--kubeconfig=/etc/kubernetes/admin.conf`；Play 6 挂载可选 `addon-metrics-server` 角色 |
-| 修改 | [configs/roles/addon-nodelocaldns/tasks/main.yaml](../../configs/roles/addon-nodelocaldns/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
-| 修改 | [configs/roles/addon-openebs/tasks/main.yaml](../../configs/roles/addon-openebs/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
-| 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../configs/templates/kubeadm-config.yaml.gtmpl) | `ClusterConfiguration.apiServer.extraArgs` 按 `v1beta4` 列表结构新增 `enable-aggregator-routing: "true"` |
-| 修改 | [configs/templates/local-volume.yaml.gtmpl](../../configs/templates/local-volume.yaml.gtmpl) | 剥离 `secrets`/`pods/exec`/`nodes/proxy`/`*` 通配特权，参数化 `openebs_reclaim_policy` 并默认增配 `local-retain` StorageClass |
+| 修改 | [configs/deploy.yaml](../../../configs/deploy.yaml) | Play 5b 控制面去污点任务补齐 `--kubeconfig=/etc/kubernetes/admin.conf`；Play 6 挂载可选 `addon-metrics-server` 角色 |
+| 修改 | [configs/roles/addon-nodelocaldns/tasks/main.yaml](../../../configs/roles/addon-nodelocaldns/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
+| 修改 | [configs/roles/addon-openebs/tasks/main.yaml](../../../configs/roles/addon-openebs/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
+| 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../../configs/templates/kubeadm-config.yaml.gtmpl) | `ClusterConfiguration.apiServer.extraArgs` 按 `v1beta4` 列表结构新增 `enable-aggregator-routing: "true"` |
+| 修改 | [configs/templates/local-volume.yaml.gtmpl](../../../configs/templates/local-volume.yaml.gtmpl) | 剥离 `secrets`/`pods/exec`/`nodes/proxy`/`*` 通配特权，参数化 `openebs_reclaim_policy` 并默认增配 `local-retain` StorageClass |
 | 新建 | `configs/roles/addon-metrics-server/defaults/main.yaml` | 声明 `metrics_server_kubelet_insecure_tls: true` 默认参数 |
 | 新建 | `configs/roles/addon-metrics-server/tasks/main.yaml` | 渲染 `/etc/kubernetes/addons/metrics-server.yaml` 并以 `--kubeconfig=/etc/kubernetes/admin.conf` 下发 |
 | 新建 | `configs/templates/metrics-server.yaml.gtmpl` | 离线渲染 ServiceAccount、RBAC、Service、Deployment 与 `v1beta1.metrics.k8s.io` `APIService` |
-| 修改 | [configs/inventory.yaml](../../configs/inventory.yaml) | 新增 `openebs_reclaim_policy: "Delete"`、`openebs_create_retain_sc: true`、`metrics_server_version: "v0.8.1"` 与 `addons.metrics_server: false` |
-| 修改 | [configs/images.yaml](../../configs/images.yaml) | 当 `addons.metrics_server` 启用时自动纳入 `registry.k8s.io/metrics-server/metrics-server` 离线镜像同步条目 |
+| 修改 | [configs/inventory.yaml](../../../configs/inventory.yaml) | 新增 `openebs_reclaim_policy: "Delete"`、`openebs_create_retain_sc: true`、`metrics_server_version: "v0.8.1"` 与 `addons.metrics_server: false` |
+| 修改 | [configs/images.yaml](../../../configs/images.yaml) | 当 `addons.metrics_server` 启用时自动纳入 `registry.k8s.io/metrics-server/metrics-server` 离线镜像同步条目 |
 
 ---
 
@@ -27,9 +27,9 @@
 
 全仓 Playbook 与 Role 中所有在控制面执行的 `kubectl` 命令统一显式传入 `--kubeconfig=/etc/kubernetes/admin.conf`，彻底解除对 `/root/.kube/config` 预先存在的隐式依赖，确保单独运行 `rtkk run configs/deploy.yaml --tags addons` 或 `su`/`sudo` 非标准 `HOME` 场景 100% 自包含：
 
-1. [configs/roles/addon-nodelocaldns/tasks/main.yaml](../../configs/roles/addon-nodelocaldns/tasks/main.yaml)：`kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/nodelocaldns.yaml`
-2. [configs/roles/addon-openebs/tasks/main.yaml](../../configs/roles/addon-openebs/tasks/main.yaml)：`kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/local-volume.yaml`
-3. [configs/deploy.yaml](../../configs/deploy.yaml) Play 5b：`kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/control-plane- || true`
+1. [configs/roles/addon-nodelocaldns/tasks/main.yaml](../../../configs/roles/addon-nodelocaldns/tasks/main.yaml)：`kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/nodelocaldns.yaml`
+2. [configs/roles/addon-openebs/tasks/main.yaml](../../../configs/roles/addon-openebs/tasks/main.yaml)：`kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/local-volume.yaml`
+3. [configs/deploy.yaml](../../../configs/deploy.yaml) Play 5b：`kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/control-plane- || true`
 
 ### 2.2 OpenEBS LocalPV 最小权限 RBAC 与双回收策略（GAP-07）
 
@@ -72,7 +72,7 @@
 
 ### 2.3 可选离线 `addon-metrics-server` 规格（GAP-07）
 
-1. **离线镜像联动**（[configs/images.yaml](../../configs/images.yaml)，采用空映射安全的 `index` 取值）：
+1. **离线镜像联动**（[configs/images.yaml](../../../configs/images.yaml)，采用空映射安全的 `index` 取值）：
    ```gotemplate
    {{- if ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}
      - name: metrics-server

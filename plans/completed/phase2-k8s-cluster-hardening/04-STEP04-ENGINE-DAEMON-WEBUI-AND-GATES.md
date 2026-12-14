@@ -6,35 +6,35 @@
 
 ## 1. 跨分队职责与文件变更矩阵
 
-严格遵循 [MULTI_AGENT_TEAM_WORKFLOW.md](../../docs/MULTI_AGENT_TEAM_WORKFLOW.md) 独占写入白名单拆分：
+严格遵循 [MULTI_AGENT_TEAM_WORKFLOW.md](../../../docs/MULTI_AGENT_TEAM_WORKFLOW.md) 独占写入白名单拆分：
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 修改 | [src/daemon/routes/mod.rs](../../src/daemon/routes/mod.rs) | 挂载新增的 5 条 Agent `curl` 路由（`PATCH`/`DELETE /api/v1/inventory`、`PUT /api/v1/inventory/ssh-key`、`GET /api/v1/jobs/{id}/logs`、`GET /api/v1/backups/kubeconfig`） |
-| `orchestrator` | 修改 | [docs/API_CONTRACT.md](../../docs/API_CONTRACT.md) | 补充干净空态 `configured` 契约与「Agent 纯 `curl` 全生命周期无交互操作规范」 |
-| `orchestrator` | 修改 | [docs/standards/A4-API-CONTRACT-INDEX.md](../../docs/standards/A4-API-CONTRACT-INDEX.md) | 登记新增的 5 条已挂载路由（总计 39 条），同步 `POST /api/v1/templates/render` 为 8 个 `.gtmpl` + `images.yaml` |
-| `orchestrator` | 修改 | [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](../../docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | 同步 `C23` 模板计数；按 6 列规范新增 `C30` ～ `C34` 并绑定 `step08` 门禁断言 |
-| `orchestrator` | 修改 | [docs/QUALITY_GATES_AND_VERIFICATION.md](../../docs/QUALITY_GATES_AND_VERIFICATION.md) | 更新模板预览计数说明（8 个 `.gtmpl` + `images.yaml`）、干净空态规则并登记 `step08.sh` |
-| `orchestrator` | 修改 | [scripts/gate/all.sh](../../scripts/gate/all.sh) | 将默认 `ACTIVE_GATES` 扩展为 `step00 step01 step02 step03 step04 step05 step06 step07 step08` |
-| `squad-engine` | 修改 | [src/inventory/resolver.rs](../../src/inventory/resolver.rs) | `resolve_simple_inventory` 支持扁平 `hosts`/`roles` 清单按角色拓扑继承 `<role>.vars` |
-| `squad-engine` | 修改 | [src/workspace.rs](../../src/workspace.rs) | `EMBEDDED_CONFIG_FILES` 增补 `kube-vip.yaml.gtmpl`、`metrics-server.yaml.gtmpl` 及 `addon-metrics-server` Role 文件，并提供干净空态默认 `inventory.yaml` 文本访问器供重置路由复用 |
-| `squad-daemon` | 修改 | [src/daemon/routes/health.rs](../../src/daemon/routes/health.rs) | `GET /api/v1/system/overview` 增加 `configured: bool` 字段，空态 `hosts == 0` 时零报错返回完整概览统计 |
-| `squad-daemon` | 修改 | [src/daemon/routes/inventory.rs](../../src/daemon/routes/inventory.rs) | 增加 `configured` 判定；`PUT` 支持 `application/x-yaml` 原文件直传并返回 `warnings`；新增 `PATCH`（JSON Merge Patch）、`DELETE`（重置回干净空态）与 `PUT /ssh-key`（`0600` 托管工作区 SSH 私钥） |
-| `squad-daemon` | 修改 | [src/daemon/routes/jobs.rs](../../src/daemon/routes/jobs.rs) | 新增 `GET /api/v1/jobs/{id}/logs` 非流式结构化 JSON 事件与失败任务摘要查询路由 |
-| `squad-daemon` | 修改 | [src/daemon/routes/operations.rs](../../src/daemon/routes/operations.rs) | `prep-hosts` 与集群类 Playbook（`deploy`/`cleanup`）在 `configured == false` 时快速返回 `400 INVALID_ARGUMENT` |
-| `squad-daemon` | 修改 | [src/daemon/routes/pki.rs](../../src/daemon/routes/pki.rs) | 新增 `GET /api/v1/backups/kubeconfig` 单端点直出已回收的首控 `admin.conf` |
-| `squad-daemon` | 修改 | [src/daemon/routes/templates.rs](../../src/daemon/routes/templates.rs) | `PREVIEW_TEMPLATES` 增补 `kube-vip.yaml` 与 `metrics-server.yaml`（共 9 项实时渲染预览）并同步文档注释 |
-| `squad-web` | 修改 | [web/src/lib/api/auth.ts](../../web/src/lib/api/auth.ts) | `SystemOverviewResponse` 同步 `configured: boolean` 强类型字段 |
-| `squad-web` | 修改 | [web/src/lib/api/inventory.ts](../../web/src/lib/api/inventory.ts) | `GetInventoryResponse` / `PutInventoryResponse` 同步 `configured`、`hosts_count`、`warnings` 类型定义 |
-| `squad-web` | 修改 | [web/src/pages/OverviewPage.tsx](../../web/src/pages/OverviewPage.tsx) | `configured === false` 时渲染干净的「未配置集群」空态提示与跳转「集群配置」主操作入口 |
-| `squad-web` | 修改 | [web/src/pages/InventoryPage.tsx](../../web/src/pages/InventoryPage.tsx) | 清除 `batchPrefix` 预填的 `"c23-p"` 测试前缀（改为空串 `""`）；在各 `@ark-ui/react` 标签页暴露 Phase 2 新增结构化表单控件 |
+| `orchestrator` | 修改 | [src/daemon/routes/mod.rs](../../../src/daemon/routes/mod.rs) | 挂载新增的 5 条 Agent `curl` 路由（`PATCH`/`DELETE /api/v1/inventory`、`PUT /api/v1/inventory/ssh-key`、`GET /api/v1/jobs/{id}/logs`、`GET /api/v1/backups/kubeconfig`） |
+| `orchestrator` | 修改 | [docs/API_CONTRACT.md](../../../docs/API_CONTRACT.md) | 补充干净空态 `configured` 契约与「Agent 纯 `curl` 全生命周期无交互操作规范」 |
+| `orchestrator` | 修改 | [docs/standards/A4-API-CONTRACT-INDEX.md](../../../docs/standards/A4-API-CONTRACT-INDEX.md) | 登记新增的 5 条已挂载路由（总计 39 条），同步 `POST /api/v1/templates/render` 为 8 个 `.gtmpl` + `images.yaml` |
+| `orchestrator` | 修改 | [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](../../../docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | 同步 `C23` 模板计数；按 6 列规范新增 `C30` ～ `C34` 并绑定 `step08` 门禁断言 |
+| `orchestrator` | 修改 | [docs/QUALITY_GATES_AND_VERIFICATION.md](../../../docs/QUALITY_GATES_AND_VERIFICATION.md) | 更新模板预览计数说明（8 个 `.gtmpl` + `images.yaml`）、干净空态规则并登记 `step08.sh` |
+| `orchestrator` | 修改 | [scripts/gate/all.sh](../../../scripts/gate/all.sh) | 将默认 `ACTIVE_GATES` 扩展为 `step00 step01 step02 step03 step04 step05 step06 step07 step08` |
+| `squad-engine` | 修改 | [src/inventory/resolver.rs](../../../src/inventory/resolver.rs) | `resolve_simple_inventory` 支持扁平 `hosts`/`roles` 清单按角色拓扑继承 `<role>.vars` |
+| `squad-engine` | 修改 | [src/workspace.rs](../../../src/workspace.rs) | `EMBEDDED_CONFIG_FILES` 增补 `kube-vip.yaml.gtmpl`、`metrics-server.yaml.gtmpl` 及 `addon-metrics-server` Role 文件，并提供干净空态默认 `inventory.yaml` 文本访问器供重置路由复用 |
+| `squad-daemon` | 修改 | [src/daemon/routes/health.rs](../../../src/daemon/routes/health.rs) | `GET /api/v1/system/overview` 增加 `configured: bool` 字段，空态 `hosts == 0` 时零报错返回完整概览统计 |
+| `squad-daemon` | 修改 | [src/daemon/routes/inventory.rs](../../../src/daemon/routes/inventory.rs) | 增加 `configured` 判定；`PUT` 支持 `application/x-yaml` 原文件直传并返回 `warnings`；新增 `PATCH`（JSON Merge Patch）、`DELETE`（重置回干净空态）与 `PUT /ssh-key`（`0600` 托管工作区 SSH 私钥） |
+| `squad-daemon` | 修改 | [src/daemon/routes/jobs.rs](../../../src/daemon/routes/jobs.rs) | 新增 `GET /api/v1/jobs/{id}/logs` 非流式结构化 JSON 事件与失败任务摘要查询路由 |
+| `squad-daemon` | 修改 | [src/daemon/routes/operations.rs](../../../src/daemon/routes/operations.rs) | `prep-hosts` 与集群类 Playbook（`deploy`/`cleanup`）在 `configured == false` 时快速返回 `400 INVALID_ARGUMENT` |
+| `squad-daemon` | 修改 | [src/daemon/routes/pki.rs](../../../src/daemon/routes/pki.rs) | 新增 `GET /api/v1/backups/kubeconfig` 单端点直出已回收的首控 `admin.conf` |
+| `squad-daemon` | 修改 | [src/daemon/routes/templates.rs](../../../src/daemon/routes/templates.rs) | `PREVIEW_TEMPLATES` 增补 `kube-vip.yaml` 与 `metrics-server.yaml`（共 9 项实时渲染预览）并同步文档注释 |
+| `squad-web` | 修改 | [web/src/lib/api/auth.ts](../../../web/src/lib/api/auth.ts) | `SystemOverviewResponse` 同步 `configured: boolean` 强类型字段 |
+| `squad-web` | 修改 | [web/src/lib/api/inventory.ts](../../../web/src/lib/api/inventory.ts) | `GetInventoryResponse` / `PutInventoryResponse` 同步 `configured`、`hosts_count`、`warnings` 类型定义 |
+| `squad-web` | 修改 | [web/src/pages/OverviewPage.tsx](../../../web/src/pages/OverviewPage.tsx) | `configured === false` 时渲染干净的「未配置集群」空态提示与跳转「集群配置」主操作入口 |
+| `squad-web` | 修改 | [web/src/pages/InventoryPage.tsx](../../../web/src/pages/InventoryPage.tsx) | 清除 `batchPrefix` 预填的 `"c23-p"` 测试前缀（改为空串 `""`）；在各 `@ark-ui/react` 标签页暴露 Phase 2 新增结构化表单控件 |
 | `squad-ops-qa` | 新建 | `test/fixtures/inventory-ha-sample.yaml` | 承载 6 节点 3M+3W 高可用测试夹具，彻底将单测样本与生产内嵌 `configs/inventory.yaml` 解耦 |
-| `squad-ops-qa` | 修改 | [test/inventory_tests.rs](../../test/inventory_tests.rs) | 新增扁平 `hosts`/`roles` 拓扑下 `vars` < `<role>.vars` < `hosts.<host>` 变量优先级单测 |
-| `squad-ops-qa` | 修改 | [test/configs_render_tests.rs](../../test/configs_render_tests.rs) | 切换读取 `test/fixtures/inventory-ha-sample.yaml`；校验生产 `configs/inventory.yaml` 零预置主机与零非空口令；`TEMPLATE_FILES` 扩至 8 项并覆盖 BUG-01..05 与 GAP-01..08 |
-| `squad-ops-qa` | 修改 | [test/workspace_and_events_tests.rs](../../test/workspace_and_events_tests.rs) | 校验空工作区首次自举释放新增模板/Role，且释放后的 `inventory.yaml` 为零节点干净空态 |
-| `squad-ops-qa` | 修改 | [scripts/gate/step04.sh](../../scripts/gate/step04.sh) | 先断言新实例干净空态，再通过 `curl -X PATCH /api/v1/inventory` 创建节点与密钥后验证脱敏、保密与模板预览 |
-| `squad-ops-qa` | 修改 | [scripts/gate/step05.sh](../../scripts/gate/step05.sh) | 改用 `curl -X PATCH /api/v1/inventory` 注入本地模拟 Harbor 地址（替代对旧预置 `10.0.0.10` 的 `sed` 替换） |
-| `squad-ops-qa` | 修改 | [web/e2e/parkui-and-journey.spec.ts](../../web/e2e/parkui-and-journey.spec.ts) | Gate 5 适配干净空态：验证初始 `0` 节点引导态后，在表单中添加控制面节点与私库配置并完成保存、模板预览与编排闭环 |
+| `squad-ops-qa` | 修改 | [test/inventory_tests.rs](../../../test/inventory_tests.rs) | 新增扁平 `hosts`/`roles` 拓扑下 `vars` < `<role>.vars` < `hosts.<host>` 变量优先级单测 |
+| `squad-ops-qa` | 修改 | [test/configs_render_tests.rs](../../../test/configs_render_tests.rs) | 切换读取 `test/fixtures/inventory-ha-sample.yaml`；校验生产 `configs/inventory.yaml` 零预置主机与零非空口令；`TEMPLATE_FILES` 扩至 8 项并覆盖 BUG-01..05 与 GAP-01..08 |
+| `squad-ops-qa` | 修改 | [test/workspace_and_events_tests.rs](../../../test/workspace_and_events_tests.rs) | 校验空工作区首次自举释放新增模板/Role，且释放后的 `inventory.yaml` 为零节点干净空态 |
+| `squad-ops-qa` | 修改 | [scripts/gate/step04.sh](../../../scripts/gate/step04.sh) | 先断言新实例干净空态，再通过 `curl -X PATCH /api/v1/inventory` 创建节点与密钥后验证脱敏、保密与模板预览 |
+| `squad-ops-qa` | 修改 | [scripts/gate/step05.sh](../../../scripts/gate/step05.sh) | 改用 `curl -X PATCH /api/v1/inventory` 注入本地模拟 Harbor 地址（替代对旧预置 `10.0.0.10` 的 `sed` 替换） |
+| `squad-ops-qa` | 修改 | [web/e2e/parkui-and-journey.spec.ts](../../../web/e2e/parkui-and-journey.spec.ts) | Gate 5 适配干净空态：验证初始 `0` 节点引导态后，在表单中添加控制面节点与私库配置并完成保存、模板预览与编排闭环 |
 | `squad-ops-qa` | 新建 | `scripts/gate/step08.sh` | Phase 2 端到端沙盒黑盒门禁脚本（验证干净空态、Agent 纯 `curl` 全生命周期、9 模板渲染核验与离线制品联动） |
 
 ---
@@ -44,8 +44,8 @@
 ### 2.1 干净空态自举与 `configured` 就绪判定
 
 1. **零预置测试数据铁律**：
-   - `Workspace::ensure_initialized()` 在全新目录或容器 `/data` 挂载卷启动时，仅释放内置编排剧本、Role、`.gtmpl` 模板与空白拓扑骨架 [configs/inventory.yaml](../../configs/inventory.yaml)（`hosts: {}`、角色组为空数组、`control_plane_endpoint`/`vip_interface`/`dns_upstream`/`registry.url`/`registry.host`/`registry.username`/`registry.password`/`ansible_ssh_pass` 均为空字符串 `""`）；
-   - 因口令字段均为空串，[src/daemon/mask.rs](../../src/daemon/mask.rs) 不会输出误导性的 `"********"` 掩码。
+   - `Workspace::ensure_initialized()` 在全新目录或容器 `/data` 挂载卷启动时，仅释放内置编排剧本、Role、`.gtmpl` 模板与空白拓扑骨架 [configs/inventory.yaml](../../../configs/inventory.yaml)（`hosts: {}`、角色组为空数组、`control_plane_endpoint`/`vip_interface`/`dns_upstream`/`registry.url`/`registry.host`/`registry.username`/`registry.password`/`ansible_ssh_pass` 均为空字符串 `""`）；
+   - 因口令字段均为空串，[src/daemon/mask.rs](../../../src/daemon/mask.rs) 不会输出误导性的 `"********"` 掩码。
 2. **`configured: bool` 统一判定准则**：
    - 当且仅当以下 4 项同时满足时 `configured == true`：① 解析后非 `localhost` 节点总数 `> 0`；② `kube_control_plane` 组非空；③ `vars.control_plane_endpoint` 非空；④ `vars.registry.url` 非空。
    - `GET /api/v1/system/overview` 与 `GET / PUT / PATCH / DELETE /api/v1/inventory` 统一返回 `configured: bool`；
@@ -64,7 +64,7 @@
 | `GET` | `/api/v1/jobs/{id}/logs` | `readonly` | 支持查询参数 `?after_seq=0&limit=200&tail=50&failed_only=false`，直接读取 `<work_dir>/logs/jobs/<job_id>.jsonl` 返回结构化 JSON `{job_id, status, exit_code, next_seq, failed_tasks, events}`，供 Agent 短连接 `curl` 轮询进度与精准提取报错节点 `stderr` |
 | `GET` | `/api/v1/backups/kubeconfig` | `readonly` | 从 `<work_dir>/rtkk_bak/nodes/*/kubeconfig/admin.conf`（优先匹配当前 `first_control_plane` IP）直接返回 `admin.conf` 原文（`Content-Type: application/x-yaml`）；尚未回收生成时返回 `404 NOT_FOUND` |
 
-**Agent 纯 `curl` 从空白实例到集群交付标准调用序列**（写入 [docs/API_CONTRACT.md](../../docs/API_CONTRACT.md)）：
+**Agent 纯 `curl` 从空白实例到集群交付标准调用序列**（写入 [docs/API_CONTRACT.md](../../../docs/API_CONTRACT.md)）：
 
 ```bash
 BASE="http://127.0.0.1:19912/api/v1"
@@ -104,7 +104,7 @@ umask 0077 && curl -fsS -H "$AUTH" "$BASE/backups/kubeconfig" > ~/.kube/config
 
 ### 2.3 扁平 Inventory 角色组变量继承（`src/inventory/resolver.rs`）
 
-无需改动 [src/inventory/model.rs](../../src/inventory/model.rs)（顶层 `<role_name>: { vars: { ... } }` 已由 `#[serde(flatten)] pub groups: HashMap<String, GroupConfig>` 原生反序列化，且 [src/daemon/mask.rs](../../src/daemon/mask.rs) 递归脱敏与 [web/src/pages/InventoryPage.tsx](../../web/src/pages/InventoryPage.tsx) 深拷贝写回均天然无损保留未知顶层块）：
+无需改动 [src/inventory/model.rs](../../../src/inventory/model.rs)（顶层 `<role_name>: { vars: { ... } }` 已由 `#[serde(flatten)] pub groups: HashMap<String, GroupConfig>` 原生反序列化，且 [src/daemon/mask.rs](../../../src/daemon/mask.rs) 递归脱敏与 [web/src/pages/InventoryPage.tsx](../../../web/src/pages/InventoryPage.tsx) 深拷贝写回均天然无损保留未知顶层块）：
 - 在 `resolve_simple_inventory` 解析完各角色组成员集合与父子角色有向无环图后，按**父角色 → 子角色**确定性拓扑顺序合并主机所属角色在 `inventory.groups` 中声明的 `vars`；
 - 最终单机变量优先级固定为：`inventory.vars` < `inventory.all.vars` < `<parent_role>.vars` < `<child_role>.vars` < `hosts.<hostname>` 单机字段，支撑异构集群在扁平 `inventory.yaml` 中为 `kube_control_plane`（如 16G Master）与 `kube_node`（如 48G/64G Worker）声明分档 `kubelet_*` 预留参数。
 
@@ -129,15 +129,15 @@ umask 0077 && curl -fsS -H "$AUTH" "$BASE/backups/kubeconfig" > ~/.kube/config
 - `("metrics-server.yaml", "templates/metrics-server.yaml.gtmpl", "yaml")`
 - `("images.yaml", "images.yaml", "yaml")`
 
-[web/src/pages/TemplatesPage.tsx](../../web/src/pages/TemplatesPage.tsx) 已内置 `hosts.length === 0` 空态视图（「暂无可渲染节点」→ 跳转「集群配置」）并动态渲染 `res.files`，无需硬编码改动即可兼容干净初始空态及 9 项模板实时预览。
+[web/src/pages/TemplatesPage.tsx](../../../web/src/pages/TemplatesPage.tsx) 已内置 `hosts.length === 0` 空态视图（「暂无可渲染节点」→ 跳转「集群配置」）并动态渲染 `res.files`，无需硬编码改动即可兼容干净初始空态及 9 项模板实时预览。
 
 ---
 
 ## 3. Park UI 前端空态与配置台扩展契约（`OverviewPage.tsx` / `InventoryPage.tsx`）
 
 1. **干净初始空态交互**：
-   - [web/src/pages/OverviewPage.tsx](../../web/src/pages/OverviewPage.tsx)：当 `data.configured === false` 时，顶部状态徽标显示 `待创建配置`，并展示空态卡片（标题 `未配置集群`，主操作按钮 `创建配置` 导航至 `/inventory`）；
-   - [web/src/pages/InventoryPage.tsx](../../web/src/pages/InventoryPage.tsx)：移除 `batchPrefix` 默认硬编码的实验室前缀 `"c23-p"`（初始值设为 `""`，仅以 `placeholder="node-"` 展示格式示例）。
+   - [web/src/pages/OverviewPage.tsx](../../../web/src/pages/OverviewPage.tsx)：当 `data.configured === false` 时，顶部状态徽标显示 `待创建配置`，并展示空态卡片（标题 `未配置集群`，主操作按钮 `创建配置` 导航至 `/inventory`）；
+   - [web/src/pages/InventoryPage.tsx](../../../web/src/pages/InventoryPage.tsx)：移除 `batchPrefix` 默认硬编码的实验室前缀 `"c23-p"`（初始值设为 `""`，仅以 `placeholder="node-"` 展示格式示例）。
 2. **新增结构化参数控件**（严格遵守铁律三与 Clean Craft 微文案标准：零原生 `<select>`、零 `any`、简练领域名词标签、纯字面量格式占位符、全数值输入框附加 `tabular-nums`）：
 
 | 所属标签页 | 控件类型 | 字段标签 | 绑定 `vars` 写入方式 | 占位符 / 选项规格 |

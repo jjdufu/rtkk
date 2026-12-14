@@ -8,11 +8,11 @@
 
 | 动作 | 文件路径 | 变更内容说明 |
 | :---: | :--- | :--- |
-| 修改 | [configs/inventory.yaml](../../configs/inventory.yaml) | 新增 Cilium `routing_mode`、`auto_direct_node_routes`、`ipv4_native_routing_cidr`、`bpf_masquerade`、`socket_lb`、`k8s_client_qps`/`burst`、`local_redirect_policy` 与 `coredns_replicas` 参数 |
-| 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 4 `kubeadm init` 在 Cilium KPR/L2 开启时追加 `--skip-phases=addon/kube-proxy`；Play 6 收敛 CoreDNS 副本数、跨节点 `topologySpreadConstraints` 与 PDB；新增 Play 6b（`hosts: k8s_cluster`）在全量节点幂等清理残留 `kube-proxy` 规则与 `nodelocaldns` dummy 虚拟网卡 |
-| 修改 | [configs/templates/cilium-values.yaml.gtmpl](../../configs/templates/cilium-values.yaml.gtmpl) | 参数化 `routingMode` / `tunnelProtocol` / `autoDirectNodeRoutes` / `ipv4NativeRoutingCIDR` / `bpf.masquerade` / `k8sClientRateLimit` / `localRedirectPolicies` / `socketLB` |
-| 修改 | [configs/roles/cni-cilium/tasks/main.yaml](../../configs/roles/cni-cilium/tasks/main.yaml) | KPR/L2 开启时幂等删除 `ds/kube-proxy` 与 `cm/kube-proxy`；LRP 开启时等待 `crd/ciliumlocalredirectpolicies.cilium.io` `Established` |
-| 修改 | [configs/templates/nodelocaldns.yaml.gtmpl](../../configs/templates/nodelocaldns.yaml.gtmpl) | 按 `$lrp` 双模分支：KPR 模式下渲染非特权 Pod 网络 + `dnsPolicy: Default` + `bind 0.0.0.0` + `CiliumLocalRedirectPolicy`；传统模式保持兼容 |
+| 修改 | [configs/inventory.yaml](../../../configs/inventory.yaml) | 新增 Cilium `routing_mode`、`auto_direct_node_routes`、`ipv4_native_routing_cidr`、`bpf_masquerade`、`socket_lb`、`k8s_client_qps`/`burst`、`local_redirect_policy` 与 `coredns_replicas` 参数 |
+| 修改 | [configs/deploy.yaml](../../../configs/deploy.yaml) | Play 4 `kubeadm init` 在 Cilium KPR/L2 开启时追加 `--skip-phases=addon/kube-proxy`；Play 6 收敛 CoreDNS 副本数、跨节点 `topologySpreadConstraints` 与 PDB；新增 Play 6b（`hosts: k8s_cluster`）在全量节点幂等清理残留 `kube-proxy` 规则与 `nodelocaldns` dummy 虚拟网卡 |
+| 修改 | [configs/templates/cilium-values.yaml.gtmpl](../../../configs/templates/cilium-values.yaml.gtmpl) | 参数化 `routingMode` / `tunnelProtocol` / `autoDirectNodeRoutes` / `ipv4NativeRoutingCIDR` / `bpf.masquerade` / `k8sClientRateLimit` / `localRedirectPolicies` / `socketLB` |
+| 修改 | [configs/roles/cni-cilium/tasks/main.yaml](../../../configs/roles/cni-cilium/tasks/main.yaml) | KPR/L2 开启时幂等删除 `ds/kube-proxy` 与 `cm/kube-proxy`；LRP 开启时等待 `crd/ciliumlocalredirectpolicies.cilium.io` `Established` |
+| 修改 | [configs/templates/nodelocaldns.yaml.gtmpl](../../../configs/templates/nodelocaldns.yaml.gtmpl) | 按 `$lrp` 双模分支：KPR 模式下渲染非特权 Pod 网络 + `dnsPolicy: Default` + `bind 0.0.0.0` + `CiliumLocalRedirectPolicy`；传统模式保持兼容 |
 
 ---
 
@@ -45,15 +45,15 @@
 and (eq (default "cilium" .cni_plugin) "cilium") (or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false"))
 ```
 
-1. **新集群初始化跳过安装**（[configs/deploy.yaml](../../configs/deploy.yaml) Play 4）：
+1. **新集群初始化跳过安装**（[configs/deploy.yaml](../../../configs/deploy.yaml) Play 4）：
    - `kubeadm init --config /etc/kubernetes/kubeadm-config.yaml --upload-certs` 在 `$cilium_kpr` 为真时自动追加 `--skip-phases=addon/kube-proxy`，从源头避免 `kube-proxy` DaemonSet 与 `KUBE-*` iptables 链产生。
 2. **存量集群重跑幂等清理**：
-   - 控制面对象下线（[configs/roles/cni-cilium/tasks/main.yaml](../../configs/roles/cni-cilium/tasks/main.yaml)）：在 `Apply Cilium manifest` 并确认 `cilium-operator` 就绪后，当 `$cilium_kpr` 为真时执行：
+   - 控制面对象下线（[configs/roles/cni-cilium/tasks/main.yaml](../../../configs/roles/cni-cilium/tasks/main.yaml)）：在 `Apply Cilium manifest` 并确认 `cilium-operator` 就绪后，当 `$cilium_kpr` 为真时执行：
      `kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system delete ds/kube-proxy cm/kube-proxy --ignore-not-found=true`
-   - 全节点宿主机数据面清扫（[configs/deploy.yaml](../../configs/deploy.yaml) Play 6b，`hosts: k8s_cluster`，`tags: ["cni", "addons"]`）：由于 Play 6 各 Role 仅在 `first_control_plane` 单机执行，新增 `Play 6b` 遍历全集群所有控制面与工作节点：
+   - 全节点宿主机数据面清扫（[configs/deploy.yaml](../../../configs/deploy.yaml) Play 6b，`hosts: k8s_cluster`，`tags: ["cni", "addons"]`）：由于 Play 6 各 Role 仅在 `first_control_plane` 单机执行，新增 `Play 6b` 遍历全集群所有控制面与工作节点：
      - 当 `$cilium_kpr` 为真且节点存在残留 `iptables -t nat -S KUBE-SERVICES` 规则时，使用本机已缓存的 `{{ .registry.url }}/kube-proxy:{{ .kube_version }}` 容器（或传入 `--hosts-dir=/etc/containerd/certs.d` 拉取）执行一次 `kube-proxy --cleanup`，彻底摘除与 Cilium eBPF 冲突的 `KUBE-*` 链；
      - 当 `$cilium_lrp` 为真时，幂等执行 `ip link delete nodelocaldns 2>/dev/null || true` 清理各宿主机残留 dummy 虚拟网卡。
-3. **离线镜像列表保留 `kube-proxy`**：[configs/images.yaml](../../configs/images.yaml) 保留 `kube-proxy` 条目，兼顾 `kubeadm` 预检镜像清单与存量节点离线执行 `kube-proxy --cleanup`。
+3. **离线镜像列表保留 `kube-proxy`**：[configs/images.yaml](../../../configs/images.yaml) 保留 `kube-proxy` 条目，兼顾 `kubeadm` 预检镜像清单与存量节点离线执行 `kube-proxy --cleanup`。
 
 ### 3.2 `cilium-values.yaml.gtmpl` 路由、限流与 LRP/SocketLB 规格（BUG-02 / BUG-04 / GAP-04）
 
@@ -94,11 +94,11 @@ k8sClientRateLimit:
 {{- end }}
 ```
 
-同步在 [configs/roles/cni-cilium/tasks/main.yaml](../../configs/roles/cni-cilium/tasks/main.yaml) 的 `Wait for Cilium CRDs to become established` 任务中：当 `$lrp` 为真时追加等待 `crd/ciliumlocalredirectpolicies.cilium.io`，保证后续 `addon-nodelocaldns` 下发 `CiliumLocalRedirectPolicy` 时零竞态失败。
+同步在 [configs/roles/cni-cilium/tasks/main.yaml](../../../configs/roles/cni-cilium/tasks/main.yaml) 的 `Wait for Cilium CRDs to become established` 任务中：当 `$lrp` 为真时追加等待 `crd/ciliumlocalredirectpolicies.cilium.io`，保证后续 `addon-nodelocaldns` 下发 `CiliumLocalRedirectPolicy` 时零竞态失败。
 
 ### 3.3 `nodelocaldns.yaml.gtmpl` 双模渲染与防环路规格（BUG-02）
 
-在 [configs/templates/nodelocaldns.yaml.gtmpl](../../configs/templates/nodelocaldns.yaml.gtmpl) 顶部计算与 Cilium 同源的 `$lrp` 布尔量：
+在 [configs/templates/nodelocaldns.yaml.gtmpl](../../../configs/templates/nodelocaldns.yaml.gtmpl) 顶部计算与 Cilium 同源的 `$lrp` 布尔量：
 
 | 配置项 | Cilium KPR + LRP 模式（`$lrp == true`） | 传统 `kube-proxy` 模式（`$lrp == false`） |
 | :--- | :--- | :--- |
@@ -113,7 +113,7 @@ k8sClientRateLimit:
 
 ### 3.4 CoreDNS 跨节点拓扑打散与 PDB 加固（GAP-02）
 
-在 [configs/deploy.yaml](../../configs/deploy.yaml) Play 6 `tasks`（在同 Play 全部 `roles` 执行完毕、所有集群节点已加入且 CNI 就绪后）于 `first_control_plane` 执行（`tags: ["cni", "addons", "coredns"]`）：
+在 [configs/deploy.yaml](../../../configs/deploy.yaml) Play 6 `tasks`（在同 Play 全部 `roles` 执行完毕、所有集群节点已加入且 CNI 就绪后）于 `first_control_plane` 执行（`tags: ["cni", "addons", "coredns"]`）：
 1. **自适应副本数**：若显式设置 `coredns_replicas > 0` 则取该值；否则 `1` 节点取 `1`、`2` 节点取 `2`、`>= 3` 节点取 `3`。
 2. **单节点收敛分支**（当 `eq (len .groups.k8s_cluster) 1` 时）：
    - 将 `kubeadm` 默认创建的 2 副本收敛至目标副本数（默认 `1`），清空 `topologySpreadConstraints: null` 并执行 `kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system delete pdb/coredns --ignore-not-found=true`，避免单节点多余副本或阻塞维护。

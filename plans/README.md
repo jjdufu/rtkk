@@ -14,17 +14,25 @@
 
 ## 2. 活跃演进阶段索引
 
-- **[Phase 2 · Kubernetes `v1.37.2` 集群审计根治、Cilium KPR/LRP 数据面收敛、干净空态与 Agent cURL 自动化](./phase2-k8s-cluster-hardening/00-PHASE2-MASTER-INDEX.md)**：
-  - 覆盖 13 节点生产集群实测暴露的全部 13 项问题（`BUG-01`～`BUG-05`、`GAP-01`～`GAP-08`）以及平台部署零预置测试配置、Agent 全链路 `curl` 无交互运维的双轨工程实施方案（`C30`～`C34`）：
-    - [01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md](./phase2-k8s-cluster-hardening/01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md)（干净空态 `inventory.yaml` 骨架、NTP 预检、脏页 `sysctl`、`kube-vip.yaml.gtmpl`、`etcd` 配额/压缩/`0600` 快照、Kubelet 异构 `conf.d` 预留）
-    - [02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md](./phase2-k8s-cluster-hardening/02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md)（跳过/清理 `kube-proxy`、Cilium `native`/LRP/`socketLB`/`k8sClientRateLimit`、`nodelocaldns` 双模 LRP、CoreDNS 跨节点 HA + PDB）
-    - [03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md](./phase2-k8s-cluster-hardening/03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md)（全仓 `kubectl --kubeconfig` 自包含、OpenEBS 最小权限 RBAC + `local-retain`、可选离线 `metrics-server`）
-    - [04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md](./phase2-k8s-cluster-hardening/04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md)（零预置空态自举、Agent 全链路 `curl` API、`resolver.rs` 角色组变量、`workspace.rs` 内嵌资产、`templates.rs` 9 模板预览、Park UI 空态/配置台与 `step08.sh` 三级门禁）
-    - [05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md](./phase2-k8s-cluster-hardening/05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md)（线上 13 节点存量集群零业务窗口四阶段热修复与回滚手册）
+- **[Phase 3（`v1.0`）· 嵌入式 SQLite 多集群部署、滚动加固与基础设施健康监测平台（去 CLI / 零外部配置）](./phase3-sqlite-multi-cluster-platform/00-PHASE3-MASTER-INDEX.md)**：
+  - 将 `rtkk` 升级为纯 Daemon 单二进制（默认 `:19912`）+ 嵌入式 SQLite（`WAL` 12 表 + 随机 12B Nonce `AES-256-GCM` 信封加密）+ Park UI 的多集群全生命周期平台，按每次合入 `main` 均保持 `scripts/gate/all.sh` 全绿的 4 个波次（`C35`～`C42`）推进：
+    - [01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md](./phase3-sqlite-multi-cluster-platform/01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md)（Stage 3.1：`rusqlite(bundled)` 与 `aes-gcm` 准入、12 表 SQLite 单写微批队列 + 读池、`master.key` 信封加密、`AssetStore` 与内置资产启动事务对账）
+    - [02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md](./phase3-sqlite-multi-cluster-platform/02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md)（Stage 3.2：无盘 Playbook 编译、`downloads://`/`cert://`/`secret://`/`manifest://` 受控源、进程内原生 `pull_images`/`push_images`、内存私钥口令与 `ClusterLock` + `GlobalArtifactsRwLock` 双层并发锁）
+    - [03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md](./phase3-sqlite-multi-cluster-platform/03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md)（Stage 3.3：存量集群四阶段带健康门滚动加固 `harden.yaml`、Worker 在线扩缩容 `scale-add`/`scale-remove`、12 项黄金只读探针与写锁避让监测调度器）
+    - [04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md](./phase3-sqlite-multi-cluster-platform/04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md)（Stage 3.4 Track A：移除 CLI 子命令收敛为纯 Daemon 根参数、`/api/v1/clusters/{cid}/*` 全量路由、大文件原子流式上传、`v0.0.7` YAML 一键导入与 Agent 纯 `curl` 闭环）
+    - [05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md](./phase3-sqlite-multi-cluster-platform/05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md)（Stage 3.4 Track B：Park UI 顶栏集群切换器与 6 大零文件托管工作区、单卷 `/data` 容器探活与 `step00`～`step09` 三级门禁原子收口）
 
 ---
 
 ## 3. 已完成历史归档索引（`plans/completed/`）
+
+- **[Phase 2 · Kubernetes `v1.37.2` 集群审计根治、Cilium KPR/LRP 数据面收敛、干净空态与 Agent cURL 自动化归档](./completed/phase2-k8s-cluster-hardening/00-PHASE2-MASTER-INDEX.md)**：
+  - 封存 `C30` ～ `C34`（13 项生产集群审计缺陷根治、干净空态自举、Agent 全链路 `curl` 接口与 [step08.sh](../scripts/gate/step08.sh) 门禁）：
+    - [01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md](./completed/phase2-k8s-cluster-hardening/01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md)
+    - [02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md](./completed/phase2-k8s-cluster-hardening/02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md)
+    - [03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md](./completed/phase2-k8s-cluster-hardening/03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md)
+    - [04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md](./completed/phase2-k8s-cluster-hardening/04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md)（[step08.sh](../scripts/gate/step08.sh)）
+    - [05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md](./completed/phase2-k8s-cluster-hardening/05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md)
 
 - **[Phase 1（Stage B）· Daemon（`:19912`）+ 单二进制 Park UI + Compose + Docker Hub 演进归档](./completed/phase1-daemon-webui-and-compose/00-PHASE1-MASTER-INDEX.md)**：
   - 封存 `C15` ～ `C29`（Step 01 ～ Step 07）完整实施方案与 Debian 13 实机集群验收矩阵：
