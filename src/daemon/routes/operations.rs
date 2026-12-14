@@ -3,6 +3,7 @@
 use crate::daemon::auth::RequireAuth;
 use crate::daemon::jobs::JobConcurrencyClass;
 use crate::daemon::routes::artifacts::SpawnedJobResponse;
+use crate::daemon::routes::inventory::{is_workspace_configured, resolve_workspace_ssh_key_path};
 use crate::daemon::state::{ApiError, DaemonState};
 use crate::playbook::{
     ExecutionEngine, PlaybookOutline, compile_playbook, extract_playbook_outline,
@@ -92,12 +93,17 @@ pub async fn get_playbook_outline(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError`] (`409`) if another mutating job is already running.
+/// Returns [`ApiError`] (`400` or `409`) if cluster inventory is not configured or another mutating job is running.
 pub async fn post_prep_hosts(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
     Json(req): Json<PrepHostsRequest>,
 ) -> Result<Json<SpawnedJobResponse>, ApiError> {
+    if !is_workspace_configured(state.workspace()) {
+        return Err(ApiError::invalid_argument(
+            "Cluster inventory is not configured yet: set hosts, kube_control_plane, control_plane_endpoint, and registry.url first",
+        ));
+    }
     let ws = state.workspace().clone();
     let best_effort = req.best_effort;
     let summary = state.jobs().spawn_job(
@@ -106,9 +112,12 @@ pub async fn post_prep_hosts(
         JobConcurrencyClass::Mutating,
         move |_cancel| async move {
             let inv_str = ws.inventory_path().to_string_lossy().into_owned();
-            let loaded = crate::cli::load_inventory(&inv_str)
+            let mut loaded = crate::cli::load_inventory(&inv_str)
                 .await
                 .map_err(|e| e.to_string())?;
+            for tc in loaded.target_configs.values_mut() {
+                resolve_workspace_ssh_key_path(ws.root(), tc);
+            }
             crate::prep::execute_prep_hosts(
                 &inv_str,
                 &loaded.flat,
@@ -131,13 +140,20 @@ pub async fn post_prep_hosts(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError`] (`400`, `404`, or `409`) on invalid parameters, unknown playbook, or lock conflict.
+/// Returns [`ApiError`] (`400`, `404`, or `409`) on invalid parameters, unconfigured cluster,
+/// unknown playbook, or lock conflict.
 pub async fn post_run_playbook(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
     Json(req): Json<RunPlaybookRequest>,
 ) -> Result<Json<SpawnedJobResponse>, ApiError> {
-    let pb_path = resolve_builtin_playbook_path(state.workspace(), &req.playbook)?;
+    let pb_name = req.playbook.trim();
+    let pb_path = resolve_builtin_playbook_path(state.workspace(), pb_name)?;
+    if matches!(pb_name, "deploy" | "cleanup") && !is_workspace_configured(state.workspace()) {
+        return Err(ApiError::invalid_argument(
+            "Cluster inventory is not configured yet: set hosts, kube_control_plane, control_plane_endpoint, and registry.url first",
+        ));
+    }
     if let Some(f) = req.forks
         && f == 0
     {
@@ -150,7 +166,7 @@ pub async fn post_run_playbook(
         .filter(|t| !t.is_empty())
         .collect();
 
-    let is_readonly_check = req.playbook.trim() == "deploy"
+    let is_readonly_check = pb_name == "deploy"
         && clean_tags.len() == 1
         && clean_tags.first().map(String::as_str) == Some("check");
     let concurrency_class = if is_readonly_check {
@@ -167,24 +183,23 @@ pub async fn post_run_playbook(
     let ws = state.workspace().clone();
     let forks_opt = req.forks;
     let title = if clean_tags.is_empty() {
-        format!("Run {}.yaml", req.playbook.trim())
+        format!("Run {pb_name}.yaml")
     } else {
-        format!(
-            "Run {}.yaml [{}]",
-            req.playbook.trim(),
-            clean_tags.join(",")
-        )
+        format!("Run {pb_name}.yaml [{}]", clean_tags.join(","))
     };
 
     let summary = state.jobs().spawn_job(
-        format!("playbook_{}", req.playbook.trim()),
+        format!("playbook_{pb_name}"),
         title,
         concurrency_class,
         move |_cancel| async move {
             let inv_str = ws.inventory_path().to_string_lossy().into_owned();
-            let loaded = crate::cli::load_inventory_with_overrides(&inv_str, &overrides)
+            let mut loaded = crate::cli::load_inventory_with_overrides(&inv_str, &overrides)
                 .await
                 .map_err(|e| e.to_string())?;
+            for tc in loaded.target_configs.values_mut() {
+                resolve_workspace_ssh_key_path(ws.root(), tc);
+            }
             let compiled = tokio::task::spawn_blocking(move || compile_playbook(&pb_path))
                 .await
                 .map_err(|e| e.to_string())??;

@@ -2,6 +2,7 @@
 
 use crate::daemon::auth::RequireAuth;
 use crate::daemon::jobs::JobSummary;
+use crate::daemon::routes::inventory::is_inventory_configured;
 use crate::daemon::state::DaemonState;
 use crate::inventory::Inventory;
 use axum::Json;
@@ -63,6 +64,8 @@ pub struct OverviewCounts {
 pub struct SystemOverviewResponse {
     /// Whether `configs/inventory.yaml` exists in the workspace.
     pub workspace_initialized: bool,
+    /// Whether minimum cluster topology, control-plane endpoint, and private registry URL are configured.
+    pub configured: bool,
     /// Active mutating job ID if a cluster write operation is running.
     pub active_mutating_job_id: Option<String>,
     /// Up to 10 most recent jobs.
@@ -103,12 +106,13 @@ fn count_files_with_ext_recursive(dir: &Path, ext: Option<&str>) -> usize {
     count
 }
 
-fn compute_overview_counts(ws: &crate::workspace::Workspace) -> OverviewCounts {
+fn compute_overview_counts(ws: &crate::workspace::Workspace) -> (OverviewCounts, bool) {
     let mut counts = OverviewCounts {
         binaries_total: CORE_BINARIES.len(),
         archives_total: CORE_ARCHIVES.len(),
         ..OverviewCounts::default()
     };
+    let mut configured = false;
 
     for bin in CORE_BINARIES {
         if ws.downloads_bin_dir().join(bin).is_file() {
@@ -139,15 +143,17 @@ fn compute_overview_counts(ws: &crate::workspace::Workspace) -> OverviewCounts {
         crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
         let inv_str = ws.inventory_path().to_string_lossy().into_owned();
         crate::playbook::inject_runtime_vars(&mut flat.host_vars, &inv_str);
-        if let Ok(doc) = serde_yml::from_str::<serde_json::Value>(&inv_text)
-            && let Ok(specs) =
+        if let Ok(doc) = serde_yml::from_str::<serde_json::Value>(&inv_text) {
+            configured = is_inventory_configured(&doc, &flat);
+            if let Ok(specs) =
                 crate::registry::load_rendered_image_specs_from_doc(&doc, &ws.images_path())
-        {
-            counts.images_total = specs.len();
+            {
+                counts.images_total = specs.len();
+            }
         }
     }
 
-    counts
+    (counts, configured)
 }
 
 /// Authenticated workspace overview handler (`GET /api/v1/system/overview`).
@@ -156,13 +162,14 @@ pub async fn get_system_overview(
     State(state): State<DaemonState>,
 ) -> Json<SystemOverviewResponse> {
     let ws = state.workspace().clone();
-    let counts = tokio::task::spawn_blocking(move || compute_overview_counts(&ws))
+    let (counts, configured) = tokio::task::spawn_blocking(move || compute_overview_counts(&ws))
         .await
         .unwrap_or_default();
     let (recent_jobs, _) = state.jobs().list_jobs(10, None);
 
     Json(SystemOverviewResponse {
         workspace_initialized: state.workspace().inventory_path().is_file(),
+        configured,
         active_mutating_job_id: state.jobs().active_mutating_job_id(),
         recent_jobs,
         counts,

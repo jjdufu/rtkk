@@ -11,6 +11,7 @@
 | 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 5b 控制面去污点任务补齐 `--kubeconfig=/etc/kubernetes/admin.conf`；Play 6 挂载可选 `addon-metrics-server` 角色 |
 | 修改 | [configs/roles/addon-nodelocaldns/tasks/main.yaml](../../configs/roles/addon-nodelocaldns/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
 | 修改 | [configs/roles/addon-openebs/tasks/main.yaml](../../configs/roles/addon-openebs/tasks/main.yaml) | `kubectl apply` 显式携带 `--kubeconfig=/etc/kubernetes/admin.conf` |
+| 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../configs/templates/kubeadm-config.yaml.gtmpl) | `ClusterConfiguration.apiServer.extraArgs` 按 `v1beta4` 列表结构新增 `enable-aggregator-routing: "true"` |
 | 修改 | [configs/templates/local-volume.yaml.gtmpl](../../configs/templates/local-volume.yaml.gtmpl) | 剥离 `secrets`/`pods/exec`/`nodes/proxy`/`*` 通配特权，参数化 `openebs_reclaim_policy` 并默认增配 `local-retain` StorageClass |
 | 新建 | `configs/roles/addon-metrics-server/defaults/main.yaml` | 声明 `metrics_server_kubelet_insecure_tls: true` 默认参数 |
 | 新建 | `configs/roles/addon-metrics-server/tasks/main.yaml` | 渲染 `/etc/kubernetes/addons/metrics-server.yaml` 并以 `--kubeconfig=/etc/kubernetes/admin.conf` 下发 |
@@ -49,6 +50,9 @@
        - apiGroups: [""]
          resources: ["events"]
          verbs: ["list", "watch", "create", "update", "patch"]
+       - apiGroups: ["events.k8s.io"]
+         resources: ["events"]
+         verbs: ["create", "patch"]
        - apiGroups: [""]
          resources: ["endpoints", "configmaps"]
          verbs: ["get", "list", "watch", "create", "update", "patch"]
@@ -63,27 +67,32 @@
          verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
      ```
 2. **StorageClass 双策略供给**：
-   - 默认类 `local`（`storageclass.kubernetes.io/is-default-class: "true"`，`reclaimPolicy: {{ default "Delete" .openebs_reclaim_policy }}`，`BasePath: {{ default "/var/openebs/local" .openebs_base_path }}`）；
-   - 当 `openebs_create_retain_sc` 非 `"false"`（默认 `true`）时，同文件追加非默认类 `local-retain`（`reclaimPolicy: Retain`，`volumeBindingMode: WaitForFirstConsumer`），供数据库与有状态工作负载防误删挂载。
+   - 默认类 `local`（`storageclass.kubernetes.io/is-default-class: "true"`，`reclaimPolicy: {{ default "Delete" .openebs_reclaim_policy }}`，`BasePath: {{ default "/var/openebs/local" .openebs_base_path }}`；注：Kubernetes `StorageClass.reclaimPolicy` 创建后不可变，`openebs_reclaim_policy` 用于新建集群初始化定制）；
+   - 当 `openebs_create_retain_sc` 非 `"false"`（默认 `true`）时，同文件追加非默认类 `local-retain`（`reclaimPolicy: Retain`，`volumeBindingMode: WaitForFirstConsumer`），存量与新建集群均可在不改动既有 `local` 类的前提下为有状态工作负载提供防误删存储卷。
 
 ### 2.3 可选离线 `addon-metrics-server` 规格（GAP-07）
 
-1. **离线镜像联动**（[configs/images.yaml](../../configs/images.yaml)）：
+1. **离线镜像联动**（[configs/images.yaml](../../configs/images.yaml)，采用空映射安全的 `index` 取值）：
    ```gotemplate
-   {{- if and .addons (ne (printf "%v" (default false .addons.metrics_server)) "false") }}
+   {{- if ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}
      - name: metrics-server
        source: "registry.k8s.io/metrics-server/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"
        target: "{{ .registry.url }}/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"
    {{- end }}
    ```
-   默认 `addons.metrics_server: false` 时不改变存量 12 项核心离线镜像列表，保证既有离线制品缓存与 `step05.sh` 零回归；开启后自动纳入 `rtkk pull-images`、`push-images`、`sync-images` 与 `/api/v1/artifacts/status` 盘点闭环。
+   默认 `addons.metrics_server: false`（或省略 `addons` 块）时不改变存量 12 项核心离线镜像列表，保证既有离线制品缓存与 `step05.sh` 零回归；开启后自动纳入 `rtkk pull-images`、`push-images`、`sync-images` 与 `/api/v1/artifacts/status` 盘点闭环。
 2. **`configs/templates/metrics-server.yaml.gtmpl` 核心配置**：
-   - 镜像固定引用私库 `"{{ .registry.url }}/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"`，`imagePullPolicy: IfNotPresent`；
-   - 多节点集群自动设为 `2` 副本并注入 `topologySpreadConstraints`（单节点集群自动降为 `1` 副本）；
-   - 容器参数：`--cert-dir=/tmp`、`--secure-port=10250`、`--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`、`--kubelet-use-node-status-port`、`--metric-resolution=15s`，并在 `metrics_server_kubelet_insecure_tls` 默认 `true` 时附加 `--kubelet-insecure-tls`（兼容 `kubeadm` 默认自签 Kubelet 10250 服务端证书）；
-   - 安全上下文收敛：`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`runAsNonRoot: true`、`runAsUser: 1000`、`capabilities.drop: ["ALL"]`。
+   - **完整聚合鉴权与 RBAC 清单**：包含 `ServiceAccount`（`kube-system/metrics-server`）、`ClusterRole`（`system:metrics-server` 授予 `nodes/metrics`、`pods`、`nodes` 的 `get/list/watch`，以及带聚合标签的 `system:aggregated-metrics-reader`）、`ClusterRoleBinding`（`metrics-server:system:auth-delegator` 绑定 `system:auth-delegator`，`system:metrics-server` 绑定自身权限）与 `RoleBinding`（`kube-system/metrics-server-auth-reader` 绑定 `extension-apiserver-authentication-reader`）；
+   - **Service 与 `APIService` 契约**：`Service`（`kube-system/metrics-server`）暴露 `443/TCP`（`name: https`）转发至容器 `targetPort: https`（`10250`）；`apiregistration.k8s.io/v1` `APIService`（`v1beta1.metrics.k8s.io`）显式声明 `spec.insecureSkipTLSVerify: true`、`groupPriorityMinimum: 100`、`versionPriority: 100`；
+   - **Deployment 副本与参数**：镜像固定引用私库 `"{{ .registry.url }}/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"`（`imagePullPolicy: IfNotPresent`）；多节点集群自动设为 `2` 副本并注入 `topologySpreadConstraints`（单节点集群自动降为 `1` 副本）；容器参数 `--cert-dir=/tmp`、`--secure-port=10250`、`--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`、`--kubelet-use-node-status-port`、`--metric-resolution=15s`，并在 `metrics_server_kubelet_insecure_tls` 默认 `true` 时附加 `--kubelet-insecure-tls`；存活/就绪探针统一探测 HTTPS `https`（`10250`）端口 `/livez` 与 `/readyz`；
+   - **只读根文件系统与证书可写卷**：`securityContext` 收敛为 `allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`runAsNonRoot: true`、`runAsUser: 1000`、`capabilities.drop: ["ALL"]`，同时显式挂载 `emptyDir: {}` 卷（`tmp-dir -> /tmp`），支撑运行时在 `--cert-dir=/tmp` 生成自签聚合服务端证书。
 3. **`kubeadm-config.yaml.gtmpl` 聚合路由兼容**：
-   - `ClusterConfiguration.apiServer.extraArgs` 增加 `enable-aggregator-routing: "true"`，确保控制面 `kube-apiserver` 访问 `v1beta1.metrics.k8s.io` 聚合服务时直接路由至 Pod Endpoint IP，在任意 CNI 模式下均无跨命名空间 Service VIP 阻断。
+   - 在 `kubeadm.k8s.io/v1beta4` 的 `ClusterConfiguration.apiServer.extraArgs` `{name, value}` 列表中追加：
+     ```yaml
+     - name: enable-aggregator-routing
+       value: "true"
+     ```
+     确保控制面 `kube-apiserver` 访问 `v1beta1.metrics.k8s.io` 聚合服务时直接路由至 Pod Endpoint IP，在任意 CNI 模式下均无跨命名空间 Service VIP 阻断。
 
 ---
 

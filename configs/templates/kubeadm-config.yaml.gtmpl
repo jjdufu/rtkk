@@ -38,6 +38,8 @@ apiServer:
   extraArgs:
     - name: authorization-mode
       value: Node,RBAC
+    - name: enable-aggregator-routing
+      value: "true"
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
@@ -46,3 +48,29 @@ clusterDNS:
   - {{ .cluster_dns_ip }}
 clusterDomain: {{ .cluster_domain }}
 resolvConf: "{{ if .kubelet_resolv_conf }}{{ .kubelet_resolv_conf }}{{ else if .detected_resolv_conf }}{{ default "/etc/resolv.conf" .detected_resolv_conf.stdout }}{{ else }}{{ default "/etc/resolv.conf" .kubelet_resolv_conf }}{{ end }}"
+systemReserved:
+  cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+  memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+  ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
+kubeReserved:
+  cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+  memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+  ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+evictionHard:
+  memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+  nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+  nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+  imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+{{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+evictionSoft:
+  memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+evictionSoftGracePeriod:
+  memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+{{- end }}
+{{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+serializeImagePulls: {{ $serializePulls }}
+{{- if not $serializePulls }}
+maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+{{- end }}
+containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}

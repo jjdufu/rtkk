@@ -8,6 +8,13 @@
         enabled: false
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
       ignore_errors: true
+    - name: Stop and disable etcd snapshot timer
+      systemd:
+        name: rtkk-etcd-snapshot.timer
+        state: stopped
+        enabled: false
+      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
+      ignore_errors: true
     - name: Stop and disable etcd service
       systemd:
         name: etcd
@@ -31,7 +38,7 @@
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
       ignore_errors: true
     - name: Clean up systemd unit files
-      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service && systemctl daemon-reload"
+      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer && systemctl daemon-reload"
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
       ignore_errors: true
     - name: Clean up Kubernetes and Etcd directories
@@ -128,6 +135,36 @@
       sysctl:
         name: fs.inotify.max_user_watches
         value: "524288"
+        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
+      tags: ["preflight", "baseline"]
+    - name: Tune vm.swappiness for Kubernetes nodes
+      sysctl:
+        name: vm.swappiness
+        value: '{{ default "1" .sysctl_vm_swappiness }}'
+        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
+      tags: ["preflight", "baseline"]
+    - name: Tune vm.dirty_background_bytes for Kubernetes nodes
+      sysctl:
+        name: vm.dirty_background_bytes
+        value: '{{ default "67108864" .sysctl_vm_dirty_background_bytes }}'
+        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
+      tags: ["preflight", "baseline"]
+    - name: Tune vm.dirty_bytes for Kubernetes nodes
+      sysctl:
+        name: vm.dirty_bytes
+        value: '{{ default "268435456" .sysctl_vm_dirty_bytes }}'
+        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
+      tags: ["preflight", "baseline"]
+    - name: Tune net.core.somaxconn for Kubernetes nodes
+      sysctl:
+        name: net.core.somaxconn
+        value: '{{ default "32768" .sysctl_net_somaxconn }}'
+        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
+      tags: ["preflight", "baseline"]
+    - name: Tune net.netfilter.nf_conntrack_max for Kubernetes nodes
+      sysctl:
+        name: net.netfilter.nf_conntrack_max
+        value: '{{ default "262144" .sysctl_nf_conntrack_max }}'
         sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
       tags: ["preflight", "baseline"]
     - name: Ensure upstream DNS is configured when resolv.conf has no nameserver
@@ -517,6 +554,48 @@
       shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
       retries: 30
       delay: 5
+    - name: Create restricted Etcd snapshot backup directory
+      shell: 'install -d -m 0700 "{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"'
+      when: 'ne (printf "%v" (default true .etcd_snapshot_enabled)) "false"'
+    - name: Deploy Etcd periodic snapshot systemd service
+      copy:
+        content: |
+          [Unit]
+          Description=RTKK periodic local etcd snapshot
+          After=etcd.service
+
+          [Service]
+          Type=oneshot
+          UMask=0077
+          Environment=ETCDCTL_API=3
+          ExecStart=/bin/sh -eu -c 'dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"; install -d -m 0700 "$dir"; ts="$(date +%%Y%%m%%d-%%H%%M%%S)"; tmp="$dir/etcd-$ts.db.tmp"; dst="$dir/etcd-$ts.db"; /usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem snapshot save "$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$dst"; find "$dir" -maxdepth 1 -type f -name "etcd-*.db" -mtime +{{ int (default "7" .etcd_snapshot_retention_days) }} -delete'
+        dest: "/etc/systemd/system/rtkk-etcd-snapshot.service"
+        mode: "0644"
+      when: 'ne (printf "%v" (default true .etcd_snapshot_enabled)) "false"'
+    - name: Deploy Etcd periodic snapshot systemd timer
+      copy:
+        content: |
+          [Unit]
+          Description=RTKK periodic local etcd snapshot timer
+
+          [Timer]
+          OnActiveSec=15m
+          OnUnitActiveSec={{ default "6h" .etcd_snapshot_interval }}
+          RandomizedDelaySec=5m
+          Unit=rtkk-etcd-snapshot.service
+
+          [Install]
+          WantedBy=timers.target
+        dest: "/etc/systemd/system/rtkk-etcd-snapshot.timer"
+        mode: "0644"
+      when: 'ne (printf "%v" (default true .etcd_snapshot_enabled)) "false"'
+    - name: Enable and start Etcd periodic snapshot timer
+      systemd:
+        name: rtkk-etcd-snapshot.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: 'ne (printf "%v" (default true .etcd_snapshot_enabled)) "false"'
 
 - name: Play 4 - Deploy Kubernetes Control Plane
   hosts: kube_control_plane
@@ -530,7 +609,7 @@
           After=containerd.service
           Requires=containerd.service
           [Service]
-          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
           EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
           EnvironmentFile=-/etc/default/kubelet
           Restart=always
@@ -540,6 +619,7 @@
           WantedBy=multi-user.target
         dest: "/etc/systemd/system/kubelet.service"
         mode: "0644"
+      register: kubelet_unit
     - name: Enable kubelet service
       systemd:
         name: kubelet
@@ -567,72 +647,8 @@
       when: 'eq .inventory_hostname .first_control_plane'
       register: first_cp_initialized
     - name: Deploy kube-vip static pod manifest on first control plane node
-      copy:
-        content: |
-          apiVersion: v1
-          kind: Pod
-          metadata:
-            name: kube-vip
-            namespace: kube-system
-          spec:
-            containers:
-            - args:
-              - manager
-              env:
-              - name: vip_arp
-                value: "true"
-              - name: port
-                value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
-              - name: vip_interface
-                value: "{{ .vip_interface }}"
-              - name: vip_cidr
-                value: "32"
-              - name: vip_subnet
-                value: "32"
-              - name: cp_enable
-                value: "true"
-              - name: cp_namespace
-                value: kube-system
-              - name: vip_ddns
-                value: "false"
-              - name: svc_enable
-                value: "false"
-              - name: vip_leaderelection
-                value: "true"
-              - name: vip_leaseduration
-                value: "5"
-              - name: vip_renewdeadline
-                value: "3"
-              - name: vip_retryperiod
-                value: "1"
-              - name: lb_enable
-                value: "false"
-              - name: lb_port
-                value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
-              - name: address
-                value: '{{ index (splitList ":" .control_plane_endpoint) 0 }}'
-              image: "{{ .registry.url }}/kube-vip:{{ .kube_vip_version }}"
-              imagePullPolicy: IfNotPresent
-              name: kube-vip
-              resources: {}
-              securityContext:
-                capabilities:
-                  add:
-                  - NET_ADMIN
-                  - NET_RAW
-                  - SYS_TIME
-              volumeMounts:
-              - mountPath: /etc/kubernetes/admin.conf
-                name: kubeconfig
-            hostAliases:
-            - hostnames:
-              - kubernetes
-              ip: 127.0.0.1
-            hostNetwork: true
-            volumes:
-            - hostPath:
-                path: /etc/kubernetes/super-admin.conf
-              name: kubeconfig
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
         dest: "/etc/kubernetes/manifests/kube-vip.yaml"
         mode: "0644"
       when: 'eq .inventory_hostname .first_control_plane'
@@ -643,7 +659,7 @@
         mode: "0644"
       when: 'eq .inventory_hostname .first_control_plane'
     - name: Initialize first Kubernetes control plane node
-      shell: "kubeadm init --config /etc/kubernetes/kubeadm-config.yaml --upload-certs"
+      shell: '{{- $kpr := and (eq (default "cilium" .cni_plugin) "cilium") (or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false")) -}}kubeadm init --config /etc/kubernetes/kubeadm-config.yaml --upload-certs{{ if $kpr }} --skip-phases=addon/kube-proxy{{ end }}'
       when: '{{- if eq .inventory_hostname .first_control_plane -}}{{ if .first_cp_initialized }}{{ ne .first_cp_initialized.stdout "true" }}{{ else }}true{{ end }}{{- else -}}false{{- end -}}'
       register: init_output
     - name: Configure kubeconfig for root user on first control plane node
@@ -735,75 +751,69 @@
       shell: "test -f /etc/kubernetes/super-admin.conf || cp -p /etc/kubernetes/admin.conf /etc/kubernetes/super-admin.conf; mkdir -p $HOME/.kube && cp -f /etc/kubernetes/admin.conf $HOME/.kube/config && chmod 0600 $HOME/.kube/config"
       when: 'ne .inventory_hostname .first_control_plane'
     - name: Deploy kube-vip static pod manifest on joined secondary control plane nodes
-      copy:
-        content: |
-          apiVersion: v1
-          kind: Pod
-          metadata:
-            name: kube-vip
-            namespace: kube-system
-          spec:
-            containers:
-            - args:
-              - manager
-              env:
-              - name: vip_arp
-                value: "true"
-              - name: port
-                value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
-              - name: vip_interface
-                value: "{{ .vip_interface }}"
-              - name: vip_cidr
-                value: "32"
-              - name: vip_subnet
-                value: "32"
-              - name: cp_enable
-                value: "true"
-              - name: cp_namespace
-                value: kube-system
-              - name: vip_ddns
-                value: "false"
-              - name: svc_enable
-                value: "false"
-              - name: vip_leaderelection
-                value: "true"
-              - name: vip_leaseduration
-                value: "5"
-              - name: vip_renewdeadline
-                value: "3"
-              - name: vip_retryperiod
-                value: "1"
-              - name: lb_enable
-                value: "false"
-              - name: lb_port
-                value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
-              - name: address
-                value: '{{ index (splitList ":" .control_plane_endpoint) 0 }}'
-              image: "{{ .registry.url }}/kube-vip:{{ .kube_vip_version }}"
-              imagePullPolicy: IfNotPresent
-              name: kube-vip
-              resources: {}
-              securityContext:
-                capabilities:
-                  add:
-                  - NET_ADMIN
-                  - NET_RAW
-                  - SYS_TIME
-              volumeMounts:
-              - mountPath: /etc/kubernetes/admin.conf
-                name: kubeconfig
-            hostAliases:
-            - hostnames:
-              - kubernetes
-              ip: 127.0.0.1
-            hostNetwork: true
-            volumes:
-            - hostPath:
-                path: /etc/kubernetes/super-admin.conf
-              name: kubeconfig
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
         dest: "/etc/kubernetes/manifests/kube-vip.yaml"
         mode: "0644"
       when: 'ne .inventory_hostname .first_control_plane'
+    - name: Create kubelet drop-in config directory on control plane nodes
+      command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
+    - name: Render kubelet drop-in tuning configuration on control plane nodes
+      copy:
+        content: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          systemReserved:
+            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
+          kubeReserved:
+            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+          evictionHard:
+            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+          evictionSoft:
+            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+          evictionSoftGracePeriod:
+            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+          {{- end }}
+          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+          serializeImagePulls: {{ $serializePulls }}
+          {{- if not $serializePulls }}
+          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+          {{- end }}
+          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
+        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
+        mode: "0644"
+      register: kubelet_dropin
+    - name: Reload kubelet on control plane nodes when unit or drop-in changed
+      shell: "if [ -f /var/lib/kubelet/config.yaml ]; then systemctl daemon-reload && systemctl restart kubelet; fi"
+      when: '{{- if .kubelet_unit -}}{{- if .kubelet_unit.changed -}}true{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}'
+    - name: Synchronize admin kubeconfig to non-root SSH login user
+      become: true
+      shell: |
+        set -eu
+        entry="$(getent passwd '{{ .ansible_user }}' || true)"
+        if [ -z "$entry" ]; then
+          echo "User '{{ .ansible_user }}' not found in passwd database" >&2
+          exit 1
+        fi
+        uid="$(printf '%s' "$entry" | cut -d: -f3)"
+        gid="$(printf '%s' "$entry" | cut -d: -f4)"
+        uhome="$(printf '%s' "$entry" | cut -d: -f6)"
+        if [ -z "$uhome" ] || [ ! -d "$uhome" ]; then
+          echo "Home directory '$uhome' for user '{{ .ansible_user }}' does not exist" >&2
+          exit 1
+        fi
+        install -d -m 0700 -o "$uid" -g "$gid" "$uhome/.kube"
+        install -m 0600 -o "$uid" -g "$gid" /etc/kubernetes/admin.conf "$uhome/.kube/config"
+      when: 'and (ne (default "root" .ansible_user) "root") (ne (printf "%v" (default false .sync_login_user_kubeconfig)) "false")'
 
 - name: Play 5 - Join Kubernetes Worker Nodes
   hosts: kube_node
@@ -817,7 +827,7 @@
           After=containerd.service
           Requires=containerd.service
           [Service]
-          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
           EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
           EnvironmentFile=-/etc/default/kubelet
           Restart=always
@@ -827,6 +837,7 @@
           WantedBy=multi-user.target
         dest: "/etc/systemd/system/kubelet.service"
         mode: "0644"
+      register: kubelet_unit
     - name: Enable kubelet service on worker nodes
       systemd:
         name: kubelet
@@ -838,12 +849,51 @@
     - name: Join worker node to cluster
       shell: '{{ index .hostvars .first_control_plane "join_cmd" "stdout" }} --cri-socket=unix:///var/run/containerd/containerd.sock'
       when: '{{- if .worker_joined -}}{{ ne .worker_joined.stdout "true" }}{{- else -}}true{{- end -}}'
+    - name: Create kubelet drop-in config directory on worker nodes
+      command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
+    - name: Render kubelet drop-in tuning configuration on worker nodes
+      copy:
+        content: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          systemReserved:
+            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
+          kubeReserved:
+            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+          evictionHard:
+            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+          evictionSoft:
+            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+          evictionSoftGracePeriod:
+            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+          {{- end }}
+          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+          serializeImagePulls: {{ $serializePulls }}
+          {{- if not $serializePulls }}
+          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+          {{- end }}
+          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
+        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
+        mode: "0644"
+      register: kubelet_dropin
+    - name: Reload kubelet on worker nodes when unit or drop-in changed
+      shell: "if [ -f /var/lib/kubelet/config.yaml ]; then systemctl daemon-reload && systemctl restart kubelet; fi"
+      when: '{{- if .kubelet_unit -}}{{- if .kubelet_unit.changed -}}true{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}'
 
 - name: Play 5b - Configure Control Plane Workload Scheduling Policy
   hosts: kube_control_plane
   tasks:
     - name: Allow workload scheduling on control plane when no dedicated worker nodes exist
-      shell: "kubectl taint nodes --all node-role.kubernetes.io/control-plane- || true"
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/control-plane- || true"
       when: 'and (eq .inventory_hostname .first_control_plane) (eq (len .groups.kube_node) 0)'
       tags: ["cni", "addons"]
 
@@ -859,9 +909,78 @@
     - role: addon-nodelocaldns
       tags: ["addons", "nodelocaldns"]
       when: '{{- if ne .inventory_hostname .first_control_plane -}}false{{- else if .addons -}}{{ and (ne .addons.nodelocaldns false) (ne .addons.nodelocaldns "false") }}{{- else -}}true{{- end -}}'
+    - role: addon-metrics-server
+      tags: ["addons", "metrics-server"]
+      when: '{{- if ne .inventory_hostname .first_control_plane -}}false{{- else -}}{{ ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}{{- end -}}'
     - role: custom-manifests
       tags: ["cni", "addons", "custom"]
       when: 'and (eq .inventory_hostname .first_control_plane) (not (empty .custom_manifests))'
+  tasks:
+    - name: Converge CoreDNS single-node deployment without multi-node PDB
+      shell: |
+        {{- $cfgRep := int (default "0" .coredns_replicas) -}}
+        {{- $targetRep := ternary $cfgRep 1 (gt $cfgRep 0) -}}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":null}}}}'
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system delete pdb/coredns --ignore-not-found=true
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (len .groups.k8s_cluster) 1)'
+      tags: ["cni", "addons", "coredns"]
+    - name: Converge CoreDNS multi-node replicas and topologySpreadConstraints
+      shell: |
+        {{- $clusterLen := len .groups.k8s_cluster -}}
+        {{- $cfgRep := int (default "0" .coredns_replicas) -}}
+        {{- $autoRep := ternary 3 $clusterLen (ge $clusterLen 3) -}}
+        {{- $targetRep := ternary $cfgRep $autoRep (gt $cfgRep 0) -}}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]}}}}'
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["cni", "addons", "coredns"]
+    - name: Render CoreDNS PodDisruptionBudget manifest
+      copy:
+        content: |
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          metadata:
+            name: coredns
+            namespace: kube-system
+          spec:
+            maxUnavailable: 1
+            selector:
+              matchLabels:
+                k8s-app: kube-dns
+        dest: "/etc/kubernetes/addons/coredns-pdb.yaml"
+        mode: "0644"
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["cni", "addons", "coredns"]
+    - name: Apply CoreDNS PodDisruptionBudget manifest
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/coredns-pdb.yaml"
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["cni", "addons", "coredns"]
+
+- name: Play 6b - Clean Up Residual kube-proxy Rules and NodeLocalDNS Dummy Links Across Cluster Nodes
+  hosts: k8s_cluster
+  tasks:
+    - name: Clean up residual kube-proxy iptables rules when Cilium KPR or L2 is enabled
+      shell: |
+        set -eu
+        if iptables -t nat -S KUBE-SERVICES >/dev/null 2>&1; then
+          img="{{ .registry.url }}/kube-proxy:{{ .kube_version }}"
+          if ! ctr -n k8s.io images ls -q | grep -qx "$img"; then
+            ctr -n k8s.io images pull --hosts-dir /etc/containerd/certs.d "$img"
+          fi
+          ctr -n k8s.io run --rm --net-host --privileged "$img" rtkk-kube-proxy-cleanup kube-proxy --cleanup
+          printf 'cleaned'
+        fi
+      when: 'and (eq (default "cilium" .cni_plugin) "cilium") (or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false"))'
+      changed_when: 'eq .stdout "cleaned"'
+      tags: ["cni", "addons"]
+    - name: Remove residual nodelocaldns dummy interface under Cilium LRP mode
+      shell: |
+        if ip link show dev nodelocaldns >/dev/null 2>&1; then
+          ip link delete nodelocaldns 2>/dev/null || true
+          printf 'removed'
+        fi
+      when: '{{- $isCilium := eq (default "cilium" .cni_plugin) "cilium" -}}{{- $kpr := and $isCilium (or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false")) -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{ and $isCilium (or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns)) }}'
+      changed_when: 'eq .stdout "removed"'
+      tags: ["cni", "addons"]
 
 - name: Play 7 - Backup Etcd PKI and Unit Configurations
   hosts: etcd

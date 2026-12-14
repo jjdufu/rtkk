@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage B · Step 04 Gate: Inventory secret masking/preservation, DNS hijack hosts.toml, and live template preview (C21, C22, C23).
+# Stage B · Step 04 Gate: Clean-slate bootstrap, Inventory secret masking/preservation, DNS hijack hosts.toml, and live template preview (C21, C22, C23).
 set -euo pipefail
 
 # shellcheck source=scripts/gate/lib.sh
@@ -26,13 +26,46 @@ SEED_SSH_SECRET="gate-ssh-secret-do-not-leak-9182"
 SEED_REG_SECRET="gate-reg-secret-do-not-leak-7364"
 INV_FILE="${GATE_WORK_DIR}/configs/inventory.yaml"
 
-sed -i.orig \
-  -e "s/ansible_ssh_pass: \"change-me\"/ansible_ssh_pass: \"${SEED_SSH_SECRET}\"/" \
-  -e "s/password: \"change-me\"/password: \"${SEED_REG_SECRET}\"/" \
-  "$INV_FILE"
-rm -f "${INV_FILE}.orig"
-
 test_inventory_secret_masked() {
+  # 1. Verify fresh instance boots in clean-slate unconfigured state with zero false masks
+  local init_code
+  init_code="$(http_status GET "${GATE_BASE_URL}/api/v1/inventory" -H "$AUTH_HDR")"
+  assert_eq "$init_code" "200" "initial GET /api/v1/inventory must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "false" "fresh inventory must have configured=false"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.hosts_count')" "0" "fresh inventory must have 0 hosts"
+  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "********" "clean-slate empty passwords must not produce false masks"
+
+  # 2. Seed cluster hosts, registry, and secrets via PATCH /api/v1/inventory
+  local patch_code
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
+    -H "$AUTH_HDR" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc \
+      --arg ssh "$SEED_SSH_SECRET" \
+      --arg reg "$SEED_REG_SECRET" \
+      '{
+        vars: {
+          ansible_ssh_pass: $ssh,
+          control_plane_endpoint: "10.0.0.68:6443",
+          vip_interface: "ens33",
+          dns_upstream: "10.0.0.111",
+          registry: {
+            url: "10.0.0.10/rtkk",
+            host: "10.0.0.10",
+            username: "admin",
+            password: $reg
+          }
+        },
+        hosts: {"cp-1": "10.0.0.61", "wk-1": "10.0.0.64"},
+        roles: {
+          kube_control_plane: ["cp-1"],
+          kube_node: ["wk-1"],
+          etcd: ["cp-1"]
+        }
+      }')")"
+  assert_eq "$patch_code" "200" "PATCH /api/v1/inventory must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "true" "seeded inventory must report configured=true"
+
   local code
   code="$(http_status GET "${GATE_BASE_URL}/api/v1/inventory" -H "$AUTH_HDR")"
   assert_eq "$code" "200" "GET /api/v1/inventory must return 200"
@@ -90,13 +123,13 @@ test_template_preview_render_ok() {
   code="$(http_status POST "${GATE_BASE_URL}/api/v1/templates/render" \
     -H "$AUTH_HDR" \
     -H "Content-Type: application/json" \
-    -d '{"host":"c23-p61","templates":["all"]}')"
+    -d '{"host":"cp-1","templates":["all"]}')"
   assert_eq "$code" "200" "POST /api/v1/templates/render must return 200"
 
   local count invalid_count
   count="$(json_field "$GATE_HTTP_BODY" '.files | length')"
-  if (( count < 7 )); then
-    echo "Expected at least 7 rendered templates (6 .gtmpl + images.yaml), got ${count}" >&2
+  if (( count < 9 )); then
+    echo "Expected 9 rendered templates (8 .gtmpl + images.yaml), got ${count}" >&2
     return 1
   fi
   invalid_count="$(jq '[.files[] | select(.syntax_valid != true)] | length' "$GATE_HTTP_BODY")"

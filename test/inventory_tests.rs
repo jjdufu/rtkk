@@ -178,3 +178,79 @@ fn utils_helpers_handle_modes_base64_and_module_names() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn flat_inventory_inherits_role_vars_in_parent_to_child_precedence_order() -> Result<(), String> {
+    let yaml = r#"
+vars:
+  kubelet_system_reserved_memory: "256Mi"
+  kubelet_eviction_hard_memory_available: "500Mi"
+  shared_tier: "global"
+all:
+  vars:
+    shared_tier: "all"
+k8s_cluster:
+  vars:
+    shared_tier: "parent_cluster"
+    kubelet_kube_reserved_memory: "512Mi"
+kube_control_plane:
+  vars:
+    shared_tier: "master_role"
+    kubelet_system_reserved_memory: "512Mi"
+kube_node:
+  vars:
+    shared_tier: "worker_role"
+    kubelet_system_reserved_memory: "1Gi"
+    kubelet_eviction_hard_memory_available: "1Gi"
+hosts:
+  cp-1: 10.0.0.11
+  wk-1: 10.0.0.21
+  wk-2:
+    ip: 10.0.0.22
+    kubelet_system_reserved_memory: "2Gi"
+roles:
+  kube_control_plane: [cp-1]
+  kube_node: [wk-1, wk-2]
+  etcd: [cp-1]
+  k8s_cluster: [kube_control_plane, kube_node]
+"#;
+    let inv: Inventory = serde_yml::from_str(yaml).map_err(|e| e.to_string())?;
+    let flat = resolve_inventory(&inv)?;
+
+    let cp1 = flat
+        .host_vars
+        .get("cp-1")
+        .ok_or_else(|| "missing cp-1 vars".to_string())?;
+    ensure(
+        cp1.get("shared_tier") == Some(&serde_json::json!("master_role"))
+            && cp1.get("kubelet_kube_reserved_memory") == Some(&serde_json::json!("512Mi"))
+            && cp1.get("kubelet_system_reserved_memory") == Some(&serde_json::json!("512Mi"))
+            && cp1.get("kubelet_eviction_hard_memory_available")
+                == Some(&serde_json::json!("500Mi")),
+        &format!("unexpected cp-1 merged vars: {cp1:?}"),
+    )?;
+
+    let wk1 = flat
+        .host_vars
+        .get("wk-1")
+        .ok_or_else(|| "missing wk-1 vars".to_string())?;
+    ensure(
+        wk1.get("shared_tier") == Some(&serde_json::json!("worker_role"))
+            && wk1.get("kubelet_kube_reserved_memory") == Some(&serde_json::json!("512Mi"))
+            && wk1.get("kubelet_system_reserved_memory") == Some(&serde_json::json!("1Gi"))
+            && wk1.get("kubelet_eviction_hard_memory_available") == Some(&serde_json::json!("1Gi")),
+        &format!("unexpected wk-1 merged vars: {wk1:?}"),
+    )?;
+
+    let wk2 = flat
+        .host_vars
+        .get("wk-2")
+        .ok_or_else(|| "missing wk-2 vars".to_string())?;
+    ensure(
+        wk2.get("kubelet_system_reserved_memory") == Some(&serde_json::json!("2Gi"))
+            && wk2.get("kubelet_eviction_hard_memory_available") == Some(&serde_json::json!("1Gi")),
+        &format!("direct host var must override child role var on wk-2: {wk2:?}"),
+    )?;
+
+    Ok(())
+}

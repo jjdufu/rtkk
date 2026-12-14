@@ -14,12 +14,12 @@
 
 ## 2. 活跃演进阶段索引
 
-- **[Phase 2 · Kubernetes `v1.37.2` 集群审计根治、Cilium KPR/LRP 数据面收敛与高可用加固](./phase2-k8s-cluster-hardening/00-PHASE2-MASTER-INDEX.md)**：
-  - 覆盖 13 节点生产集群实测暴露的全部 13 项问题（`BUG-01`～`BUG-05`、`GAP-01`～`GAP-08`）的双轨工程实施方案（`C30`～`C33`）：
-    - [01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md](./phase2-k8s-cluster-hardening/01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md)（NTP 预检、脏页 `sysctl`、`kube-vip.yaml.gtmpl`、`etcd` 配额/压缩/`0600` 快照、Kubelet 异构 `conf.d` 预留）
+- **[Phase 2 · Kubernetes `v1.37.2` 集群审计根治、Cilium KPR/LRP 数据面收敛、干净空态与 Agent cURL 自动化](./phase2-k8s-cluster-hardening/00-PHASE2-MASTER-INDEX.md)**：
+  - 覆盖 13 节点生产集群实测暴露的全部 13 项问题（`BUG-01`～`BUG-05`、`GAP-01`～`GAP-08`）以及平台部署零预置测试配置、Agent 全链路 `curl` 无交互运维的双轨工程实施方案（`C30`～`C34`）：
+    - [01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md](./phase2-k8s-cluster-hardening/01-STEP01-PREFLIGHT-OS-ETCD-AND-KUBELET.md)（干净空态 `inventory.yaml` 骨架、NTP 预检、脏页 `sysctl`、`kube-vip.yaml.gtmpl`、`etcd` 配额/压缩/`0600` 快照、Kubelet 异构 `conf.d` 预留）
     - [02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md](./phase2-k8s-cluster-hardening/02-STEP02-CILIUM-KPR-LRP-AND-DNS-HA.md)（跳过/清理 `kube-proxy`、Cilium `native`/LRP/`socketLB`/`k8sClientRateLimit`、`nodelocaldns` 双模 LRP、CoreDNS 跨节点 HA + PDB）
     - [03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md](./phase2-k8s-cluster-hardening/03-STEP03-ADDONS-RBAC-AND-KUBECTL-HYGIENE.md)（全仓 `kubectl --kubeconfig` 自包含、OpenEBS 最小权限 RBAC + `local-retain`、可选离线 `metrics-server`）
-    - [04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md](./phase2-k8s-cluster-hardening/04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md)（`src/workspace.rs` 内嵌资产、`templates.rs` 9 模板预览、`InventoryPage.tsx` 控件与 `step08.sh` 三级门禁）
+    - [04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md](./phase2-k8s-cluster-hardening/04-STEP04-ENGINE-DAEMON-WEBUI-AND-GATES.md)（零预置空态自举、Agent 全链路 `curl` API、`resolver.rs` 角色组变量、`workspace.rs` 内嵌资产、`templates.rs` 9 模板预览、Park UI 空态/配置台与 `step08.sh` 三级门禁）
     - [05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md](./phase2-k8s-cluster-hardening/05-LIVE-CLUSTER-HOTFIX-RUNBOOK.md)（线上 13 节点存量集群零业务窗口四阶段热修复与回滚手册）
 
 ---

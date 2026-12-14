@@ -7,6 +7,12 @@
         state: stopped
         enabled: false
       ignore_errors: true
+    - name: Stop and disable etcd snapshot timer
+      systemd:
+        name: rtkk-etcd-snapshot.timer
+        state: stopped
+        enabled: false
+      ignore_errors: true
     - name: Stop and disable etcd service
       systemd:
         name: etcd
@@ -26,7 +32,7 @@
       shell: 'mount | grep kubelet | cut -d" " -f3 | xargs -r umount || true'
       ignore_errors: true
     - name: Clean up systemd unit files
-      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service && systemctl daemon-reload"
+      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer && systemctl daemon-reload"
       ignore_errors: true
     - name: Clean up all Kubernetes and etcd files and directories
       shell: "rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /etc/cni /opt/cni /var/log/pods /var/log/containers /etc/containerd /var/run/calico /var/run/cilium /var/run/node-cache /etc/apiserver /etc/sysctl.d/99-kubernetes.conf"
@@ -64,6 +70,12 @@
 - name: Play 2 - Cleanup external Etcd nodes
   hosts: etcd
   tasks:
+    - name: Stop and disable etcd snapshot timer
+      systemd:
+        name: rtkk-etcd-snapshot.timer
+        state: stopped
+        enabled: false
+      ignore_errors: true
     - name: Stop and disable etcd service
       systemd:
         name: etcd
@@ -71,7 +83,7 @@
         enabled: false
       ignore_errors: true
     - name: Clean up etcd unit, data, certificates, and binaries
-      shell: "rm -f /etc/systemd/system/etcd.service /usr/local/bin/etcd* && rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd && systemctl daemon-reload"
+      shell: "rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /usr/local/bin/etcd* && rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd && systemctl daemon-reload"
       ignore_errors: true
     - name: Remove managed hosts block from /etc/hosts on etcd nodes
       shell: "sed -i '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' /etc/hosts || true"

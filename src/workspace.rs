@@ -27,6 +27,14 @@ const EMBEDDED_CONFIG_FILES: &[(&str, &str)] = &[
         include_str!("../configs/inventory.yaml"),
     ),
     (
+        "configs/roles/addon-metrics-server/defaults/main.yaml",
+        include_str!("../configs/roles/addon-metrics-server/defaults/main.yaml"),
+    ),
+    (
+        "configs/roles/addon-metrics-server/tasks/main.yaml",
+        include_str!("../configs/roles/addon-metrics-server/tasks/main.yaml"),
+    ),
+    (
         "configs/roles/addon-nodelocaldns/defaults/main.yaml",
         include_str!("../configs/roles/addon-nodelocaldns/defaults/main.yaml"),
     ),
@@ -79,12 +87,20 @@ const EMBEDDED_CONFIG_FILES: &[(&str, &str)] = &[
         include_str!("../configs/templates/etcd.service.gtmpl"),
     ),
     (
+        "configs/templates/kube-vip.yaml.gtmpl",
+        include_str!("../configs/templates/kube-vip.yaml.gtmpl"),
+    ),
+    (
         "configs/templates/kubeadm-config.yaml.gtmpl",
         include_str!("../configs/templates/kubeadm-config.yaml.gtmpl"),
     ),
     (
         "configs/templates/local-volume.yaml.gtmpl",
         include_str!("../configs/templates/local-volume.yaml.gtmpl"),
+    ),
+    (
+        "configs/templates/metrics-server.yaml.gtmpl",
+        include_str!("../configs/templates/metrics-server.yaml.gtmpl"),
     ),
     (
         "configs/templates/nodelocaldns.yaml.gtmpl",
@@ -103,6 +119,12 @@ impl Workspace {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    /// Returns the embedded clean-slate `configs/inventory.yaml` skeleton text.
+    #[must_use]
+    pub fn default_inventory_yaml() -> &'static str {
+        include_str!("../configs/inventory.yaml")
     }
 
     /// Resolves a [`Workspace`] from `RTKK_WORK_DIR` if set and non-empty, otherwise `.`.

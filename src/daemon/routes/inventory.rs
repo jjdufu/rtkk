@@ -1,15 +1,19 @@
-//! Inventory studio API routes (`GET/PUT /api/v1/inventory`, `validate`, and SSH/`become` `probe`).
+//! Inventory studio API routes (`GET/PUT/PATCH/DELETE /api/v1/inventory`, `ssh-key`, `validate`, and SSH/`become` `probe`).
 
 use crate::cli::build_target_configs_for_flat;
-use crate::connector::create_connector;
+use crate::connector::{TargetConfig, create_connector};
 use crate::daemon::auth::RequireAuth;
 use crate::daemon::mask::{
     contains_mask_placeholder, mask_inventory_value, restore_masked_secrets,
 };
 use crate::daemon::state::{ApiError, DaemonState};
 use crate::inventory::{FlatInventory, Inventory, resolve_inventory};
+use crate::workspace::Workspace;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -32,6 +36,10 @@ pub struct DerivedInventoryVars {
 /// Response returned by `GET /api/v1/inventory`.
 #[derive(Debug, Serialize)]
 pub struct GetInventoryResponse {
+    /// Whether minimum cluster topology, control-plane endpoint, and private registry URL are configured.
+    pub configured: bool,
+    /// Count of resolved cluster hosts excluding `localhost`.
+    pub hosts_count: usize,
     /// Masked structured inventory object.
     pub inventory: Value,
     /// Resolved deterministic group -> hostnames map.
@@ -58,15 +66,48 @@ pub enum InventoryWritePayload {
     },
 }
 
-/// Response returned by `PUT /api/v1/inventory`.
+/// Response returned by `PUT /api/v1/inventory` and `PATCH /api/v1/inventory`.
 #[derive(Debug, Serialize)]
 pub struct PutInventoryResponse {
     /// Always `true` when persisted.
     pub saved: bool,
     /// Workspace-relative `.bak` snapshot path.
     pub backup_path: &'static str,
+    /// Whether the saved inventory satisfies cluster readiness requirements.
+    pub configured: bool,
+    /// Count of resolved cluster hosts excluding `localhost`.
+    pub hosts_count: usize,
+    /// Resolved deterministic group -> hostnames map.
+    pub groups: HashMap<String, Vec<String>>,
     /// Recomputed derived cluster variables.
     pub derived: DerivedInventoryVars,
+    /// Non-blocking configuration advisories.
+    pub warnings: Vec<String>,
+}
+
+/// Response returned by `DELETE /api/v1/inventory`.
+#[derive(Debug, Serialize)]
+pub struct DeleteInventoryResponse {
+    /// Always `true` when reset to clean-slate skeleton.
+    pub reset: bool,
+    /// Always `false` after resetting to clean-slate skeleton.
+    pub configured: bool,
+    /// Always `0` after resetting to clean-slate skeleton.
+    pub hosts_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutSshKeyJsonPayload {
+    private_key_pem: String,
+}
+
+/// Response returned by `PUT /api/v1/inventory/ssh-key`.
+#[derive(Debug, Serialize)]
+pub struct PutSshKeyResponse {
+    /// Always `true` when persisted with `0600` permissions.
+    pub saved: bool,
+    /// Workspace-relative path to the managed SSH private key (`"pki/ssh/id_ssh"`).
+    pub key_rel_path: &'static str,
 }
 
 /// Response returned by `POST /api/v1/inventory/validate`.
@@ -124,6 +165,125 @@ pub struct ProbeHostsResponse {
     pub results: Vec<HostProbeResult>,
 }
 
+/// Evaluates the unified 4-condition cluster readiness predicate for an inventory.
+#[must_use]
+pub(crate) fn is_inventory_configured(raw_doc: &Value, flat: &FlatInventory) -> bool {
+    let has_hosts = flat
+        .groups
+        .get("all")
+        .is_some_and(|hosts| hosts.iter().any(|h| h != "localhost"));
+    let Some(first_cp) = flat
+        .groups
+        .get("kube_control_plane")
+        .and_then(|hosts| hosts.first())
+    else {
+        return false;
+    };
+    if !has_hosts {
+        return false;
+    }
+
+    let cp_vars = flat.host_vars.get(first_cp);
+    let cp_endpoint = cp_vars
+        .and_then(|m| m.get("control_plane_endpoint"))
+        .or_else(|| {
+            raw_doc
+                .get("vars")
+                .and_then(|v| v.get("control_plane_endpoint"))
+        })
+        .or_else(|| {
+            raw_doc
+                .get("all")
+                .and_then(|a| a.get("vars"))
+                .and_then(|v| v.get("control_plane_endpoint"))
+        })
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let reg_url = cp_vars
+        .and_then(|m| m.get("registry"))
+        .and_then(|r| r.get("url"))
+        .or_else(|| {
+            raw_doc
+                .get("vars")
+                .and_then(|v| v.get("registry"))
+                .and_then(|r| r.get("url"))
+        })
+        .or_else(|| {
+            raw_doc
+                .get("all")
+                .and_then(|a| a.get("vars"))
+                .and_then(|v| v.get("registry"))
+                .and_then(|r| r.get("url"))
+        })
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    cp_endpoint && reg_url
+}
+
+/// Checks whether the workspace's on-disk `configs/inventory.yaml` satisfies [`is_inventory_configured`].
+#[must_use]
+pub(crate) fn is_workspace_configured(ws: &Workspace) -> bool {
+    let Ok(raw_text) = std::fs::read_to_string(ws.inventory_path()) else {
+        return false;
+    };
+    let Ok(raw_doc) = serde_yml::from_str::<Value>(&raw_text) else {
+        return false;
+    };
+    let Ok(inv) = serde_yml::from_str::<Inventory>(&raw_text) else {
+        return false;
+    };
+    let Ok(flat) = resolve_inventory(&inv) else {
+        return false;
+    };
+    is_inventory_configured(&raw_doc, &flat)
+}
+
+/// Resolves relative `ssh.private_key` paths against `work_dir` when the workspace file exists.
+pub(crate) fn resolve_workspace_ssh_key_path(work_dir: &Path, tc: &mut TargetConfig) {
+    if let Some(ref mut ssh) = tc.ssh
+        && let Some(ref pk) = ssh.private_key
+    {
+        let p = Path::new(pk);
+        if p.is_relative() {
+            let candidate = work_dir.join(p);
+            if candidate.is_file() {
+                ssh.private_key = Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+fn json_merge_patch(target: &mut Value, patch: &Value) {
+    if let Value::Object(patch_map) = patch {
+        if !target.is_object() {
+            *target = Value::Object(serde_json::Map::new());
+        }
+        if let Some(target_map) = target.as_object_mut() {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else if let Some(existing) = target_map.get_mut(k) {
+                    json_merge_patch(existing, v);
+                } else {
+                    let mut fresh = Value::Null;
+                    json_merge_patch(&mut fresh, v);
+                    target_map.insert(k.clone(), fresh);
+                }
+            }
+        }
+    } else {
+        *target = patch.clone();
+    }
+}
+
+fn count_cluster_hosts(flat: &FlatInventory) -> usize {
+    flat.groups.get("all").map_or(0, |hosts| {
+        hosts.iter().filter(|h| *h != "localhost").count()
+    })
+}
+
 fn extract_derived(flat: &FlatInventory) -> DerivedInventoryVars {
     let ref_host = flat
         .groups
@@ -157,6 +317,7 @@ fn extract_derived(flat: &FlatInventory) -> DerivedInventoryVars {
 
 fn parse_and_resolve_candidate(
     payload: InventoryWritePayload,
+    work_dir: &Path,
     inv_path: &Path,
 ) -> Result<(Value, FlatInventory, Vec<String>), ApiError> {
     let mut candidate_val: Value = match payload {
@@ -207,7 +368,8 @@ fn parse_and_resolve_candidate(
             .filter(|s| !s.is_empty())
         {
             let resolved = crate::utils::expand_tilde_path(pk_raw);
-            if !resolved.exists() {
+            let exists_in_ws = resolved.is_relative() && work_dir.join(&resolved).exists();
+            if !resolved.exists() && !exists_in_ws {
                 warnings.push(format!(
                     "Host '{hname}' SSH private key file not found on Daemon host: {} (from '{pk_raw}')",
                     resolved.display()
@@ -225,7 +387,7 @@ fn parse_and_resolve_candidate(
     Ok((candidate_val, flat, warnings))
 }
 
-fn write_inventory_with_backup(inv_path: &Path, val: &Value) -> Result<(), ApiError> {
+fn write_raw_inventory_with_backup(inv_path: &Path, yaml_out: &str) -> Result<(), ApiError> {
     let bak_path = inv_path.with_extension("yaml.bak");
     if inv_path.is_file() {
         std::fs::copy(inv_path, &bak_path).map_err(|e| {
@@ -239,8 +401,6 @@ fn write_inventory_with_backup(inv_path: &Path, val: &Value) -> Result<(), ApiEr
             let _ = std::fs::set_permissions(&bak_path, std::fs::Permissions::from_mode(0o600));
         }
     }
-    let yaml_out = serde_yml::to_string(val)
-        .map_err(|e| ApiError::internal(format!("YAML serialization error: {e}")))?;
     let pid = std::process::id();
     let nonce: u64 = rand::random();
     let tmp_path = inv_path.with_file_name(format!(".inventory.yaml.tmp.{pid}.{nonce:016x}"));
@@ -254,6 +414,12 @@ fn write_inventory_with_backup(inv_path: &Path, val: &Value) -> Result<(), ApiEr
         let _ = std::fs::remove_file(&tmp_path);
         ApiError::internal(format!("Failed to atomically replace inventory.yaml: {e}"))
     })
+}
+
+fn write_inventory_with_backup(inv_path: &Path, val: &Value) -> Result<(), ApiError> {
+    let yaml_out = serde_yml::to_string(val)
+        .map_err(|e| ApiError::internal(format!("YAML serialization error: {e}")))?;
+    write_raw_inventory_with_backup(inv_path, &yaml_out)
 }
 
 /// Reads and masks `configs/inventory.yaml` (`GET /api/v1/inventory`).
@@ -277,12 +443,16 @@ pub async fn get_inventory(
     crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
     crate::playbook::inject_runtime_vars(&mut flat.host_vars, &inv_path.to_string_lossy());
 
+    let configured = is_inventory_configured(&raw_val, &flat);
+    let hosts_count = count_cluster_hosts(&flat);
     let derived = extract_derived(&flat);
     let masked_val = mask_inventory_value(&raw_val);
     let masked_yaml = serde_yml::to_string(&masked_val)
         .map_err(|e| ApiError::internal(format!("Failed to render masked YAML: {e}")))?;
 
     Ok(Json(GetInventoryResponse {
+        configured,
+        hosts_count,
         inventory: masked_val,
         groups: flat.groups,
         derived,
@@ -290,7 +460,20 @@ pub async fn get_inventory(
     }))
 }
 
+fn is_yaml_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/x-yaml") || lower.contains("text/yaml")
+        })
+}
+
 /// Validates, restores unmodified masked secrets, backs up, and saves `configs/inventory.yaml`.
+///
+/// Accepts both structured JSON payloads (`{"mode":"structured"|"yaml", ...}`) and raw YAML bodies
+/// when `Content-Type` is `application/x-yaml` or `text/yaml`.
 ///
 /// # Errors
 ///
@@ -298,25 +481,247 @@ pub async fn get_inventory(
 pub async fn put_inventory(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
-    Json(payload): Json<InventoryWritePayload>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<PutInventoryResponse>, ApiError> {
     if let Some(active_id) = state.jobs().active_mutating_job_id() {
         return Err(ApiError::conflict_active_job(&active_id));
     }
+    let payload = if is_yaml_content_type(&headers) {
+        let raw_yaml = String::from_utf8(body.to_vec()).map_err(|e| {
+            ApiError::invalid_argument(format!("YAML body must be valid UTF-8: {e}"))
+        })?;
+        InventoryWritePayload::Yaml { raw_yaml }
+    } else {
+        serde_json::from_slice::<InventoryWritePayload>(&body).map_err(|e| {
+            ApiError::invalid_argument(format!("Invalid inventory JSON payload: {e}"))
+        })?
+    };
+
+    let work_dir = state.workspace().root().to_path_buf();
     let inv_path = state.workspace().inventory_path();
-    let (merged_val, flat, _warnings) =
+    let (merged_val, flat, warnings) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let (val, flat, warnings) = parse_and_resolve_candidate(payload, &inv_path)?;
+            let (val, flat, warnings) = parse_and_resolve_candidate(payload, &work_dir, &inv_path)?;
             write_inventory_with_backup(&inv_path, &val)?;
             Ok((val, flat, warnings))
         })
         .await
         .map_err(|e| ApiError::internal(format!("Inventory write join error: {e}")))??;
-    let _ = merged_val;
+
+    let configured = is_inventory_configured(&merged_val, &flat);
+    let hosts_count = count_cluster_hosts(&flat);
+    let derived = extract_derived(&flat);
     Ok(Json(PutInventoryResponse {
         saved: true,
         backup_path: "configs/inventory.yaml.bak",
-        derived: extract_derived(&flat),
+        configured,
+        hosts_count,
+        groups: flat.groups,
+        derived,
+        warnings,
+    }))
+}
+
+/// Applies an RFC 7396 JSON Merge Patch onto `configs/inventory.yaml` (`PATCH /api/v1/inventory`).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`400`, `409`, or `500`) if the patch is not a JSON object, another
+/// mutating job is active, or schema validation fails.
+pub async fn patch_inventory(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+    Json(patch_val): Json<Value>,
+) -> Result<Json<PutInventoryResponse>, ApiError> {
+    if let Some(active_id) = state.jobs().active_mutating_job_id() {
+        return Err(ApiError::conflict_active_job(&active_id));
+    }
+    if !patch_val.is_object() {
+        return Err(ApiError::invalid_argument(
+            "PATCH /api/v1/inventory body must be a JSON object",
+        ));
+    }
+    let work_dir = state.workspace().root().to_path_buf();
+    let inv_path = state.workspace().inventory_path();
+    let (merged_val, flat, warnings) =
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let mut base_val = if inv_path.is_file() {
+                let disk_raw = std::fs::read_to_string(&inv_path).map_err(|e| {
+                    ApiError::internal(format!("Failed to read existing inventory: {e}"))
+                })?;
+                serde_yml::from_str::<Value>(&disk_raw).map_err(|e| {
+                    ApiError::invalid_argument(format!("Existing inventory.yaml malformed: {e}"))
+                })?
+            } else {
+                Value::Object(serde_json::Map::new())
+            };
+            json_merge_patch(&mut base_val, &patch_val);
+            let payload = InventoryWritePayload::Structured {
+                inventory: base_val,
+            };
+            let (val, flat, warnings) = parse_and_resolve_candidate(payload, &work_dir, &inv_path)?;
+            write_inventory_with_backup(&inv_path, &val)?;
+            Ok((val, flat, warnings))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("Inventory patch join error: {e}")))??;
+
+    let configured = is_inventory_configured(&merged_val, &flat);
+    let hosts_count = count_cluster_hosts(&flat);
+    let derived = extract_derived(&flat);
+    Ok(Json(PutInventoryResponse {
+        saved: true,
+        backup_path: "configs/inventory.yaml.bak",
+        configured,
+        hosts_count,
+        groups: flat.groups,
+        derived,
+        warnings,
+    }))
+}
+
+/// Resets `configs/inventory.yaml` to the embedded clean-slate skeleton (`DELETE /api/v1/inventory`).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`409` or `500`) if a mutating job is active or disk persistence fails.
+pub async fn delete_inventory(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+) -> Result<Json<DeleteInventoryResponse>, ApiError> {
+    if let Some(active_id) = state.jobs().active_mutating_job_id() {
+        return Err(ApiError::conflict_active_job(&active_id));
+    }
+    let inv_path = state.workspace().inventory_path();
+    tokio::task::spawn_blocking(move || {
+        write_raw_inventory_with_backup(&inv_path, Workspace::default_inventory_yaml())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Inventory reset join error: {e}")))??;
+
+    Ok(Json(DeleteInventoryResponse {
+        reset: true,
+        configured: false,
+        hosts_count: 0,
+    }))
+}
+
+fn validate_private_key_pem(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_argument(
+            "SSH private key PEM body cannot be empty",
+        ));
+    }
+    let has_begin = trimmed
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("-----BEGIN ") && l.ends_with("PRIVATE KEY-----"));
+    let has_end = trimmed
+        .lines()
+        .last()
+        .is_some_and(|l| l.starts_with("-----END ") && l.ends_with("PRIVATE KEY-----"));
+    if !has_begin || !has_end {
+        return Err(ApiError::invalid_argument(
+            "Invalid SSH private key PEM: missing BEGIN/END PRIVATE KEY header or footer",
+        ));
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+/// Persists an SSH private key under `<work_dir>/pki/ssh/id_ssh` (`0600`) and updates
+/// `vars.ansible_ssh_private_key_file` (`PUT /api/v1/inventory/ssh-key`).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`400`, `409`, or `500`) on invalid PEM, active mutating job, or I/O error.
+pub async fn put_inventory_ssh_key(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<PutSshKeyResponse>, ApiError> {
+    if let Some(active_id) = state.jobs().active_mutating_job_id() {
+        return Err(ApiError::conflict_active_job(&active_id));
+    }
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+    let raw_pem = if is_json {
+        let parsed: PutSshKeyJsonPayload = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid JSON payload: {e}")))?;
+        parsed.private_key_pem
+    } else {
+        String::from_utf8(body.to_vec())
+            .map_err(|e| ApiError::invalid_argument(format!("SSH key must be valid UTF-8: {e}")))?
+    };
+    let normalized_pem = validate_private_key_pem(&raw_pem)?;
+
+    let ws = state.workspace().clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let ssh_dir = ws.pki_dir().join("ssh");
+        std::fs::create_dir_all(&ssh_dir).map_err(|e| {
+            ApiError::internal(format!(
+                "Failed to create SSH key directory {}: {e}",
+                ssh_dir.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    ApiError::internal(format!(
+                        "Failed to harden directory mode 0700 on {}: {e}",
+                        ssh_dir.display()
+                    ))
+                },
+            )?;
+        }
+
+        let key_path = ssh_dir.join("id_ssh");
+        let pid = std::process::id();
+        let nonce: u64 = rand::random();
+        let tmp_key = ssh_dir.join(format!(".id_ssh.tmp.{pid}.{nonce:016x}"));
+        std::fs::write(&tmp_key, normalized_pem.as_bytes()).map_err(|e| {
+            ApiError::internal(format!("Failed to write temp SSH private key: {e}"))
+        })?;
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| ApiError::internal(format!("Failed to set 0600 on SSH private key: {e}")),
+            )?;
+        }
+        std::fs::rename(&tmp_key, &key_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_key);
+            ApiError::internal(format!("Failed to atomically install SSH private key: {e}"))
+        })?;
+
+        let inv_path = ws.inventory_path();
+        if inv_path.is_file() {
+            let disk_raw = std::fs::read_to_string(&inv_path)
+                .map_err(|e| ApiError::internal(format!("Failed to read inventory.yaml: {e}")))?;
+            let mut inv_val: Value = serde_yml::from_str(&disk_raw)
+                .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory.yaml: {e}")))?;
+            json_merge_patch(
+                &mut inv_val,
+                &serde_json::json!({
+                    "vars": {
+                        "ansible_ssh_private_key_file": "pki/ssh/id_ssh"
+                    }
+                }),
+            );
+            write_inventory_with_backup(&inv_path, &inv_val)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("SSH key write join error: {e}")))??;
+
+    Ok(Json(PutSshKeyResponse {
+        saved: true,
+        key_rel_path: "pki/ssh/id_ssh",
     }))
 }
 
@@ -330,12 +735,14 @@ pub async fn validate_inventory(
     State(state): State<DaemonState>,
     Json(payload): Json<InventoryWritePayload>,
 ) -> Result<Json<ValidateInventoryResponse>, ApiError> {
+    let work_dir = state.workspace().root().to_path_buf();
     let inv_path = state.workspace().inventory_path();
-    let (_val, flat, warnings) =
-        tokio::task::spawn_blocking(move || parse_and_resolve_candidate(payload, &inv_path))
-            .await
-            .map_err(|e| ApiError::internal(format!("Validate join error: {e}")))??;
-    let hosts_count = flat.groups.get("all").map_or(0, Vec::len);
+    let (_val, flat, warnings) = tokio::task::spawn_blocking(move || {
+        parse_and_resolve_candidate(payload, &work_dir, &inv_path)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Validate join error: {e}")))??;
+    let hosts_count = count_cluster_hosts(&flat);
     let derived = extract_derived(&flat);
     Ok(Json(ValidateInventoryResponse {
         valid: true,
@@ -463,9 +870,10 @@ pub async fn probe_inventory_hosts(
         req.hosts
     };
 
+    let work_dir = state.workspace().root();
     let mut handles = Vec::with_capacity(target_hosts.len());
     for h in target_hosts {
-        let tc = if h == "localhost" {
+        let mut tc = if h == "localhost" {
             crate::connector::TargetConfig {
                 host: "127.0.0.1".to_string(),
                 connector_type: Some(crate::connector::ConnectorType::Local),
@@ -479,6 +887,7 @@ pub async fn probe_inventory_hosts(
                 "Host '{h}' does not exist in inventory"
             )));
         };
+        resolve_workspace_ssh_key_path(work_dir, &mut tc);
         handles.push(tokio::spawn(probe_single_host(h, tc)));
     }
 

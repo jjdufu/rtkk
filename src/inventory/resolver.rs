@@ -229,10 +229,81 @@ fn merge_hashmap_vars_sorted(
     }
 }
 
+fn build_simple_role_parent_to_child_order(
+    roles_map: &HashMap<String, Vec<String>>,
+    hosts_map: &HashMap<String, Value>,
+    extra_groups: &HashMap<String, GroupConfig>,
+) -> Vec<String> {
+    let mut all_roles: BTreeSet<String> = BTreeSet::new();
+    for rname in roles_map.keys() {
+        if rname != "all" {
+            all_roles.insert(rname.clone());
+        }
+    }
+    for gname in extra_groups.keys() {
+        if gname != "all" {
+            all_roles.insert(gname.clone());
+        }
+    }
+
+    let mut children_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    for r in &all_roles {
+        children_adj.insert(r.clone(), BTreeSet::new());
+        in_degree.insert(r.clone(), 0);
+    }
+
+    for (parent, members) in roles_map {
+        if parent == "all" {
+            continue;
+        }
+        for member in members {
+            if !hosts_map.contains_key(member)
+                && all_roles.contains(member)
+                && member != parent
+                && children_adj
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(member.clone())
+            {
+                let deg = in_degree.entry(member.clone()).or_default();
+                *deg = deg.saturating_add(1);
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = BTreeSet::new();
+    for (node, &deg) in &in_degree {
+        if deg == 0 {
+            ready.insert(node.clone());
+        }
+    }
+
+    let mut order = Vec::with_capacity(all_roles.len());
+    while let Some(u) = ready.pop_first() {
+        if let Some(kids) = children_adj.get(&u) {
+            for child in kids {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+        order.push(u);
+    }
+    order
+}
+
 fn build_simple_host_vars(
     host_names: &[&String],
     hosts_map: &HashMap<String, Value>,
     global_vars: Option<&HashMap<String, Value>>,
+    all_vars: Option<&HashMap<String, Value>>,
+    resolved_groups: &HashMap<String, Vec<String>>,
+    role_parent_to_child: &[String],
+    extra_groups: &HashMap<String, GroupConfig>,
 ) -> HashMap<String, HashMap<String, Value>> {
     let mut host_vars: HashMap<String, HashMap<String, Value>> =
         HashMap::with_capacity(host_names.len().saturating_add(1));
@@ -243,6 +314,20 @@ fn build_simple_host_vars(
         let mut merged_obj = serde_json::Map::new();
         if let Some(g_vars) = global_vars {
             merge_hashmap_vars_sorted(&mut merged_obj, g_vars);
+        }
+        if let Some(a_vars) = all_vars {
+            merge_hashmap_vars_sorted(&mut merged_obj, a_vars);
+        }
+        for rname in role_parent_to_child {
+            let is_member = resolved_groups
+                .get(rname)
+                .is_some_and(|members| members.iter().any(|m| m == *hname));
+            if !is_member {
+                continue;
+            }
+            if let Some(rvars) = extra_groups.get(rname).and_then(|c| c.vars.as_ref()) {
+                merge_hashmap_vars_sorted(&mut merged_obj, rvars);
+            }
         }
         let mut direct = BTreeMap::new();
         apply_host_value_vars(&mut direct, hval);
@@ -271,11 +356,12 @@ fn resolve_simple_inventory(
     hosts_map: &HashMap<String, Value>,
     roles_map: &HashMap<String, Vec<String>>,
     global_vars: Option<&HashMap<String, Value>>,
+    all_vars: Option<&HashMap<String, Value>>,
+    extra_groups: &HashMap<String, GroupConfig>,
 ) -> Result<FlatInventory, String> {
     let mut resolved_groups: HashMap<String, Vec<String>> = HashMap::new();
     let mut host_names: Vec<&String> = hosts_map.keys().collect();
     host_names.sort();
-    let mut host_vars = build_simple_host_vars(&host_names, hosts_map, global_vars);
 
     let mut direct_memberships = BTreeMap::new();
     for (rname, members) in roles_map {
@@ -286,6 +372,18 @@ fn resolve_simple_inventory(
         let hosts = resolve_role_hosts_rec(rname, &direct_memberships, hosts_map, &mut visited)?;
         resolved_groups.insert(rname.clone(), hosts.into_iter().collect());
     }
+
+    let role_parent_to_child =
+        build_simple_role_parent_to_child_order(roles_map, hosts_map, extra_groups);
+    let mut host_vars = build_simple_host_vars(
+        &host_names,
+        hosts_map,
+        global_vars,
+        all_vars,
+        &resolved_groups,
+        &role_parent_to_child,
+        extra_groups,
+    );
 
     let all_hosts: Vec<String> = host_names.iter().map(|h| (*h).clone()).collect();
     let mut grouped_hosts = BTreeSet::new();
@@ -310,6 +408,9 @@ fn resolve_simple_inventory(
         let mut local_obj = serde_json::Map::new();
         if let Some(g_vars) = global_vars {
             merge_hashmap_vars_sorted(&mut local_obj, g_vars);
+        }
+        if let Some(a_vars) = all_vars {
+            merge_hashmap_vars_sorted(&mut local_obj, a_vars);
         }
         local_obj.insert(
             "ansible_connection".to_string(),
@@ -396,7 +497,14 @@ pub fn resolve_inventory(inventory: &Inventory) -> Result<FlatInventory, String>
     if let Some(ref hosts_map) = inventory.hosts {
         let empty_roles = HashMap::new();
         let roles_map = inventory.roles.as_ref().unwrap_or(&empty_roles);
-        return resolve_simple_inventory(hosts_map, roles_map, inventory.vars.as_ref());
+        let all_vars = inventory.all.as_ref().and_then(|a| a.vars.as_ref());
+        return resolve_simple_inventory(
+            hosts_map,
+            roles_map,
+            inventory.vars.as_ref(),
+            all_vars,
+            &inventory.groups,
+        );
     }
 
     let mut all_groups = BTreeMap::new();

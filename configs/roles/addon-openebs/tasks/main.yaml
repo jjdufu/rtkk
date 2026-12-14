@@ -6,4 +6,4 @@
     dest: "/etc/kubernetes/addons/local-volume.yaml"
     mode: "0644"
 - name: Apply OpenEBS LocalPV manifest
-  shell: "kubectl apply -f /etc/kubernetes/addons/local-volume.yaml"
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/local-volume.yaml"

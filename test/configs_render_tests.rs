@@ -11,20 +11,24 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const TEMPLATE_FILES: [&str; 6] = [
+const TEMPLATE_FILES: [&str; 8] = [
     "kubeadm-config.yaml.gtmpl",
+    "kube-vip.yaml.gtmpl",
     "containerd-config.toml.gtmpl",
     "etcd.service.gtmpl",
     "cilium-values.yaml.gtmpl",
     "local-volume.yaml.gtmpl",
     "nodelocaldns.yaml.gtmpl",
+    "metrics-server.yaml.gtmpl",
 ];
 
-const YAML_MANIFEST_TEMPLATES: [&str; 4] = [
+const YAML_MANIFEST_TEMPLATES: [&str; 6] = [
     "kubeadm-config.yaml.gtmpl",
+    "kube-vip.yaml.gtmpl",
     "cilium-values.yaml.gtmpl",
     "local-volume.yaml.gtmpl",
     "nodelocaldns.yaml.gtmpl",
+    "metrics-server.yaml.gtmpl",
 ];
 
 fn ensure(cond: bool, msg: &str) -> Result<(), String> {
@@ -35,14 +39,21 @@ fn configs_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("configs")
 }
 
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test/fixtures")
+}
+
 fn read_config_file(rel: &str) -> Result<String, String> {
     let p = configs_dir().join(rel);
     std::fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))
 }
 
 fn load_base_inventory() -> Result<Inventory, String> {
-    let raw = read_config_file("inventory.yaml")?;
-    serde_yml::from_str(&raw).map_err(|e| format!("failed to parse configs/inventory.yaml: {e}"))
+    let fixture_path = fixtures_dir().join("inventory-ha-sample.yaml");
+    let raw = std::fs::read_to_string(&fixture_path)
+        .map_err(|e| format!("failed to read {}: {e}", fixture_path.display()))?;
+    serde_yml::from_str(&raw)
+        .map_err(|e| format!("failed to parse test/fixtures/inventory-ha-sample.yaml: {e}"))
 }
 
 fn finalize_flat_inventory(inv: &Inventory) -> Result<FlatInventory, String> {
@@ -690,9 +701,9 @@ fn deploy_playbook_compiles_pluggable_addon_roles_and_evaluates_conditions() -> 
         .as_ref()
         .ok_or("Pluggable CNI play missing compiled role tasks")?;
     ensure(
-        role_blocks.len() == 4,
+        role_blocks.len() == 9,
         &format!(
-            "expected 4 compiled addon role blocks, got {}",
+            "expected 5 compiled addon role blocks + 4 CoreDNS HA tasks = 9 items, got {}",
             role_blocks.len()
         ),
     )?;
@@ -710,8 +721,12 @@ fn deploy_playbook_compiles_pluggable_addon_roles_and_evaluates_conditions() -> 
         .get(1)
         .and_then(|t| t.when.as_ref())
         .ok_or("missing addon-openebs role condition")?;
-    let custom_when = role_blocks
+    let metrics_when = role_blocks
         .get(3)
+        .and_then(|t| t.when.as_ref())
+        .ok_or("missing addon-metrics-server role condition")?;
+    let custom_when = role_blocks
+        .get(4)
         .and_then(|t| t.when.as_ref())
         .ok_or("missing custom-manifests role condition")?;
 
@@ -720,14 +735,19 @@ fn deploy_playbook_compiles_pluggable_addon_roles_and_evaluates_conditions() -> 
         "cni-cilium must run on first_control_plane only by default",
     )?;
     ensure(
-        eval_condition(openebs_when, &cp1)? && !eval_condition(custom_when, &cp1)?,
-        "default inventory must enable openebs and skip empty custom_manifests",
+        eval_condition(openebs_when, &cp1)?
+            && !eval_condition(metrics_when, &cp1)?
+            && !eval_condition(custom_when, &cp1)?,
+        "default inventory must enable openebs and skip disabled metrics_server & empty custom_manifests",
     )?;
 
     let mut bare_cp1 = cp1;
     if let Some(obj) = bare_cp1.as_object_mut() {
         obj.insert("cni_plugin".to_string(), json!("none"));
-        obj.insert("addons".to_string(), json!({ "openebs_localpv": false }));
+        obj.insert(
+            "addons".to_string(),
+            json!({ "openebs_localpv": false, "metrics_server": true }),
+        );
         obj.insert(
             "custom_manifests".to_string(),
             json!(["templates/local-volume.yaml.gtmpl"]),
@@ -736,8 +756,9 @@ fn deploy_playbook_compiles_pluggable_addon_roles_and_evaluates_conditions() -> 
     ensure(
         !eval_condition(cilium_when, &bare_cp1)?
             && !eval_condition(openebs_when, &bare_cp1)?
+            && eval_condition(metrics_when, &bare_cp1)?
             && eval_condition(custom_when, &bare_cp1)?,
-        "toggling cni_plugin=none, openebs_localpv=false, and custom_manifests must flip role conditions",
+        "toggling cni_plugin=none, openebs_localpv=false, metrics_server=true, and custom_manifests must flip role conditions",
     )
 }
 
@@ -1496,12 +1517,8 @@ fn verify_default_catchall_hosts_toml(
 
 #[test]
 fn public_registry_mirrors_override_path_enabled_and_disabled_modes() -> Result<(), String> {
-    let raw = std::fs::read_to_string(configs_dir().join("inventory.yaml"))
-        .map_err(|e| format!("failed to read inventory.yaml: {e}"))?;
-    let inv: Inventory = serde_yml::from_str(&raw).map_err(|e| e.to_string())?;
-    let mut flat = resolve_inventory(&inv)?;
-    inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
-    inject_runtime_vars(&mut flat.host_vars, "configs/inventory.yaml");
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
 
     let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
     let play2 =
@@ -1517,7 +1534,7 @@ fn public_registry_mirrors_override_path_enabled_and_disabled_modes() -> Result<
     }
     verify_override_path_disabled_mode(play2_tasks, &disabled_ctx)?;
 
-    // Default inventory.yaml enables transparent mirrors out of the box
+    // Default inventory enables transparent mirrors out of the box
     let mut enabled_ctx = base_ctx;
     if let Some(obj) = enabled_ctx.as_object_mut()
         && let Some(reg) = obj.get_mut("registry").and_then(Value::as_object_mut)
@@ -1527,4 +1544,635 @@ fn public_registry_mirrors_override_path_enabled_and_disabled_modes() -> Result<
         reg.insert("ca_cert_file".to_string(), json!("./pki/registry-ca.crt"));
     }
     verify_override_path_enabled_renders(play2_tasks, &enabled_ctx)
+}
+
+#[test]
+fn production_inventory_is_clean_slate_without_test_hosts_or_secrets() -> Result<(), String> {
+    let raw = read_config_file("inventory.yaml")?;
+    let doc: Value = serde_yml::from_str(&raw).map_err(|e| e.to_string())?;
+    let inv: Inventory = serde_yml::from_str(&raw).map_err(|e| e.to_string())?;
+    let flat = resolve_inventory(&inv)?;
+
+    ensure(
+        flat.groups.get("all").is_some_and(Vec::is_empty)
+            && flat
+                .groups
+                .get("kube_control_plane")
+                .is_some_and(Vec::is_empty)
+            && flat.groups.get("kube_node").is_some_and(Vec::is_empty)
+            && flat.groups.get("etcd").is_some_and(Vec::is_empty),
+        "production configs/inventory.yaml must have zero pre-seeded hosts",
+    )?;
+    let vars = doc
+        .get("vars")
+        .and_then(Value::as_object)
+        .ok_or("missing vars in configs/inventory.yaml")?;
+    for key in [
+        "ansible_ssh_pass",
+        "control_plane_endpoint",
+        "vip_interface",
+        "dns_upstream",
+    ] {
+        ensure(
+            vars.get(key).and_then(Value::as_str) == Some(""),
+            &format!("production configs/inventory.yaml vars.{key} must be empty string"),
+        )?;
+    }
+    let reg = vars
+        .get("registry")
+        .and_then(Value::as_object)
+        .ok_or("missing vars.registry")?;
+    for key in ["url", "host", "username", "password", "auth_basic"] {
+        ensure(
+            reg.get(key).and_then(Value::as_str) == Some(""),
+            &format!("production configs/inventory.yaml vars.registry.{key} must be empty string"),
+        )?;
+    }
+    ensure(
+        !raw.contains("c23-p61") && !raw.contains("10.0.0.10") && !raw.contains("change-me"),
+        "production configs/inventory.yaml must not contain lab hosts, IPs, or placeholder secrets",
+    )
+}
+
+#[test]
+fn phase2_preflight_ntp_and_sysctl_render_and_conditions() -> Result<(), String> {
+    let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let play1 =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 1")))
+            .ok_or("missing Play 1")?;
+    let tasks = play1.tasks.as_ref().ok_or("Play 1 missing tasks")?;
+
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let base_ctx = host_context_json(&flat, "c23-p61")?;
+
+    let ntp_cfg_task = tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("NTP time servers"))
+        })
+        .ok_or("missing NTP configure task in Play 1")?;
+    let ntp_when = ntp_cfg_task
+        .when
+        .as_ref()
+        .ok_or("missing when on NTP task")?;
+    ensure(
+        !eval_condition(ntp_when, &base_ctx)?,
+        "NTP config task must skip when ntp_servers is empty",
+    )?;
+    let mut with_ntp = merge_task_role_defaults(&base_ctx, ntp_cfg_task);
+    if let Some(obj) = with_ntp.as_object_mut() {
+        obj.insert(
+            "ntp_servers".to_string(),
+            json!(["192.168.26.1", "192.168.26.2"]),
+        );
+    }
+    ensure(
+        eval_condition(ntp_when, &with_ntp)?,
+        "NTP config task must run when ntp_servers is non-empty",
+    )?;
+    let ntp_script = ntp_cfg_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing shell on NTP config task")?;
+    let rendered_ntp = render_template_string(ntp_script, &json_to_gtmpl(&with_ntp))?;
+    check_posix_sh_syntax("ntp-config", &rendered_ntp)?;
+    ensure(
+        rendered_ntp.contains("192.168.26.1 192.168.26.2")
+            && rendered_ntp.contains("/etc/chrony/sources.d/99-rtkk-ntp.sources")
+            && rendered_ntp.contains("elif [ -x /lib/systemd/systemd-timesyncd ]")
+            && rendered_ntp.contains("/etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf"),
+        "NTP script must implement strict chrony/timesyncd mutual exclusion",
+    )?;
+
+    let ntp_check_task = tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("NTP synchronization status"))
+        })
+        .ok_or("missing NTP sync check task")?;
+    let check_script = ntp_check_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing shell on NTP check task")?;
+    let mut strict_ntp = merge_task_role_defaults(&base_ctx, ntp_check_task);
+    if let Some(obj) = strict_ntp.as_object_mut() {
+        obj.insert("require_time_sync".to_string(), json!(true));
+    }
+    let rendered_check = render_template_string(check_script, &json_to_gtmpl(&strict_ntp))?;
+    check_posix_sh_syntax("ntp-check", &rendered_check)?;
+    ensure(
+        rendered_check.contains("require_sync='true'") && rendered_check.contains("-le 5"),
+        "NTP check script must enforce bounded 5x3s loop when require_time_sync=true",
+    )?;
+
+    for sysctl_name in [
+        "vm.swappiness",
+        "vm.dirty_background_bytes",
+        "vm.dirty_bytes",
+        "net.core.somaxconn",
+        "net.netfilter.nf_conntrack_max",
+    ] {
+        let found = tasks.iter().any(|t| {
+            t.sysctl
+                .as_ref()
+                .and_then(|s| s.get("name"))
+                .and_then(Value::as_str)
+                == Some(sysctl_name)
+        });
+        ensure(
+            found,
+            &format!("Play 1 must configure sysctl {sysctl_name}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_phase2_kubevip_and_etcd(cp_ctx: &Value) -> Result<(), String> {
+    let kv_rendered = render_config_template("templates/kube-vip.yaml.gtmpl", cp_ctx)?;
+    let kv_docs = parse_multi_doc_yaml("kube-vip", &kv_rendered)?;
+    let kv_envs = kv_docs
+        .first()
+        .and_then(|d| d.get("spec"))
+        .and_then(|s| s.get("containers"))
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("env"))
+        .and_then(Value::as_array)
+        .ok_or("kube-vip env list missing")?;
+    let env_val = |k: &str| -> Option<u64> {
+        kv_envs
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(k))
+            .and_then(|e| e.get("value"))
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let (lease, renew, retry) = (
+        env_val("vip_leaseduration").ok_or("missing vip_leaseduration")?,
+        env_val("vip_renewdeadline").ok_or("missing vip_renewdeadline")?,
+        env_val("vip_retryperiod").ok_or("missing vip_retryperiod")?,
+    );
+    ensure(
+        lease == 15 && renew == 10 && retry == 2 && lease > renew && renew > retry,
+        &format!("kube-vip lease defaults must satisfy 15 > 10 > 2, got {lease}/{renew}/{retry}"),
+    )?;
+
+    let etcd_unit = render_config_template("templates/etcd.service.gtmpl", cp_ctx)?;
+    ensure(
+        etcd_unit.contains("--quota-backend-bytes=4294967296")
+            && etcd_unit.contains("--auto-compaction-mode=periodic")
+            && etcd_unit.contains("--auto-compaction-retention=1h")
+            && etcd_unit.contains("LimitNOFILE=1048576"),
+        &format!("etcd.service missing quota/compaction/LimitNOFILE:\n{etcd_unit}"),
+    )
+}
+
+fn verify_phase2_kubeadm_kubelet_defaults(cp_ctx: &Value) -> Result<(), String> {
+    let kubeadm_yaml = render_config_template("templates/kubeadm-config.yaml.gtmpl", cp_ctx)?;
+    let kubeadm_docs = parse_multi_doc_yaml("kubeadm-phase2", &kubeadm_yaml)?;
+    let kubelet_cfg = kubeadm_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("KubeletConfiguration"))
+        .ok_or("missing KubeletConfiguration")?;
+    ensure(
+        kubelet_cfg
+            .get("systemReserved")
+            .and_then(|m| m.get("memory"))
+            .and_then(Value::as_str)
+            == Some("256Mi")
+            && kubelet_cfg
+                .get("kubeReserved")
+                .and_then(|m| m.get("memory"))
+                .and_then(Value::as_str)
+                == Some("256Mi")
+            && kubelet_cfg
+                .get("evictionHard")
+                .and_then(|m| m.get("memory.available"))
+                .and_then(Value::as_str)
+                == Some("500Mi")
+            && kubelet_cfg
+                .get("serializeImagePulls")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && kubelet_cfg
+                .get("maxParallelImagePulls")
+                .and_then(Value::as_u64)
+                == Some(3)
+            && kubelet_cfg
+                .get("containerLogMaxSize")
+                .and_then(Value::as_str)
+                == Some("50Mi")
+            && kubelet_cfg
+                .get("containerLogMaxFiles")
+                .and_then(Value::as_u64)
+                == Some(5),
+        &format!("KubeletConfiguration defaults mismatch:\n{kubeadm_yaml}"),
+    )?;
+    ensure(
+        kubeadm_yaml.contains("enable-aggregator-routing"),
+        "kubeadm-config.yaml must include enable-aggregator-routing",
+    )
+}
+
+#[test]
+fn phase2_control_plane_kubevip_etcd_kubelet_and_nonroot_sync() -> Result<(), String> {
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let cp_ctx = host_context_json(&flat, "c23-p61")?;
+
+    verify_phase2_kubevip_and_etcd(&cp_ctx)?;
+    verify_phase2_kubeadm_kubelet_defaults(&cp_ctx)?;
+
+    let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let play3 =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 3")))
+            .ok_or("missing Play 3")?;
+    let snap_svc = play3
+        .tasks
+        .as_ref()
+        .and_then(|ts| {
+            ts.iter().find(|t| {
+                t.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("snapshot systemd service"))
+            })
+        })
+        .and_then(|t| t.copy.as_ref())
+        .and_then(|c| c.get("content"))
+        .and_then(Value::as_str)
+        .ok_or("missing etcd snapshot service task")?;
+    ensure(
+        snap_svc.contains("UMask=0077")
+            && snap_svc.contains("/etc/ssl/etcd/ssl/etcd.pem")
+            && snap_svc.contains("install -d -m 0700"),
+        "etcd snapshot service must enforce UMask=0077, 0700 dir, and etcd.pem cert",
+    )?;
+
+    let play4 =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 4")))
+            .ok_or("missing Play 4")?;
+    let play4_tasks = play4.tasks.as_ref().ok_or("Play 4 missing tasks")?;
+    let sync_task = play4_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("non-root SSH login user"))
+        })
+        .ok_or("missing non-root kubeconfig sync task")?;
+    let sync_when = sync_task.when.as_ref().ok_or("missing sync_task when")?;
+    ensure(
+        !eval_condition(sync_when, &cp_ctx)?,
+        "root user with sync_login_user_kubeconfig=false must skip kubeconfig sync",
+    )?;
+    let mut non_root = cp_ctx;
+    if let Some(obj) = non_root.as_object_mut() {
+        obj.insert("ansible_user".to_string(), json!("deploy"));
+        obj.insert("sync_login_user_kubeconfig".to_string(), json!(true));
+    }
+    ensure(
+        eval_condition(sync_when, &non_root)?,
+        "non-root user with sync_login_user_kubeconfig=true must run kubeconfig sync",
+    )?;
+    let sync_sh = sync_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing sync shell")?;
+    let rendered_sync = render_template_string(sync_sh, &json_to_gtmpl(&non_root))?;
+    check_posix_sh_syntax("non-root-kubeconfig-sync", &rendered_sync)?;
+    ensure(
+        rendered_sync.contains("getent passwd 'deploy'")
+            && rendered_sync.contains("install -m 0600"),
+        "non-root kubeconfig sync must resolve uid/gid/home via getent passwd and install 0600",
+    )
+}
+
+fn verify_cilium_native_and_nodelocaldns_lrp(lrp_ctx: &Value) -> Result<(), String> {
+    let cilium_native = render_config_template("templates/cilium-values.yaml.gtmpl", lrp_ctx)?;
+    let cilium_docs = parse_multi_doc_yaml("cilium-native", &cilium_native)?;
+    let root = cilium_docs.first().ok_or("missing cilium root")?;
+    ensure(
+        root.get("routingMode").and_then(Value::as_str) == Some("native")
+            && root.get("autoDirectNodeRoutes").and_then(Value::as_bool) == Some(true)
+            && root
+                .get("bpf")
+                .and_then(|b| b.get("masquerade"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && root
+                .get("localRedirectPolicies")
+                .and_then(|l| l.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && root
+                .get("socketLB")
+                .and_then(|s| s.get("hostNamespaceOnly"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && root
+                .get("k8sClientRateLimit")
+                .and_then(|k| k.get("qps"))
+                .and_then(Value::as_u64)
+                == Some(20)
+            && root
+                .get("k8sClientRateLimit")
+                .and_then(|k| k.get("burst"))
+                .and_then(Value::as_u64)
+                == Some(40),
+        &format!("Cilium native/LRP/socketLB/rateLimit mismatch:\n{cilium_native}"),
+    )?;
+
+    let lrp_ndns = render_config_template("templates/nodelocaldns.yaml.gtmpl", lrp_ctx)?;
+    let ndns_docs = parse_multi_doc_yaml("nodelocaldns-lrp", &lrp_ndns)?;
+    let ds = ndns_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("DaemonSet"))
+        .ok_or("missing nodelocaldns DaemonSet")?;
+    let pod_spec = ds
+        .get("spec")
+        .and_then(|s| s.get("template"))
+        .and_then(|t| t.get("spec"))
+        .ok_or("missing nodelocaldns pod spec")?;
+    ensure(
+        pod_spec.get("hostNetwork").and_then(Value::as_bool) != Some(true)
+            && pod_spec.get("dnsPolicy").and_then(Value::as_str) == Some("Default"),
+        "LRP nodelocaldns must omit hostNetwork: true and keep dnsPolicy: Default",
+    )?;
+    let has_clrp = ndns_docs
+        .iter()
+        .any(|d| d.get("kind").and_then(Value::as_str) == Some("CiliumLocalRedirectPolicy"));
+    ensure(
+        has_clrp
+            && lrp_ndns.contains("bind 0.0.0.0")
+            && lrp_ndns.contains("-setupiptables=false")
+            && lrp_ndns.contains("0.0.0.0:9353")
+            && !lrp_ndns.contains("privileged: true"),
+        "LRP nodelocaldns must render CiliumLocalRedirectPolicy, non-privileged spec, and bind 0.0.0.0",
+    )
+}
+
+#[test]
+fn phase2_cilium_kpr_lrp_kubeproxy_skip_and_coredns_ha() -> Result<(), String> {
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let base_ctx = host_context_json(&flat, "c23-p61")?;
+
+    let legacy_ndns = render_config_template("templates/nodelocaldns.yaml.gtmpl", &base_ctx)?;
+    ensure(
+        legacy_ndns.contains("hostNetwork: true")
+            && !legacy_ndns.contains("CiliumLocalRedirectPolicy"),
+        "non-KPR mode must keep legacy hostNetwork nodelocaldns without Cilium CRD",
+    )?;
+
+    let mut lrp_ctx = base_ctx.clone();
+    if let Some(obj) = lrp_ctx.as_object_mut() {
+        obj.insert("cilium_kube_proxy_replacement".to_string(), json!(true));
+        obj.insert("cilium_l2_announcements".to_string(), json!(true));
+        obj.insert("cilium_routing_mode".to_string(), json!("native"));
+        obj.insert("cilium_auto_direct_node_routes".to_string(), json!(true));
+        obj.insert("cilium_bpf_masquerade".to_string(), json!(true));
+    }
+    verify_cilium_native_and_nodelocaldns_lrp(&lrp_ctx)?;
+
+    let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let play4 =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 4")))
+            .ok_or("missing Play 4")?;
+    let init_task = play4
+        .tasks
+        .as_ref()
+        .and_then(|ts| {
+            ts.iter().find(|t| {
+                t.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Initialize first Kubernetes control plane"))
+            })
+        })
+        .ok_or("missing kubeadm init task")?;
+    let init_sh = init_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing init shell")?;
+    let init_legacy = render_template_string(init_sh, &json_to_gtmpl(&base_ctx))?;
+    let init_kpr = render_template_string(init_sh, &json_to_gtmpl(&lrp_ctx))?;
+    ensure(
+        !init_legacy.contains("--skip-phases=addon/kube-proxy")
+            && init_kpr.contains("--skip-phases=addon/kube-proxy"),
+        "kubeadm init must include --skip-phases=addon/kube-proxy if and only if Cilium KPR/L2 is enabled",
+    )?;
+
+    let play6b =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 6b")))
+            .ok_or("missing Play 6b residual cleanup play")?;
+    let cleanup_tasks = play6b.tasks.as_ref().ok_or("Play 6b missing tasks")?;
+    ensure(
+        cleanup_tasks.len() == 2,
+        "Play 6b must have 2 cleanup tasks",
+    )?;
+    for t in cleanup_tasks {
+        let w = t.when.as_ref().ok_or("Play 6b task missing when")?;
+        ensure(
+            !eval_condition(w, &base_ctx)? && eval_condition(w, &lrp_ctx)?,
+            "Play 6b cleanup tasks must run only under Cilium KPR/LRP",
+        )?;
+    }
+
+    let play6 =
+        pb.0.iter()
+            .find(|p| {
+                p.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Play 6 - Deploy"))
+            })
+            .ok_or("missing Play 6")?;
+    let addon_tasks = play6.tasks.as_ref().ok_or("Play 6 missing tasks")?;
+    let single_dns = addon_tasks
+        .iter()
+        .find(|t| t.name.as_deref().is_some_and(|n| n.contains("single-node")))
+        .ok_or("missing CoreDNS single-node task")?;
+    let multi_dns = addon_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("multi-node replicas"))
+        })
+        .ok_or("missing CoreDNS multi-node task")?;
+    ensure(
+        !eval_condition(single_dns.when.as_ref().ok_or("missing when")?, &base_ctx)?
+            && eval_condition(multi_dns.when.as_ref().ok_or("missing when")?, &base_ctx)?,
+        "6-node HA topology must select CoreDNS multi-node HA branch",
+    )?;
+
+    let mut single_ctx = base_ctx;
+    if let Some(groups) = single_ctx.get_mut("groups").and_then(Value::as_object_mut) {
+        groups.insert("k8s_cluster".to_string(), json!(["c23-p61"]));
+    }
+    ensure(
+        eval_condition(single_dns.when.as_ref().ok_or("missing when")?, &single_ctx)?
+            && !eval_condition(multi_dns.when.as_ref().ok_or("missing when")?, &single_ctx)?,
+        "1-node topology must select CoreDNS single-node branch without PDB",
+    )
+}
+
+fn collect_kubectl_commands_recursive(
+    tasks: &[rtkk::tasks::Task],
+    out: &mut Vec<(String, String)>,
+) {
+    for t in tasks {
+        let name = t.name.clone().unwrap_or_else(|| "unnamed".to_string());
+        for field in [&t.shell, &t.command] {
+            if let Some(cmd) = field.as_ref().and_then(Value::as_str)
+                && cmd.contains("kubectl ")
+            {
+                out.push((name.clone(), cmd.to_string()));
+            }
+        }
+        if let Some(ref b) = t.block {
+            collect_kubectl_commands_recursive(b, out);
+        }
+        if let Some(ref r) = t.rescue {
+            collect_kubectl_commands_recursive(r, out);
+        }
+        if let Some(ref a) = t.always {
+            collect_kubectl_commands_recursive(a, out);
+        }
+    }
+}
+
+fn verify_openebs_rbac_and_storage_classes(cp_ctx: &Value) -> Result<(), String> {
+    let lv_yaml = render_config_template("templates/local-volume.yaml.gtmpl", cp_ctx)?;
+    let lv_docs = parse_multi_doc_yaml("local-volume-phase2", &lv_yaml)?;
+
+    let sc_names: Vec<&str> = lv_docs
+        .iter()
+        .filter(|d| d.get("kind").and_then(Value::as_str) == Some("StorageClass"))
+        .filter_map(|d| {
+            d.get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    ensure(
+        sc_names.contains(&"local") && sc_names.contains(&"local-retain"),
+        &format!("OpenEBS manifest must render both local and local-retain SCs, got {sc_names:?}"),
+    )?;
+
+    let cluster_role = lv_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("ClusterRole"))
+        .ok_or("missing OpenEBS ClusterRole")?;
+    let rules = cluster_role
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or("OpenEBS ClusterRole missing rules")?;
+    for rule in rules {
+        for field in ["apiGroups", "resources", "verbs"] {
+            if let Some(arr) = rule.get(field).and_then(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    ensure(
+                        item != "*"
+                            && item != "secrets"
+                            && item != "pods/exec"
+                            && item != "nodes/proxy"
+                            && item != "customresourcedefinitions",
+                        &format!("Forbidden over-privileged OpenEBS RBAC entry in {field}: {item}"),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn phase2_addons_rbac_metrics_server_and_kubectl_kubeconfig_hygiene() -> Result<(), String> {
+    let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let mut kubectl_cmds = Vec::new();
+    for play in &pb.0 {
+        if let Some(ref tasks) = play.tasks {
+            collect_kubectl_commands_recursive(tasks, &mut kubectl_cmds);
+        }
+    }
+    ensure(
+        kubectl_cmds.len() >= 8,
+        &format!(
+            "expected >= 8 kubectl commands in deploy.yaml, found {}",
+            kubectl_cmds.len()
+        ),
+    )?;
+    for (task_name, cmd) in &kubectl_cmds {
+        ensure(
+            cmd.contains("--kubeconfig=/etc/kubernetes/admin.conf"),
+            &format!(
+                "Task '{task_name}' runs kubectl without --kubeconfig=/etc/kubernetes/admin.conf: {cmd}"
+            ),
+        )?;
+    }
+
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let cp_ctx = host_context_json(&flat, "c23-p61")?;
+    verify_openebs_rbac_and_storage_classes(&cp_ctx)?;
+
+    let default_imgs = render_config_template("images.yaml", &cp_ctx)?;
+    ensure(
+        !default_imgs.contains("metrics-server"),
+        "default addons.metrics_server=false must not add metrics-server to images.yaml",
+    )?;
+
+    let mut ms_ctx = cp_ctx;
+    if let Some(obj) = ms_ctx.as_object_mut() {
+        obj.insert(
+            "addons".to_string(),
+            json!({ "nodelocaldns": true, "openebs_localpv": true, "metrics_server": true }),
+        );
+    }
+    let ms_imgs = render_config_template("images.yaml", &ms_ctx)?;
+    ensure(
+        ms_imgs.contains("registry.k8s.io/metrics-server/metrics-server:v0.8.1")
+            && ms_imgs.contains("10.0.0.10/rtkk/metrics-server:v0.8.1"),
+        "enabling addons.metrics_server=true must include metrics-server in images.yaml",
+    )?;
+
+    let ms_yaml = render_config_template("templates/metrics-server.yaml.gtmpl", &ms_ctx)?;
+    let ms_docs = parse_multi_doc_yaml("metrics-server", &ms_yaml)?;
+    let ms_deploy = ms_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("Deployment"))
+        .ok_or("metrics-server Deployment missing")?;
+    let ms_api = ms_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("APIService"))
+        .ok_or("metrics-server APIService missing")?;
+    ensure(
+        ms_deploy
+            .get("spec")
+            .and_then(|s| s.get("replicas"))
+            .and_then(Value::as_u64)
+            == Some(2)
+            && ms_api
+                .get("spec")
+                .and_then(|s| s.get("insecureSkipTLSVerify"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && ms_yaml.contains("mountPath: /tmp")
+            && ms_yaml.contains("emptyDir: {}")
+            && ms_yaml.contains("--kubelet-insecure-tls"),
+        &format!("metrics-server manifest missing required HA/tmp/APIService fields:\n{ms_yaml}"),
+    )
 }

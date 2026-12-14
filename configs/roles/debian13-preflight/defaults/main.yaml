@@ -11,3 +11,5 @@ required_apt_packages:
   - procps
   - iproute2
 extra_apt_packages: []
+ntp_servers: []
+require_time_sync: false

@@ -54,6 +54,11 @@ images:
     source: "docker.io/openebs/provisioner-localpv:{{ .openebs_version }}"
     target: "{{ .registry.url }}/provisioner-localpv:{{ .openebs_version }}"
 {{- end }}
+{{- if ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}
+  - name: metrics-server
+    source: "registry.k8s.io/metrics-server/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"
+    target: "{{ .registry.url }}/metrics-server:{{ default "v0.8.1" .metrics_server_version }}"
+{{- end }}
 {{- if .extra_images }}
 {{- range .extra_images }}
   - name: "{{ .name }}"

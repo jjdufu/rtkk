@@ -467,3 +467,77 @@ pub async fn download_backups_archive(
     }
     Ok(res)
 }
+
+fn find_backed_up_kubeconfig(ws: &crate::workspace::Workspace) -> Option<PathBuf> {
+    let nodes_dir = ws.backups_dir().join("nodes");
+    if !nodes_dir.is_dir() {
+        return None;
+    }
+
+    if let Ok(inv_raw) = std::fs::read_to_string(ws.inventory_path())
+        && let Ok(inv) = serde_yml::from_str::<crate::inventory::Inventory>(&inv_raw)
+        && let Ok(mut flat) = crate::inventory::resolve_inventory(&inv)
+    {
+        crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
+        if let Some(first_cp) = flat
+            .groups
+            .get("kube_control_plane")
+            .and_then(|v| v.first())
+            && let Some(cp_ip) = flat
+                .host_vars
+                .get(first_cp)
+                .and_then(|m| m.get("ip"))
+                .and_then(serde_json::Value::as_str)
+            && !cp_ip.trim().is_empty()
+        {
+            let preferred = nodes_dir.join(cp_ip.trim()).join("kubeconfig/admin.conf");
+            if preferred.is_file() {
+                return Some(preferred);
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(&nodes_dir) else {
+        return None;
+    };
+    let mut node_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    node_dirs.sort();
+    for dir in node_dirs {
+        let candidate = dir.join("kubeconfig/admin.conf");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns the collected first control-plane `admin.conf` kubeconfig (`GET /api/v1/backups/kubeconfig`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::not_found`] if no `admin.conf` has been backed up yet, or [`ApiError::internal`]
+/// if reading the file fails.
+pub async fn download_backup_kubeconfig(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+) -> Result<Response, ApiError> {
+    let ws = state.workspace().clone();
+    let content = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let path = find_backed_up_kubeconfig(&ws).ok_or_else(|| {
+            ApiError::not_found(
+                "No backed-up admin.conf kubeconfig found under rtkk_bak/nodes/*/kubeconfig/",
+            )
+        })?;
+        std::fs::read(&path).map_err(|e| {
+            ApiError::internal(format!("Failed to read kubeconfig {}: {e}", path.display()))
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Kubeconfig read join error: {e}")))??;
+
+    let mut res = Response::new(Body::from(content));
+    *res.status_mut() = StatusCode::OK;
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/x-yaml"));
+    Ok(res)
+}

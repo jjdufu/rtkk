@@ -9,7 +9,7 @@
 ```mermaid
 flowchart LR
     G1["G1 · 静态守卫套件\n(Python 3 标准库 + Bash, < 1s)"] --> G2["G2 · 编译 · Lint · 文档 · 单测\n(Rust 1.100.0 + Web TS Strict)"]
-    G2 --> G3["G3 · 端到端闭环门禁\n(step00 ~ step07 + 沙盒真二进制)"]
+    G2 --> G3["G3 · 端到端闭环门禁\n(step00 ~ step08 + 沙盒真二进制)"]
     G3 --> PASS["ALL GATES PASS"]
 ```
 
@@ -17,7 +17,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **G1** | 代码豁免拦截、前端红线扫描、YAML 权限审计、文档死链核验、路由与需求双向对齐、分队写入锁 | `scripts/*.py` + `scripts/check-write-scope.sh` | 毫秒级阻断，禁止进入编译环节 |
 | **G2** | Rust 格式、Clippy 全量 `deny`、零警告 Rustdoc、53+ 单元/集成测试；Web TS 严格类型检查与 Vite 离线打包 | `cargo`（`1.100.0`）+ `npm`（当 `web/` 已初始化时） | 阻断构建产物生成 |
-| **G3** | 对真实编译出的 `rtkk` 二进制（及容器镜像）在隔离沙盒目录与并发端口槽内执行黑盒业务断言 | `scripts/gate/step00.sh` ～ `step07.sh` | 阻断分支合流与发版 |
+| **G3** | 对真实编译出的 `rtkk` 二进制（及容器镜像）在隔离沙盒目录与并发端口槽内执行黑盒业务断言 | `scripts/gate/step00.sh` ～ `step08.sh` | 阻断分支合流与发版 |
 
 ---
 
@@ -61,7 +61,7 @@ npm run build
 
 ---
 
-## 4. G3 端到端闭环门禁规范（`step00` ～ `step07`）
+## 4. G3 端到端闭环门禁规范（`step00` ～ `step08`）
 
 ### 4.1 门禁脚本清单与阶段激活演进
 
@@ -73,10 +73,11 @@ npm run build
 | [scripts/gate/step01.sh](../scripts/gate/step01.sh) | Stage B · Step 01 | `C15`、`C16` | 多并发任务 `EventSink` 与实例级 `TemplateRegistry` 零串扰；空目录 `Workspace::ensure_initialized` 释放默认 `configs/` 且幂等保留用户改动 |
 | [scripts/gate/step02.sh](../scripts/gate/step02.sh) | Stage B · Step 02 | `C17`、`C18`、`C19` | `rtkk serve` 与 `rtkk healthcheck` 探活；未登录 `401` 拦截与令牌登录 Cookie/Bearer 会话；变更任务单飞 `409` 互斥锁；SSE 历史 JSONL 回放与实时流 |
 | [scripts/gate/step03.sh](../scripts/gate/step03.sh) | Stage B · Step 03 | `C20` | `web-guard.py` + `typecheck` + `vite build`；重编单二进制后验证 `/` 与深层前端路由返回内嵌 SPA、`Accept-Encoding: gzip` 压缩及 `If-None-Match` `304` 缓存 |
-| [scripts/gate/step04.sh](../scripts/gate/step04.sh) | Stage B · Step 04 | `C21`、`C22`、`C23` | Inventory 读取 `********` 脱敏与未改密文无损回写、`auth_basic` 自动重算；`public_registries_insecure` 双栈免证书 `hosts.toml`；6 大 `.gtmpl` 节点实时预览 |
+| [scripts/gate/step04.sh](../scripts/gate/step04.sh) | Stage B · Step 04 | `C21`、`C22`、`C23` | 干净空态核验后注入节点与密钥，验证 `********` 脱敏与未改密文无损回写、`auth_basic` 自动重算；`public_registries_insecure` 双栈免证书 `hosts.toml`；8 个 `.gtmpl` + `images.yaml`（共 9 项）实时预览 |
 | [scripts/gate/step05.sh](../scripts/gate/step05.sh) | Stage B · Step 05 | `C24`、`C25` | 离线目录状态清点对齐 `inventory.yaml` 与 `images.yaml`；本地模拟 OCI + Harbor v2 服务完成 `registry/ping`、`pull`、`push` 全链路异步同步 |
 | [scripts/gate/step06.sh](../scripts/gate/step06.sh) | Stage B · Step 06 | `C26`、`C27` | Playbook 大纲解析与带 `tags` 异步编排执行；PKI API 签发 99y/1y 证书、SAN 元数据读取（零私钥泄露）与链核验；`rtkk_bak/` 流式 `.tar.gz` 归档下载 |
 | [scripts/gate/step07.sh](../scripts/gate/step07.sh) | Stage B · Step 07 | `C28`、`C29` | Playwright 纯离线断网拦截下验证 Light/Dark `>= 4.5:1` 对比度、零 `<select>`、全键盘无障碍、`<768px` 零横向溢出与全业务旅程；`deploy/compose/`（`:19912`）容器启停验收 |
+| [scripts/gate/step08.sh](../scripts/gate/step08.sh) | Phase 2 · Step 08 | `C30`～`C34` | 干净空态自举、Agent 纯 `curl` 全生命周期（`ssh-key`/`PATCH`/YAML/`logs`/`kubeconfig`/`DELETE`）、NTP/`sysctl`/`kube-vip`/`etcd`/Kubelet/Cilium KPR+LRP/CoreDNS HA/OpenEBS RBAC/`metrics-server` 9 模板联动验收 |
 | [scripts/gate/vps-cluster-e2e.sh](../scripts/gate/vps-cluster-e2e.sh) | 虚拟 VPS 联调门禁 | `C01`～`C29` 实机联调 | 当 Debian 13 虚拟 VPS 集群就绪并传入 `RTKK_VPS_INVENTORY` 时执行：真实 SSH/`sudo`/`su` 探活、Harbor 同步、DNS 劫持镜像拉取、高可用 K8s 部署、备份回收与重置闭环 |
 
 ### 4.2 脚本输出契约
@@ -86,7 +87,7 @@ npm run build
    ```text
    GATE stepNN PASS
    ```
-3. 总入口 [scripts/gate/all.sh](../scripts/gate/all.sh) 按顺序串联 G1 → G2 → 当前已交付阶段的激活 G3 列表（可通过 `RTKK_ACTIVE_GATES="step00 step01 ..."` 扩展，随 Stage B 各 Step 合入逐步递增至 `step00..step07`），全部通过后标准输出最后一行精确打印：
+3. 总入口 [scripts/gate/all.sh](../scripts/gate/all.sh) 按顺序串联 G1 → G2 → 当前已交付阶段的激活 G3 列表（默认激活 `step00..step08`，可通过 `RTKK_ACTIVE_GATES` 覆盖），全部通过后标准输出最后一行精确打印：
    ```text
    ALL GATES PASS
    ```

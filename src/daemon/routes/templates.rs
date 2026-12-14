@@ -16,6 +16,7 @@ const PREVIEW_TEMPLATES: &[(&str, &str, &str)] = &[
         "templates/kubeadm-config.yaml.gtmpl",
         "yaml",
     ),
+    ("kube-vip.yaml", "templates/kube-vip.yaml.gtmpl", "yaml"),
     (
         "containerd-config.toml",
         "templates/containerd-config.toml.gtmpl",
@@ -28,13 +29,18 @@ const PREVIEW_TEMPLATES: &[(&str, &str, &str)] = &[
         "yaml",
     ),
     (
+        "nodelocaldns.yaml",
+        "templates/nodelocaldns.yaml.gtmpl",
+        "yaml",
+    ),
+    (
         "local-volume.yaml",
         "templates/local-volume.yaml.gtmpl",
         "yaml",
     ),
     (
-        "nodelocaldns.yaml",
-        "templates/nodelocaldns.yaml.gtmpl",
+        "metrics-server.yaml",
+        "templates/metrics-server.yaml.gtmpl",
         "yaml",
     ),
     ("images.yaml", "images.yaml", "yaml"),
@@ -46,7 +52,7 @@ pub struct RenderTemplatesRequest {
     /// Target hostname from inventory (empty selects first control-plane or first host).
     #[serde(default)]
     pub host: String,
-    /// Subset of template names or `["all"]` (empty or `"all"` renders all 7 templates).
+    /// Subset of template names or `["all"]` (empty or `"all"` renders all 9 templates).
     #[serde(default)]
     pub templates: Vec<String>,
 }

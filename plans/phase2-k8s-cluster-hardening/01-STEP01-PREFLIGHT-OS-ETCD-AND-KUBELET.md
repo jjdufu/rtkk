@@ -8,20 +8,40 @@
 
 | 动作 | 文件路径 | 变更内容说明 |
 | :---: | :--- | :--- |
-| 修改 | [configs/inventory.yaml](../../configs/inventory.yaml) | 新增 NTP、`sysctl`、`kube-vip` 租约、`etcd` 配额/压缩/快照、Kubelet 资源预留/驱逐/并行拉镜像及非 `root` kubeconfig 同步默认变量 |
+| 修改 | [configs/inventory.yaml](../../configs/inventory.yaml) | 清空全部预置测试主机、虚构私库/VIP/DNS 地址与占位口令，收敛为干净空态拓扑骨架（`hosts: {}`、空角色列表、空凭据串），保留软件组件版本基线并增补 NTP、`sysctl`、`kube-vip`、`etcd`、Kubelet 默认调优变量 |
+| 删除 | `configs/inventory.yaml.full` | 移除生产 `configs/` 目录下的实验室测试拓扑副本（6 节点 HA 测试样本统一迁入 `test/fixtures/`） |
 | 修改 | [configs/roles/debian13-preflight/defaults/main.yaml](../../configs/roles/debian13-preflight/defaults/main.yaml) | 补充 `ntp_servers: []`、`require_time_sync: false` 默认值 |
 | 修改 | [configs/roles/debian13-preflight/tasks/main.yaml](../../configs/roles/debian13-preflight/tasks/main.yaml) | 下发 `systemd-timesyncd` / `chrony` 内网授时源配置并校验 `NTPSynchronized` 状态 |
 | 新建 | `configs/templates/kube-vip.yaml.gtmpl` | 统一抽取首/从控制面 `kube-vip` 静态 Pod 模板，租约参数化默认 `15 / 10 / 2` |
 | 修改 | [configs/templates/etcd.service.gtmpl](../../configs/templates/etcd.service.gtmpl) | 增加 `--quota-backend-bytes`、`--auto-compaction-mode`、`--auto-compaction-retention` 与 `LimitNOFILE=1048576` |
 | 修改 | [configs/templates/kubeadm-config.yaml.gtmpl](../../configs/templates/kubeadm-config.yaml.gtmpl) | `KubeletConfiguration` 补齐 `systemReserved`、`kubeReserved`、`evictionHard`、可选 `evictionSoft`、并行拉取与容器日志轮转 |
-| 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 1 增补 5 项 `sysctl`；Play 3 部署可选 `rtkk-etcd-snapshot.{service,timer}`；Play 4/5 切换 `templates/kube-vip.yaml.gtmpl`、启用 `kubelet --config-dir=/etc/kubernetes/kubelet.conf.d` 异构节点分档 drop-in 及可选非 `root` kubeconfig 同步 |
-| 修改 | [configs/cleanup.yaml](../../configs/cleanup.yaml) | 停止并清理 `rtkk-etcd-snapshot.timer`、`rtkk-etcd-snapshot.service` 与 `/etc/kubernetes/kubelet.conf.d` |
+| 修改 | [configs/deploy.yaml](../../configs/deploy.yaml) | Play 0 增补 `rtkk-etcd-snapshot.{timer,service}` 重装清理；Play 1 增补 5 项 `sysctl`；Play 3 部署可选 `rtkk-etcd-snapshot.{service,timer}`；Play 4/5 切换 `templates/kube-vip.yaml.gtmpl`、启用 `kubelet --config-dir=/etc/kubernetes/kubelet.conf.d`（落盘 `90-rtkk-tuning.conf`）及可选非 `root` kubeconfig 同步 |
+| 修改 | [configs/cleanup.yaml](../../configs/cleanup.yaml) | Play 1（`k8s_cluster`）与 Play 2（独立外部 `etcd`）同步停止并清理 `rtkk-etcd-snapshot.timer` 与 `rtkk-etcd-snapshot.service` |
 
 ---
 
-## 2. 新增 `inventory.yaml` 变量契约与安全默认值
+## 2. 干净空态 `inventory.yaml` 骨架与新增变量契约
+
+平台部署首次初始化时绝不预置任何虚构测试节点、内网地址或占位口令（所有环境专属地址与密码字段均置为空字符串 `""`，避免在 API/WebUI 产生虚假的 `"********"` 掩码或测试节点污染；仅保留组件默认版本号、默认集群子网与安全运行基线，供用户或 Agent 通过 `PATCH` / `PUT` 创建配置）：
 
 ```yaml
+vars:
+  ansible_user: "root"
+  ansible_ssh_pass: ""
+  registry:
+    url: ""
+    host: ""
+    username: ""
+    password: ""
+    auth_basic: ""
+    insecure: true
+    scheme: "auto"
+    harbor_project_public: true
+    push_empty_policy: warn_ok
+  control_plane_endpoint: ""
+  vip_interface: ""
+  dns_upstream: ""
+
   # Node time synchronization & preflight gate (GAP-01)
   ntp_servers: []
   require_time_sync: false
@@ -69,6 +89,13 @@
 
   # Optional kubeconfig sync to non-root SSH login account on control planes (GAP-08)
   sync_login_user_kubeconfig: false
+
+hosts: {}
+roles:
+  kube_control_plane: []
+  kube_node: []
+  etcd: []
+  k8s_cluster: [kube_control_plane, kube_node]
 ```
 
 ---
@@ -80,11 +107,12 @@
 在 [configs/roles/debian13-preflight/tasks/main.yaml](../../configs/roles/debian13-preflight/tasks/main.yaml) 新增两项任务：
 
 1. **下发授时源配置**（`tags: ["preflight", "ntp"]`，`when: "not (empty .ntp_servers)"`）：
-   - 若节点存在 `systemd-timesyncd.service`：幂等写入 `/etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf`（`[Time]\nNTP=<空格分隔地址>`，`mode: "0644"`），执行 `timedatectl set-ntp true` 并重启 `systemd-timesyncd`。
-   - 若节点安装 `chrony.service` / `chronyd.service`：写入 `/etc/chrony/sources.d/99-rtkk-ntp.sources`（逐行 `server <addr> iburst`）并重启服务。
-2. **时钟同步态核验**（`tags: ["preflight", "check", "ntp"]`）：
+   - 采用严格 `if / elif` 互斥分支，防止双授时守护进程互相抢占停机：
+     - **优先分支（`chrony`）**：若节点已安装或启用 `chrony.service` / `chronyd.service`（或存在 `chronyd` 可执行文件），幂等写入 `/etc/chrony/sources.d/99-rtkk-ntp.sources`（逐行 `server <addr> iburst`，`mode: "0644"`）并重启 `chrony` 服务，不调用 `timedatectl set-ntp true` 以免唤醒 `systemd-timesyncd` 挤停 `chrony`；
+     - **回退分支（`systemd-timesyncd`）**：否则若节点存在 `/lib/systemd/systemd-timesyncd` 或 `/usr/lib/systemd/systemd-timesyncd`，幂等写入 `/etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf`（`[Time]\nNTP=<空格分隔地址>`，`mode: "0644"`），执行 `timedatectl set-ntp true` 并重启 `systemd-timesyncd`。
+2. **时钟同步态核验**（`tags: ["preflight", "check", "ntp"]`，`changed_when: "false"`）：
    - 读取 `timedatectl show -p NTPSynchronized --value`；
-   - 当 `require_time_sync` 为 `true` 时，最多轮询等待 `15s`（`retries: 5, delay: 3`），仍未同步则打印 `timedatectl status` 到 `stderr` 并以非零退出码快速失败；当 `require_time_sync` 为 `false` 时仅输出状态诊断不阻断离线沙盒。
+   - 当 `require_time_sync` 为 `true` 时，在 Shell 内部执行确定性 `5 × 3s`（上限 `15s`）有界轮询（不使用任务级 `retries` 指数退避，避免等待放大至 `150s+`），仍未同步则打印 `timedatectl status` 到 `stderr` 并以非零退出码快速失败；当 `require_time_sync` 为 `false` 时仅输出状态诊断不阻断离线沙盒。
 
 ### 3.2 内核脏页与连接队列 `sysctl` 收敛（GAP-06）
 
@@ -132,20 +160,21 @@
 
 1. **`configs/templates/kubeadm-config.yaml.gtmpl`**：
    - 在 `KubeletConfiguration` 文档补齐 `systemReserved`、`kubeReserved`、`evictionHard`、条件 `evictionSoft` / `evictionSoftGracePeriod`（当 `kubelet_eviction_soft_memory_available` 非空时渲染）、`serializeImagePulls`、`maxParallelImagePulls`、`containerLogMaxSize`、`containerLogMaxFiles`。
-2. **异构规格节点按主机覆盖与存量收敛**：
-   - Play 4 与 Play 5 的 `kubelet.service` 在 `ExecStart` 中追加 `--config-dir=/etc/kubernetes/kubelet.conf.d` 并创建 `/etc/kubernetes/kubelet.conf.d` 目录；
-   - 在所有 `k8s_cluster` 节点渲染 `/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.yaml`（`KubeletConfiguration` 片段，`mode: "0644"`），使 `inventory.yaml` 中针对 `kube_control_plane`（如 16G Master）与 `kube_node`（如 48G/64G Worker）设置的分组/单机变量精确覆盖全局 `cm/kubelet-config`，并在配置变更时触发 `kubelet` 重载。
+2. **异构规格节点 `.conf` 分档覆盖与引导后重载时序**：
+   - Play 4 与 Play 5 的 `kubelet.service` 在 `ExecStart` 中追加 `--config-dir=/etc/kubernetes/kubelet.conf.d`（`register: kubelet_unit`），在 `kubeadm init` / `kubeadm join` 之前仅执行 `enabled: true` 与 `daemon_reload: true` 而不提前启动 `kubelet`；
+   - 在 Play 4（首控 `kubeadm init` 与从控 `kubeadm join` 完成后）及 Play 5（工作节点 `kubeadm join` 完成后）创建 `/etc/kubernetes/kubelet.conf.d` 目录，渲染 `/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf`（遵循 Kubelet `dropinFileExtension = ".conf"` 规范，内含完整 `apiVersion: kubelet.config.k8s.io/v1beta1` 与 `kind: KubeletConfiguration` 头，`mode: "0644"`，`register: kubelet_dropin`）；
+   - 配合 Step 04 [src/inventory/resolver.rs](../../src/inventory/resolver.rs) 的扁平角色组变量合并机制，使 `inventory.yaml` 中针对 `<role>.vars`（如 `kube_control_plane` 16G Master、`kube_node` 48G/64G Worker）或 `hosts.<host>` 设置的分档参数精确覆盖全局 `cm/kubelet-config`，并在 `kubelet_unit.changed` 或 `kubelet_dropin.changed`（且 `/var/lib/kubelet/config.yaml` 已就绪）时触发 `kubelet` 重启生效。
 
 ### 3.6 非 `root` SSH 登录用户可选同步 `kubeconfig`（GAP-08）
 
-在 Play 4 控制面节点（首控与从控 `admin.conf` 就绪后）新增可选任务：
+在 Play 4 控制面节点（首控与从控 `admin.conf` 就绪后）新增可选任务（显式声明 `become: true`）：
 - 触发条件：`and (ne (default "root" .ansible_user) "root") (ne (printf "%v" (default false .sync_login_user_kubeconfig)) "false")`
-- 执行逻辑：通过 `getent passwd '{{ .ansible_user }}' | cut -d: -f6` 动态解析真实家目录（严禁硬编码 `/home/<user>`），用 `install -d -m 0700 -o <user> -g <group> "$uhome/.kube"` 与 `install -m 0600 -o <user> -g <group> /etc/kubernetes/admin.conf "$uhome/.kube/config"` 原子落盘，零中间态权限暴露。
+- 执行逻辑：通过 `getent passwd '{{ .ansible_user }}'` 动态提取第 3、4、6 字段（数字 `uid`、主组数字 `gid` 与真实家目录 `uhome`，严禁硬编码 `/home/<user>` 或假定组名与用户名相同），校验 `[ -n "$uhome" ] && [ -d "$uhome" ]` 后，用 `install -d -m 0700 -o "$uid" -g "$gid" "$uhome/.kube"` 与 `install -m 0600 -o "$uid" -g "$gid" /etc/kubernetes/admin.conf "$uhome/.kube/config"` 原子落盘，零中间态权限暴露。
 
 ---
 
 ## 4. 对抗审查要点（Verifier & RedTeam Checklist）
 
 1. **租约不等式校验**：渲染 `kube-vip.yaml.gtmpl` 时必须满足 `leaseDuration > renewDeadline > retryPeriod`，默认 `15 > 10 > 2` 高于 client-go `10s` 请求超时基线。
-2. **快照明文凭据保护**：核验 `rtkk-etcd-snapshot.service` 声明 `UMask=0077` 且备份目录权限为 `0700`，独立外部 `etcd` 拓扑（`etcd-1..3` 与 `c23-p61..63` 分离）下证书路径 `etcd.pem` 在所有 `etcd` 节点均存在。
+2. **快照明文凭据保护**：核验 `rtkk-etcd-snapshot.service` 声明 `UMask=0077` 且备份目录权限为 `0700`，独立外部 `etcd` 拓扑（`etcd-1..3` 与 `cp-1..3` 控制面分离）下证书路径 `etcd.pem` 在所有 `etcd` 节点均存在。
 3. **4 GiB 节点零误杀**：核验默认 `inventory.yaml` 渲染出的 `systemReserved.memory (256Mi) + kubeReserved.memory (256Mi) + evictionHard.memory.available (500Mi) = 1012Mi`，不会在 `4 GiB` VPS 验收节点引发 `MemoryPressure` 驱逐风暴。

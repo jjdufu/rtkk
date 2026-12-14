@@ -21,9 +21,9 @@ pub mod templates;
 
 use crate::daemon::state::DaemonState;
 use axum::Router;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 
-/// Builds the `/api/v1/*` [`Router`] containing all 34 mounted Daemon endpoints.
+/// Builds the `/api/v1/*` [`Router`] containing all 39 mounted Daemon endpoints.
 pub fn build_api_router() -> Router<DaemonState> {
     Router::new()
         .route("/api/v1/health", get(health::get_health))
@@ -35,8 +35,15 @@ pub fn build_api_router() -> Router<DaemonState> {
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/cancel", post(jobs::cancel_job))
         .route("/api/v1/jobs/{id}/events", get(jobs::stream_job_events))
+        .route("/api/v1/jobs/{id}/logs", get(jobs::get_job_logs))
         .route("/api/v1/inventory", get(inventory::get_inventory))
         .route("/api/v1/inventory", put(inventory::put_inventory))
+        .route("/api/v1/inventory", patch(inventory::patch_inventory))
+        .route("/api/v1/inventory", delete(inventory::delete_inventory))
+        .route(
+            "/api/v1/inventory/ssh-key",
+            put(inventory::put_inventory_ssh_key),
+        )
         .route(
             "/api/v1/inventory/validate",
             post(inventory::validate_inventory),
@@ -98,5 +105,9 @@ pub fn build_api_router() -> Router<DaemonState> {
         .route(
             "/api/v1/backups/archive",
             get(pki::download_backups_archive),
+        )
+        .route(
+            "/api/v1/backups/kubeconfig",
+            get(pki::download_backup_kubeconfig),
         )
 }

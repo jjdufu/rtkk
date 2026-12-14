@@ -1,0 +1,64 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-vip
+  namespace: kube-system
+spec:
+  containers:
+    - args:
+        - manager
+      env:
+        - name: vip_arp
+          value: "true"
+        - name: port
+          value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
+        - name: vip_interface
+          value: "{{ .vip_interface }}"
+        - name: vip_cidr
+          value: "32"
+        - name: vip_subnet
+          value: "32"
+        - name: cp_enable
+          value: "true"
+        - name: cp_namespace
+          value: kube-system
+        - name: vip_ddns
+          value: "false"
+        - name: svc_enable
+          value: "false"
+        - name: vip_leaderelection
+          value: "true"
+        - name: vip_leaseduration
+          value: '{{ default "15" .kube_vip_lease_duration }}'
+        - name: vip_renewdeadline
+          value: '{{ default "10" .kube_vip_renew_deadline }}'
+        - name: vip_retryperiod
+          value: '{{ default "2" .kube_vip_retry_period }}'
+        - name: lb_enable
+          value: "false"
+        - name: lb_port
+          value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
+        - name: address
+          value: '{{ index (splitList ":" .control_plane_endpoint) 0 }}'
+      image: "{{ .registry.url }}/kube-vip:{{ .kube_vip_version }}"
+      imagePullPolicy: IfNotPresent
+      name: kube-vip
+      resources: {}
+      securityContext:
+        capabilities:
+          add:
+            - NET_ADMIN
+            - NET_RAW
+            - SYS_TIME
+      volumeMounts:
+        - mountPath: /etc/kubernetes/admin.conf
+          name: kubeconfig
+  hostAliases:
+    - hostnames:
+        - kubernetes
+      ip: 127.0.0.1
+  hostNetwork: true
+  volumes:
+    - hostPath:
+        path: /etc/kubernetes/super-admin.conf
+      name: kubeconfig

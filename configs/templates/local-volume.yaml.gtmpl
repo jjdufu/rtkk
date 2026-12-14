@@ -1,21 +1,39 @@
 ---
-# Sample storage classes for OpenEBS Local PV
+# StorageClasses for OpenEBS Local PV
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: local
   annotations:
     storageclass.kubesphere.io/supported-access-modes: '["ReadWriteOnce"]'
-    storageclass.beta.kubernetes.io/is-default-class: "true"
+    storageclass.kubernetes.io/is-default-class: "true"
     openebs.io/cas-type: local
     cas.openebs.io/config: |
       - name: StorageType
         value: "hostpath"
       - name: BasePath
-        value: "/var/openebs/local"
+        value: "{{ default "/var/openebs/local" .openebs_base_path }}"
 provisioner: openebs.io/local
 volumeBindingMode: WaitForFirstConsumer
-reclaimPolicy: Delete
+reclaimPolicy: {{ default "Delete" .openebs_reclaim_policy }}
+{{- if ne (printf "%v" (default true .openebs_create_retain_sc)) "false" }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-retain
+  annotations:
+    storageclass.kubesphere.io/supported-access-modes: '["ReadWriteOnce"]'
+    openebs.io/cas-type: local
+    cas.openebs.io/config: |
+      - name: StorageType
+        value: "hostpath"
+      - name: BasePath
+        value: "{{ default "/var/openebs/local" .openebs_base_path }}"
+provisioner: openebs.io/local
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+{{- end }}
 ---
 # Create Maya Service Account
 apiVersion: v1
@@ -24,41 +42,39 @@ metadata:
   name: openebs-maya-operator
   namespace: kube-system
 ---
-# Define Role that allows operations on K8s pods/deployments
+# Least-privilege ClusterRole for OpenEBS LocalPV hostpath provisioner
 kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1
 metadata:
   name: openebs-maya-operator
 rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["endpoints", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["*"]
-  - apiGroups: ["*"]
-    resources: ["nodes", "nodes/proxy"]
-    verbs: ["*"]
-  - apiGroups: ["*"]
-    resources: ["namespaces", "services", "pods", "pods/exec", "deployments", "deployments/finalizers", "replicationcontrollers", "replicasets", "events", "endpoints", "configmaps", "secrets", "jobs", "cronjobs"]
-    verbs: ["*"]
-  - apiGroups: ["*"]
-    resources: ["statefulsets", "daemonsets"]
-    verbs: ["*"]
-  - apiGroups: ["*"]
-    resources: ["resourcequotas", "limitranges"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["*"]
-    resources: ["ingresses", "horizontalpodautoscalers", "verticalpodautoscalers", "poddisruptionbudgets", "certificatesigningrequests"]
-    verbs: ["list", "watch"]
-  - apiGroups: ["*"]
-    resources: ["storageclasses", "persistentvolumeclaims", "persistentvolumes"]
-    verbs: ["*"]
-  - apiGroups: ["apiextensions.k8s.io"]
-    resources: ["customresourcedefinitions"]
-    verbs: [ "get", "list", "create", "update", "delete", "patch"]
-  - apiGroups: ["openebs.io"]
-    resources: [ "*"]
-    verbs: ["*"]
-  - nonResourceURLs: ["/metrics"]
-    verbs: ["get"]
+    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
 ---
 # Bind the Service Account with the Role Privileges.
 kind: ClusterRoleBinding

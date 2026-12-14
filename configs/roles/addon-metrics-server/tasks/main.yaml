@@ -1,0 +1,9 @@
+- name: Ensure addons directory exists for metrics-server
+  command: "mkdir -p /etc/kubernetes/addons"
+- name: Render metrics-server manifest
+  template:
+    src: "templates/metrics-server.yaml.gtmpl"
+    dest: "/etc/kubernetes/addons/metrics-server.yaml"
+    mode: "0644"
+- name: Apply metrics-server manifest
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/metrics-server.yaml"

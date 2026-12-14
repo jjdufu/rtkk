@@ -143,7 +143,13 @@ export function OverviewPage({ onNavigate, onSelectJob }: OverviewPageProps) {
             <span className="park-badge">写锁空闲</span>
           )}
           {data ? (
-            <span className="park-badge">{data.workspace_initialized ? "工作区已初始化" : "待初始化"}</span>
+            <span className="park-badge">
+              {!data.workspace_initialized
+                ? "待初始化"
+                : data.configured
+                  ? "集群已配置"
+                  : "待创建配置"}
+            </span>
           ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -170,6 +176,22 @@ export function OverviewPage({ onNavigate, onSelectJob }: OverviewPageProps) {
       <StateView loading={loading} error={error} onRetry={() => void loadOverview()}>
         {data ? (
           <div className="space-y-5">
+            {!data.configured ? (
+              <div
+                className="park-card p-5 flex flex-wrap items-center justify-between gap-4"
+                data-testid="unconfigured-cluster-card"
+              >
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold m-0">未配置集群</h2>
+                  <p className="text-xs m-0" style={{ color: "var(--text-muted)" }}>
+                    添加控制面节点、控制面端点与镜像私库后即可预览模板并执行部署。
+                  </p>
+                </div>
+                <Button variant="primary" size="sm" onClick={() => onNavigate("/inventory")}>
+                  创建配置
+                </Button>
+              </div>
+            ) : null}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="park-card p-4">
                 <div className="text-xs" style={{ color: "var(--text-muted)" }}>

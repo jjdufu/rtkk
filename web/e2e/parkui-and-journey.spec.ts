@@ -407,20 +407,43 @@ test.describe.serial("Park UI Five Mandatory Offline Gates & Full Business Journ
     await expect(drawerContent).toBeHidden();
   });
 
-  test("Gate 5: End-to-end journey (login -> DNS hijack insecure switch -> containerd template -> PKI cert -> live SSE job succeeded)", async ({
+  test("Gate 5: End-to-end journey (clean-slate empty state -> configure host & registry -> DNS hijack switch -> 9 templates -> PKI cert -> live SSE job succeeded)", async ({
     page,
   }) => {
     const token = getAdminToken();
 
-    // 1. Login via admin.token
+    // 1. Login via admin.token and verify clean-slate unconfigured empty state
     await loginToConsole(page, token);
     await expect(page.locator("main", { hasText: "写锁空闲" })).toBeVisible();
+    await expect(page.locator("main", { hasText: "待创建配置" })).toBeVisible();
+    await expect(page.getByTestId("unconfigured-cluster-card")).toBeVisible();
+    await expect(page.locator("main", { hasText: "未配置集群" })).toBeVisible();
 
-    // 2. Enable public_registries_insecure & set sandbox CNI=none in /inventory, save & verify persistence
-    await page.locator('aside button[data-nav-item="inventory"]').click();
+    // 2. Navigate via empty-state CTA to /inventory, add control-plane host, registry & network, save & verify persistence
+    await page.getByTestId("unconfigured-cluster-card").locator("button", { hasText: "创建配置" }).click();
+    await expect(page).toHaveURL(/\/inventory$/);
     await waitPageSettled(page);
+    await expect(page.locator("main", { hasText: "暂无节点" })).toBeVisible();
+
+    const prefixInput = page.locator('input[placeholder="node-"]');
+    await prefixInput.fill("cp-");
+    const rangeInput = page.locator('input[placeholder="192.168.26.61-66"]');
+    await rangeInput.fill("10.0.0.61-61");
+    const roleTrigger = page.locator(
+      '[data-scope="select"][data-part="trigger"][aria-label="默认角色组"]',
+    );
+    await roleTrigger.click();
+    await page
+      .locator('[data-scope="select"][data-part="content"]:not([hidden]) [data-scope="select"][data-part="item"]', {
+        hasText: "控制面 + etcd",
+      })
+      .click();
+    await page.locator("main button", { hasText: "批量添加" }).click();
+    await expect(page.locator("main", { hasText: "cp-61" })).toBeVisible();
 
     await page.getByRole("tab", { name: "镜像私库" }).click();
+    await page.locator('input[placeholder="10.0.0.10/rtkk"]').fill("10.0.0.10/rtkk");
+    await page.locator('input[placeholder="10.0.0.10"]').fill("10.0.0.10");
     const insecureSwitch = page.locator(
       '[data-testid="public-registries-insecure-box"] [data-scope="switch"][data-part="control"]',
     );
@@ -432,6 +455,8 @@ test.describe.serial("Park UI Five Mandatory Offline Gates & Full Business Journ
     await expect(insecureSwitch).toHaveAttribute("data-state", "checked");
 
     await page.getByRole("tab", { name: "集群网络" }).click();
+    await page.locator('input[placeholder="10.0.0.68:6443"]').fill("10.0.0.68:6443");
+    await page.locator('input[placeholder="ens18"]').fill("ens18");
     const cniTrigger = page.locator(
       '[data-scope="select"][data-part="trigger"][aria-label="CNI 网络插件"]',
     );
@@ -455,10 +480,12 @@ test.describe.serial("Park UI Five Mandatory Offline Gates & Full Business Journ
       ),
     ).toHaveAttribute("data-state", "checked");
 
-    // 3. Preview rendered containerd-config.toml in /templates
+    // 3. Preview rendered templates (including kube-vip.yaml, metrics-server.yaml, containerd-config.toml) in /templates
     await page.locator('aside button[data-nav-item="templates"]').click();
     await waitPageSettled(page);
 
+    await expect(page.locator("main button", { hasText: "kube-vip.yaml" })).toBeVisible();
+    await expect(page.locator("main button", { hasText: "metrics-server.yaml" })).toBeVisible();
     const containerdBtn = page.locator("main button", { hasText: "containerd-config.toml" });
     await expect(containerdBtn).toBeVisible();
     await containerdBtn.click();

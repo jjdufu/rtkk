@@ -216,8 +216,39 @@ fn workspace_bootstrap_idempotent() -> Result<(), String> {
         "embedded templates must be extracted",
     )?;
     ensure(
+        ws.configs_dir()
+            .join("templates/kube-vip.yaml.gtmpl")
+            .is_file()
+            && ws
+                .configs_dir()
+                .join("templates/metrics-server.yaml.gtmpl")
+                .is_file()
+            && ws
+                .configs_dir()
+                .join("roles/addon-metrics-server/defaults/main.yaml")
+                .is_file()
+            && ws
+                .configs_dir()
+                .join("roles/addon-metrics-server/tasks/main.yaml")
+                .is_file(),
+        "Phase 2 embedded kube-vip, metrics-server templates and role must be extracted",
+    )?;
+    ensure(
         !ws.configs_dir().join("inventory.yaml.full").exists(),
         "local test inventory.yaml.full must never be embedded",
+    )?;
+
+    let boot_inv_text = std::fs::read_to_string(ws.inventory_path()).map_err(|e| e.to_string())?;
+    let boot_inv: rtkk::inventory::Inventory =
+        serde_yml::from_str(&boot_inv_text).map_err(|e| e.to_string())?;
+    let boot_flat = rtkk::inventory::resolve_inventory(&boot_inv)?;
+    ensure(
+        boot_flat.groups.get("all").is_some_and(Vec::is_empty),
+        "bootstrapped inventory.yaml must be clean-slate with 0 cluster hosts",
+    )?;
+    ensure(
+        !boot_inv_text.contains("c23-p61") && !boot_inv_text.contains("change-me"),
+        "bootstrapped inventory.yaml must not contain lab hosts or placeholder passwords",
     )?;
 
     #[cfg(unix)]

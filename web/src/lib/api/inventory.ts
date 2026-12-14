@@ -7,11 +7,15 @@ export interface DerivedClusterVars {
 }
 
 export interface InventoryResponse {
+  configured: boolean;
+  hosts_count: number;
   inventory: Record<string, unknown>;
   groups: Record<string, string[]>;
   derived: DerivedClusterVars;
   masked_yaml: string;
 }
+
+export type GetInventoryResponse = InventoryResponse;
 
 export type InventoryWritePayload =
   | {
@@ -26,7 +30,11 @@ export type InventoryWritePayload =
 export interface PutInventoryResponse {
   saved: boolean;
   backup_path: string;
+  configured: boolean;
+  hosts_count: number;
+  groups: Record<string, string[]>;
   derived: DerivedClusterVars;
+  warnings: string[];
 }
 
 export interface ValidateInventoryResponse {

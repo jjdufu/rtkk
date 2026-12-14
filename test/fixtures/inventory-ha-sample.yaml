@@ -1,13 +1,7 @@
-# 示例占位。口令和地址按环境修改，不要把真实口令或内网地址提交到仓库。
+# 6-node HA (3M + 3W) test fixture decoupled from production clean-slate configs/inventory.yaml.
 vars:
   ansible_user: "root"
   ansible_ssh_pass: "change-me"
-  # ansible_ssh_private_key_file: "~/.ssh/rtkk_ed25519"
-  # ansible_become: false
-  # ansible_become_method: "sudo"   # "sudo" (default) | "su"
-  # ansible_become_user: "root"
-  # ansible_become_pass: "change-me"
-  # ansible_ssh_host_key_checking: false
   rtkk_bin: "./target/release/rtkk"
   rtkk_inventory: "configs/inventory.yaml"
   images_file: "configs/images.yaml"
@@ -16,12 +10,9 @@ vars:
     host: "10.0.0.10"
     username: "admin"
     password: "change-me"
-    # Auto-derived from username:password by rtkk when omitted or rotated
     auth_basic: "YWRtaW46Y2hhbmdlLW1l"
     insecure: true
-    # Transport scheme: "auto" | "https" | "http"
     scheme: "auto"
-    # Create Harbor project as public when true (default: true)
     harbor_project_public: true
     push_empty_policy: warn_ok
   image_sync:
@@ -32,31 +23,25 @@ vars:
     layer_concurrency: 4
     http_timeout_secs: 600
   pki_dir: "./pki"
-  # Certificate validity period (99y default; "8760h" / "1y" / "10y" / "365d" also supported)
   cert_validity: "867240h"
   kube_version: "v1.37.2"
   etcd_version: "v3.7.4"
-  # Containerd version (1.x renders config.toml v2; 2.x renders config.toml v3)
   containerd_version: "2.4.2"
   runc_version: "v1.5.3"
   cni_version: "v1.10.0"
   helm_version: "v4.3.2"
   control_plane_endpoint: "10.0.0.68:6443"
-  # kube-vip ARP interface on control-plane nodes (must match primary NIC)
   vip_interface: "ens33"
-  # Cluster networking (single source for kubeadm / Cilium / NodeLocalDNS)
   pod_subnet: "10.233.0.0/18"
   service_subnet: "10.233.64.0/18"
   cluster_dns_ip: "10.233.64.10"
   cluster_domain: "cluster.local"
   cluster_pool_mask_size: "24"
   nodelocaldns_ip: "169.254.20.10"
-  # Public image sources -> Harbor transparent mirror mapping (containerd override_path = true)
   enable_public_registry_mirrors: true
   auto_create_mirror_projects: true
   public_registry_mirrors_fallback: false
   public_registry_default_mirror_project: "external"
-  # strict_mirror_projects: false
   public_registry_mirrors:
     - host: "docker.io"
       project: "dockerhub"
@@ -102,11 +87,8 @@ vars:
       project: "redhat"
     - host: "cgr.dev"
       project: "chainguard"
-  # containerd certs.d hosts, auth, and mirror overrides for public image sources (used when enable_public_registry_mirrors is false)
   public_registries_insecure: false
   public_registries_auth: false
-  # public_registries_fallback: true
-  # public_registries_mirror: ""
   public_registries_mirrors: {}
   public_registries:
     - docker.io
@@ -126,29 +108,68 @@ vars:
   cilium_version: "v1.20.5"
   cilium_envoy_version: "v1.39.6-1794557904-dee711ff0e84b106edd0abcdd71961af1b870359"
   openebs_version: "4.6.0"
-  # Pluggable CNI ("cilium" | "custom" | "none") and optional cluster addons
+  metrics_server_version: "v0.8.1"
   cni_plugin: "cilium"
-  # Cilium KPR, L2 announcements, externalIPs, and NIC device list
   cilium_kube_proxy_replacement: false
-  # cilium_k8s_service_host: "10.0.0.68"
-  # cilium_k8s_service_port: 6443
   cilium_l2_announcements: false
-  # cilium_l2_lease_duration: "15s"
-  # cilium_l2_lease_renew_deadline: "5s"
-  # cilium_l2_lease_retry_period: "2s"
   cilium_external_ips: false
   cilium_devices: []
+  cilium_routing_mode: "tunnel"
+  cilium_tunnel_protocol: "vxlan"
+  cilium_auto_direct_node_routes: false
+  cilium_ipv4_native_routing_cidr: ""
+  cilium_bpf_masquerade: false
+  cilium_socket_lb: false
+  cilium_local_redirect_policy: "auto"
+  cilium_k8s_client_qps: 20
+  cilium_k8s_client_burst: 40
+  coredns_replicas: 0
+  openebs_reclaim_policy: "Delete"
+  openebs_create_retain_sc: true
   addons:
     nodelocaldns: true
     openebs_localpv: true
-  # Optional ordered list of custom .gtmpl or .yaml manifests applied on first control plane
+    metrics_server: false
   custom_manifests: []
-  # Optional extra images ({name, source, target}) synchronized alongside core images
   extra_images: []
-  # Debian 13 system dependency auto-convergence (uses ./downloads/tar/debian13-deps.tar.gz if present, else apt-get)
   auto_install_apt_deps: true
   extra_apt_packages: []
   dns_upstream: "10.0.0.111"
+  ntp_servers: []
+  require_time_sync: false
+  sysctl_vm_swappiness: "1"
+  sysctl_vm_dirty_background_bytes: "67108864"
+  sysctl_vm_dirty_bytes: "268435456"
+  sysctl_net_somaxconn: "32768"
+  sysctl_nf_conntrack_max: "262144"
+  kube_vip_lease_duration: "15"
+  kube_vip_renew_deadline: "10"
+  kube_vip_retry_period: "2"
+  etcd_quota_backend_bytes: "4294967296"
+  etcd_auto_compaction_mode: "periodic"
+  etcd_auto_compaction_retention: "1h"
+  etcd_limit_nofile: "1048576"
+  etcd_snapshot_enabled: true
+  etcd_snapshot_interval: "6h"
+  etcd_snapshot_retention_days: 7
+  etcd_snapshot_dir: "/var/backups/etcd"
+  kubelet_system_reserved_cpu: "200m"
+  kubelet_system_reserved_memory: "256Mi"
+  kubelet_system_reserved_ephemeral_storage: "1Gi"
+  kubelet_kube_reserved_cpu: "200m"
+  kubelet_kube_reserved_memory: "256Mi"
+  kubelet_kube_reserved_ephemeral_storage: "1Gi"
+  kubelet_eviction_hard_memory_available: "500Mi"
+  kubelet_eviction_hard_nodefs_available: "10%"
+  kubelet_eviction_hard_nodefs_inodes_free: "5%"
+  kubelet_eviction_hard_imagefs_available: "15%"
+  kubelet_eviction_soft_memory_available: ""
+  kubelet_eviction_soft_grace_memory_available: "1m30s"
+  kubelet_serialize_image_pulls: false
+  kubelet_max_parallel_image_pulls: 3
+  kubelet_container_log_max_size: "50Mi"
+  kubelet_container_log_max_files: 5
+  sync_login_user_kubeconfig: false
 hosts:
   c23-p61: 10.0.0.61
   c23-p62: 10.0.0.62

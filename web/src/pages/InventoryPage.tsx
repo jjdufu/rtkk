@@ -65,6 +65,11 @@ const CNI_OPTIONS: readonly SelectOption[] = [
   { value: "none", label: "不安装 (none)" },
 ];
 
+const CILIUM_ROUTING_MODE_OPTIONS: readonly SelectOption[] = [
+  { value: "tunnel", label: "VXLAN 隧道 (tunnel)" },
+  { value: "native", label: "同二层直连 (native)" },
+];
+
 const VALIDITY_OPTIONS: readonly SelectOption[] = [
   { value: "867240h", label: "99 年 (867240h)" },
   { value: "876000h", label: "100 年 (876000h)" },
@@ -177,9 +182,10 @@ export function InventoryPage() {
 
   const [singleHostName, setSingleHostName] = useState("");
   const [singleHostIp, setSingleHostIp] = useState("");
-  const [batchPrefix, setBatchPrefix] = useState("c23-p");
+  const [batchPrefix, setBatchPrefix] = useState("");
   const [batchRange, setBatchRange] = useState("");
   const [batchRole, setBatchRole] = useState<BatchRolePreset>("kube_node");
+  const [ntpDraft, setNtpDraft] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -195,6 +201,8 @@ export function InventoryPage() {
       setInventoryDoc(res.inventory);
       setRawYaml(res.masked_yaml);
       setDerived(res.derived);
+      const loadedVars = asRecord(res.inventory["vars"]);
+      setNtpDraft(asStringArray(loadedVars["ntp_servers"]).join(", "));
       setEditMode("structured");
       setWarnings([]);
     } catch (err) {
@@ -416,11 +424,21 @@ export function InventoryPage() {
     pushToast("success", `已批量生成 ${expanded.items.length} 台节点`);
   };
 
+  const parseNtpDraft = (draft: string): string[] =>
+    draft
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const buildWritePayload = (): InventoryWritePayload => {
     if (editMode === "yaml") {
       return { mode: "yaml", raw_yaml: rawYaml };
     }
-    return { mode: "structured", inventory: inventoryDoc };
+    const next = cloneDeepRecord(inventoryDoc);
+    const nextVars = asRecord(next["vars"]);
+    nextVars["ntp_servers"] = parseNtpDraft(ntpDraft);
+    next["vars"] = nextVars;
+    return { mode: "structured", inventory: next };
   };
 
   const handleValidate = async () => {
@@ -442,10 +460,13 @@ export function InventoryPage() {
     try {
       const res = await saveInventory(buildWritePayload());
       setDerived(res.derived);
+      setWarnings(res.warnings);
       const refreshed = await fetchInventory();
       setInventoryDoc(refreshed.inventory);
       setRawYaml(refreshed.masked_yaml);
       setDerived(refreshed.derived);
+      const refreshedVars = asRecord(refreshed.inventory["vars"]);
+      setNtpDraft(asStringArray(refreshedVars["ntp_servers"]).join(", "));
       setEditMode("structured");
       pushToast("success", res.saved ? "已保存" : "保存完成");
     } catch (err) {
@@ -671,7 +692,7 @@ export function InventoryPage() {
                         type="text"
                         value={batchPrefix}
                         onChange={(e) => setBatchPrefix(e.target.value)}
-                        placeholder="c23-p"
+                        placeholder="node-"
                         className="park-input font-mono-code"
                       />
                     </div>
@@ -713,7 +734,7 @@ export function InventoryPage() {
                           type="text"
                           value={singleHostName}
                           onChange={(e) => setSingleHostName(e.target.value)}
-                          placeholder="c23-p67"
+                          placeholder="node-01"
                           className="park-input font-mono-code"
                         />
                       </div>
@@ -902,6 +923,12 @@ export function InventoryPage() {
                       onChange={(checked) => updateVarField("ansible_ssh_host_key_checking", checked)}
                       label="严格校验 SSH 主机公钥"
                       description="启用 known_hosts 指纹核验"
+                    />
+                    <Switch
+                      checked={asBool(varsRec["sync_login_user_kubeconfig"], false)}
+                      onChange={(checked) => updateVarField("sync_login_user_kubeconfig", checked)}
+                      label="同步登录凭据"
+                      description="开启时同步 ~/.kube/config（0600）"
                     />
                   </div>
                 </div>
@@ -1229,9 +1256,9 @@ export function InventoryPage() {
                       <label className="block mb-1 text-xs font-medium">VIP 绑定网卡</label>
                       <input
                         type="text"
-                        value={asString(varsRec["vip_interface"], "ens33")}
+                        value={asString(varsRec["vip_interface"], "")}
                         onChange={(e) => updateVarField("vip_interface", e.target.value)}
-                        placeholder="ens33"
+                        placeholder="ens18"
                         className="park-input font-mono-code"
                       />
                     </div>
@@ -1319,38 +1346,97 @@ export function InventoryPage() {
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">VIP 租约秒数</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["kube_vip_lease_duration"], "15")}
+                        onChange={(e) => updateVarField("kube_vip_lease_duration", e.target.value)}
+                        placeholder="15"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">VIP 续租期限</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["kube_vip_renew_deadline"], "10")}
+                        onChange={(e) => updateVarField("kube_vip_renew_deadline", e.target.value)}
+                        placeholder="10"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">VIP 重试间隔</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["kube_vip_retry_period"], "2")}
+                        onChange={(e) => updateVarField("kube_vip_retry_period", e.target.value)}
+                        placeholder="2"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                  </div>
+
                   {asString(varsRec["cni_plugin"], "cilium") === "cilium" ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                      <Switch
-                        checked={asBool(varsRec["cilium_kube_proxy_replacement"], false)}
-                        onChange={(checked) =>
-                          updateVarField("cilium_kube_proxy_replacement", checked)
-                        }
-                        label="Cilium KPR 替代 kube-proxy"
-                        description="开启 cilium_kube_proxy_replacement 并注入 API Server 端点"
-                      />
-                      <Switch
-                        checked={asBool(varsRec["cilium_l2_announcements"], false)}
-                        onChange={(checked) => {
-                          setInventoryDoc((prev) => {
-                            const next = cloneDeepRecord(prev);
-                            const nextVars = asRecord(next["vars"]);
-                            nextVars["cilium_l2_announcements"] = checked;
-                            if (checked && !asBool(nextVars["cilium_kube_proxy_replacement"], false)) {
-                              nextVars["cilium_kube_proxy_replacement"] = true;
+                    <div className="space-y-4 pt-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <Switch
+                          checked={asBool(varsRec["cilium_kube_proxy_replacement"], false)}
+                          onChange={(checked) =>
+                            updateVarField("cilium_kube_proxy_replacement", checked)
+                          }
+                          label="Cilium KPR 替代 kube-proxy"
+                          description="开启 cilium_kube_proxy_replacement 并注入 API Server 端点"
+                        />
+                        <Switch
+                          checked={asBool(varsRec["cilium_l2_announcements"], false)}
+                          onChange={(checked) => {
+                            setInventoryDoc((prev) => {
+                              const next = cloneDeepRecord(prev);
+                              const nextVars = asRecord(next["vars"]);
+                              nextVars["cilium_l2_announcements"] = checked;
+                              if (checked && !asBool(nextVars["cilium_kube_proxy_replacement"], false)) {
+                                nextVars["cilium_kube_proxy_replacement"] = true;
+                              }
+                              next["vars"] = nextVars;
+                              return next;
+                            });
+                            setEditMode("structured");
+                          }}
+                          label="Cilium L2 负载均衡宣告"
+                          description="开启 cilium_l2_announcements 与 externalIPs 支持 VIP 池"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+                        <Select
+                          label="Cilium 路由模式"
+                          value={asString(varsRec["cilium_routing_mode"], "tunnel")}
+                          options={CILIUM_ROUTING_MODE_OPTIONS}
+                          onChange={(val) => updateVarField("cilium_routing_mode", val)}
+                        />
+                        {asString(varsRec["cilium_routing_mode"], "tunnel") === "native" ? (
+                          <Switch
+                            checked={asBool(varsRec["cilium_auto_direct_node_routes"], false)}
+                            onChange={(checked) =>
+                              updateVarField("cilium_auto_direct_node_routes", checked)
                             }
-                            next["vars"] = nextVars;
-                            return next;
-                          });
-                          setEditMode("structured");
-                        }}
-                        label="Cilium L2 负载均衡宣告"
-                        description="开启 cilium_l2_announcements 与 externalIPs 支持 VIP 池"
-                      />
+                            label="节点直连路由"
+                            description="同二层直连自动下发路由"
+                          />
+                        ) : null}
+                        <Switch
+                          checked={asBool(varsRec["cilium_bpf_masquerade"], false)}
+                          onChange={(checked) => updateVarField("cilium_bpf_masquerade", checked)}
+                          label="eBPF 源伪装"
+                          description="启用 bpf.masquerade"
+                        />
+                      </div>
                     </div>
                   ) : null}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
                     <Switch
                       checked={asBool(addonsRec["nodelocaldns"], true)}
                       onChange={(checked) => updateNestedVarField("addons", "nodelocaldns", checked)}
@@ -1364,6 +1450,14 @@ export function InventoryPage() {
                       }
                       label="启用 OpenEBS LocalPV"
                       description="本地持久化存储卷插件"
+                    />
+                    <Switch
+                      checked={asBool(addonsRec["metrics_server"], false)}
+                      onChange={(checked) =>
+                        updateNestedVarField("addons", "metrics_server", checked)
+                      }
+                      label="Metrics Server"
+                      description="联动离线镜像与聚合指标"
                     />
                   </div>
                 </div>
@@ -1388,6 +1482,7 @@ export function InventoryPage() {
                       { key: "nodelocaldns_version", label: "NodeLocalDNS", placeholder: "1.27.1" },
                       { key: "cilium_version", label: "Cilium", placeholder: "v1.20.5" },
                       { key: "openebs_version", label: "OpenEBS", placeholder: "4.6.0" },
+                      { key: "metrics_server_version", label: "Metrics Server", placeholder: "v0.8.1" },
                     ].map((field) => (
                       <div key={field.key}>
                         <label className="block mb-1 text-xs font-medium">{field.label}</label>
@@ -1433,15 +1528,69 @@ export function InventoryPage() {
                     label="自动收敛 Debian 13 系统依赖包"
                     description="优先读取离线归档，缺失时回退 apt-get"
                   />
-                  <div>
-                    <label className="block mb-1 text-xs font-medium">PKI 证书目录</label>
-                    <input
-                      type="text"
-                      value={asString(varsRec["pki_dir"], "./pki")}
-                      onChange={(e) => updateVarField("pki_dir", e.target.value)}
-                      placeholder="./pki"
-                      className="park-input font-mono-code"
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">内网 NTP 源</label>
+                      <input
+                        type="text"
+                        value={ntpDraft}
+                        onChange={(e) => {
+                          setNtpDraft(e.target.value);
+                          setEditMode("structured");
+                        }}
+                        onBlur={() => updateVarField("ntp_servers", parseNtpDraft(ntpDraft))}
+                        placeholder="10.0.0.1, 10.0.0.2"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <Switch
+                      checked={asBool(varsRec["require_time_sync"], false)}
+                      onChange={(checked) => updateVarField("require_time_sync", checked)}
+                      label="时钟同步强校验"
+                      description="失同步时阻断预检"
                     />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">etcd 配额字节</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["etcd_quota_backend_bytes"], "4294967296")}
+                        onChange={(e) => updateVarField("etcd_quota_backend_bytes", e.target.value)}
+                        placeholder="4294967296"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <Switch
+                      checked={asBool(varsRec["etcd_snapshot_enabled"], true)}
+                      onChange={(checked) => updateVarField("etcd_snapshot_enabled", checked)}
+                      label="etcd 定时快照"
+                      description="启用本机 0600 周期快照"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">Kubelet 驱逐阈值</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["kubelet_eviction_hard_memory_available"], "500Mi")}
+                        onChange={(e) =>
+                          updateVarField("kubelet_eviction_hard_memory_available", e.target.value)
+                        }
+                        placeholder="500Mi"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 text-xs font-medium">PKI 证书目录</label>
+                      <input
+                        type="text"
+                        value={asString(varsRec["pki_dir"], "./pki")}
+                        onChange={(e) => updateVarField("pki_dir", e.target.value)}
+                        placeholder="./pki"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
                   </div>
                   <div>
                     <label className="block mb-1 text-xs font-medium">额外 APT 软件包（每行一项）</label>

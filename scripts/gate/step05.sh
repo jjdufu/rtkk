@@ -243,13 +243,24 @@ PYEOF
   local mock_port
   mock_port="$(cat "$mock_port_file")"
 
-  # Configure workspace inventory & single-item images.yaml pointing at local mock OCI/Harbor server
-  sed -i.orig \
-    -e "s|url: \"10.0.0.10/rtkk\"|url: \"127.0.0.1:${mock_port}/rtkk\"|" \
-    -e "s|host: \"10.0.0.10\"|host: \"127.0.0.1:${mock_port}\"|" \
-    -e "s|scheme: \"auto\"|scheme: \"http\"|" \
-    "${GATE_WORK_DIR}/configs/inventory.yaml"
-  rm -f "${GATE_WORK_DIR}/configs/inventory.yaml.orig"
+  # Configure workspace inventory & single-item images.yaml pointing at local mock OCI/Harbor server via PATCH API
+  local patch_code
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
+    -H "$AUTH_HDR" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg port "$mock_port" '{
+      vars: {
+        registry: {
+          url: ("127.0.0.1:" + $port + "/rtkk"),
+          host: ("127.0.0.1:" + $port),
+          username: "admin",
+          password: "change-me",
+          scheme: "http",
+          insecure: true
+        }
+      }
+    }')")"
+  assert_eq "$patch_code" "200" "PATCH /api/v1/inventory for mock registry must return 200"
 
   cat > "${GATE_WORK_DIR}/configs/images.yaml" <<EOF
 images:

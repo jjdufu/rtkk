@@ -53,9 +53,12 @@
   retries: 24
   delay: 5
   changed_when: "false"
+- name: Remove kube-proxy DaemonSet and ConfigMap when Cilium KPR or L2 is enabled
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system delete ds/kube-proxy cm/kube-proxy --ignore-not-found=true"
+  when: 'or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false")'
 - name: Wait for Cilium CRDs to become established
-  shell: 'kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Established --timeout=20s crd/ciliumnodes.cilium.io{{ if ne (printf "%v" (default false .cilium_l2_announcements)) "false" }} crd/ciliumloadbalancerippools.cilium.io crd/ciliuml2announcementpolicies.cilium.io{{ end }}'
-  when: 'or (ne (printf "%v" (default false .cilium_l2_announcements)) "false") (not (empty .custom_manifests))'
+  shell: '{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) -}}kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Established --timeout=20s crd/ciliumnodes.cilium.io{{ if ne (printf "%v" (default false .cilium_l2_announcements)) "false" }} crd/ciliumloadbalancerippools.cilium.io crd/ciliuml2announcementpolicies.cilium.io{{ end }}{{ if $lrp }} crd/ciliumlocalredirectpolicies.cilium.io{{ end }}'
+  when: '{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) -}}{{ or $l2 $lrp (not (empty .custom_manifests)) }}'
   retries: 24
   delay: 5
   changed_when: "false"

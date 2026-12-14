@@ -40,6 +40,7 @@ export interface SystemCounts {
 
 export interface SystemOverviewResponse {
   workspace_initialized: boolean;
+  configured: boolean;
   active_mutating_job_id: string | null;
   recent_jobs: JobSummary[];
   counts: SystemCounts;

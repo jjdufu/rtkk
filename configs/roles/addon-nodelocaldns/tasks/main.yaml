@@ -6,4 +6,4 @@
     dest: "/etc/kubernetes/addons/nodelocaldns.yaml"
     mode: "0644"
 - name: Apply NodeLocalDNS manifest
-  shell: "kubectl apply -f /etc/kubernetes/addons/nodelocaldns.yaml"
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/nodelocaldns.yaml"

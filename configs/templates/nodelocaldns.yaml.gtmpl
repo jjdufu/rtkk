@@ -1,3 +1,8 @@
+{{- $isCilium := eq (default "cilium" .cni_plugin) "cilium" -}}
+{{- $kpr := and $isCilium (or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false")) -}}
+{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}
+{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}
+{{- $lrp := and $isCilium (or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns)) -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -41,18 +46,30 @@ data:
         }
         reload
         loop
+        {{- if $lrp }}
+        bind 0.0.0.0
+        {{- else }}
         bind __PILLAR__LOCAL__DNS__
+        {{- end }}
         forward . __PILLAR__CLUSTER__DNS__ {
                 force_tcp
         }
+        {{- if $lrp }}
+        health :9254
+        {{- else }}
         health {{ .nodelocaldns_ip }}:9254
+        {{- end }}
     }
     in-addr.arpa:53 {
         errors
         cache 30
         reload
         loop
+        {{- if $lrp }}
+        bind 0.0.0.0
+        {{- else }}
         bind __PILLAR__LOCAL__DNS__
+        {{- end }}
         forward . __PILLAR__CLUSTER__DNS__ {
                 force_tcp
         }
@@ -62,7 +79,11 @@ data:
         cache 30
         reload
         loop
+        {{- if $lrp }}
+        bind 0.0.0.0
+        {{- else }}
         bind __PILLAR__LOCAL__DNS__
+        {{- end }}
         forward . __PILLAR__CLUSTER__DNS__ {
                 force_tcp
         }
@@ -72,7 +93,11 @@ data:
         cache 30
         reload
         loop
+        {{- if $lrp }}
+        bind 0.0.0.0
+        {{- else }}
         bind __PILLAR__LOCAL__DNS__
+        {{- end }}
         forward . __PILLAR__UPSTREAM__SERVERS__
     }
 ---
@@ -96,7 +121,9 @@ spec:
         kubernetes.io/os: linux
       priorityClassName: system-cluster-critical
       serviceAccountName: nodelocaldns
+      {{- if not $lrp }}
       hostNetwork: true
+      {{- end }}
       dnsPolicy: Default
       tolerations:
         - effect: NoSchedule
@@ -116,6 +143,19 @@ spec:
               cpu: 100m
               memory: 70Mi
           args:
+            {{- if $lrp }}
+            - -localip
+            - "{{ .nodelocaldns_ip }}"
+            - -conf
+            - /etc/Corefile
+            - -upstreamsvc
+            - kube-dns-upstream
+            - -skipteardown=true
+            - -setupinterface=false
+            - -setupiptables=false
+            - -metrics-listen-address
+            - 0.0.0.0:9353
+            {{- else }}
             - -localip
             - "{{ .nodelocaldns_ip }},{{ .cluster_dns_ip }}"
             - -conf
@@ -124,8 +164,11 @@ spec:
             - kube-dns-upstream
             - -metrics-listen-address
             - 127.0.0.1:9353
+            {{- end }}
+          {{- if not $lrp }}
           securityContext:
             privileged: true
+          {{- end }}
           ports:
             - containerPort: 53
               name: dns
@@ -135,7 +178,9 @@ spec:
               protocol: TCP
           livenessProbe:
             httpGet:
+              {{- if not $lrp }}
               host: "{{ .nodelocaldns_ip }}"
+              {{- end }}
               path: /health
               port: 9254
               scheme: HTTP
@@ -144,7 +189,9 @@ spec:
             failureThreshold: 10
           readinessProbe:
             httpGet:
+              {{- if not $lrp }}
               host: "{{ .nodelocaldns_ip }}"
+              {{- end }}
               path: /health
               port: 9254
               scheme: HTTP
@@ -156,9 +203,11 @@ spec:
               mountPath: /etc/coredns
             - name: kube-dns-config
               mountPath: /etc/kube-dns
+            {{- if not $lrp }}
             - name: xtables-lock
               mountPath: /run/xtables.lock
               readOnly: false
+            {{- end }}
       volumes:
         - name: config-volume
           configMap:
@@ -170,12 +219,45 @@ spec:
           configMap:
             name: kube-dns
             optional: true
+        {{- if not $lrp }}
         - name: xtables-lock
           hostPath:
             path: /run/xtables.lock
             type: FileOrCreate
-      terminationGracePeriodSeconds: 0
+        {{- end }}
+      terminationGracePeriodSeconds: {{ if $lrp }}10{{ else }}0{{ end }}
   updateStrategy:
     rollingUpdate:
       maxUnavailable: 20%
     type: RollingUpdate
+{{- if $lrp }}
+---
+apiVersion: cilium.io/v2
+kind: CiliumLocalRedirectPolicy
+metadata:
+  name: nodelocaldns
+  namespace: kube-system
+spec:
+  redirectFrontend:
+    serviceMatcher:
+      serviceName: kube-dns
+      namespace: kube-system
+      toPorts:
+        - port: "53"
+          name: dns
+          protocol: UDP
+        - port: "53"
+          name: dns-tcp
+          protocol: TCP
+  redirectBackend:
+    localEndpointSelector:
+      matchLabels:
+        k8s-app: nodelocaldns
+    toPorts:
+      - port: "53"
+        name: dns
+        protocol: UDP
+      - port: "53"
+        name: dns-tcp
+        protocol: TCP
+{{- end }}

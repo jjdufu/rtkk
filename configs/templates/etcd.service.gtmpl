@@ -22,10 +22,13 @@ ExecStart=/usr/local/bin/etcd \
   --peer-client-cert-auth=true \
   --peer-trusted-ca-file=/etc/ssl/etcd/ssl/ca.pem \
   --peer-cert-file=/etc/ssl/etcd/ssl/peer.pem \
-  --peer-key-file=/etc/ssl/etcd/ssl/peer-key.pem
+  --peer-key-file=/etc/ssl/etcd/ssl/peer-key.pem \
+  --quota-backend-bytes={{ default "4294967296" .etcd_quota_backend_bytes }} \
+  --auto-compaction-mode={{ default "periodic" .etcd_auto_compaction_mode }} \
+  --auto-compaction-retention={{ default "1h" .etcd_auto_compaction_retention }}
 Restart=always
 RestartSec=5
-LimitNOFILE=65536
+LimitNOFILE={{ default "1048576" .etcd_limit_nofile }}
 
 [Install]
 WantedBy=multi-user.target

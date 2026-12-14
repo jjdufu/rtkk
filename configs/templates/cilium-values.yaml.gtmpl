@@ -24,17 +24,40 @@ ipam:
       - "{{ .pod_subnet }}"
     clusterPoolIPv4MaskSize: {{ int (default "24" .cluster_pool_mask_size) }}
 
-routingMode: "tunnel"
-tunnelProtocol: "vxlan"
-{{- $kpr := ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false" }}
+{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") }}
 {{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" }}
 {{- $extIps := ne (printf "%v" (default false .cilium_external_ips)) "false" }}
-{{- if or $kpr $l2 }}
+{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" }}
+{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) }}
+{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) }}
+{{- $mode := default "tunnel" .cilium_routing_mode }}
+routingMode: "{{ $mode }}"
+{{- if eq $mode "native" }}
+ipv4NativeRoutingCIDR: "{{ if .cilium_ipv4_native_routing_cidr }}{{ .cilium_ipv4_native_routing_cidr }}{{ else }}{{ .pod_subnet }}{{ end }}"
+autoDirectNodeRoutes: {{ ne (printf "%v" (default false .cilium_auto_direct_node_routes)) "false" }}
+{{- else }}
+tunnelProtocol: "{{ default "vxlan" .cilium_tunnel_protocol }}"
+{{- end }}
+{{- if ne (printf "%v" (default false .cilium_bpf_masquerade)) "false" }}
+bpf:
+  masquerade: true
+{{- end }}
+{{- if $kpr }}
 kubeProxyReplacement: "true"
 k8sServiceHost: "{{ if .cilium_k8s_service_host }}{{ .cilium_k8s_service_host }}{{ else }}{{ index (splitList ":" .control_plane_endpoint) 0 }}{{ end }}"
 k8sServicePort: {{ if .cilium_k8s_service_port }}{{ .cilium_k8s_service_port }}{{ else }}{{ index (splitList ":" .control_plane_endpoint) 1 }}{{ end }}
 {{- else }}
 kubeProxyReplacement: "false"
+{{- end }}
+{{- if $lrp }}
+localRedirectPolicies:
+  enabled: true
+socketLB:
+  enabled: true
+  hostNamespaceOnly: true
+{{- else if and $kpr (ne (printf "%v" (default false .cilium_socket_lb)) "false") }}
+socketLB:
+  enabled: true
 {{- end }}
 {{- if $l2 }}
 l2announcements:
@@ -42,6 +65,11 @@ l2announcements:
   leaseDuration: '{{ default "15s" .cilium_l2_lease_duration }}'
   leaseRenewDeadline: '{{ default "5s" .cilium_l2_lease_renew_deadline }}'
   leaseRetryPeriod: '{{ default "2s" .cilium_l2_lease_retry_period }}'
+{{- end }}
+{{- if or $l2 .cilium_k8s_client_qps .cilium_k8s_client_burst }}
+k8sClientRateLimit:
+  qps: {{ int (default "20" .cilium_k8s_client_qps) }}
+  burst: {{ int (default "40" .cilium_k8s_client_burst) }}
 {{- end }}
 {{- if or $extIps $l2 }}
 externalIPs:

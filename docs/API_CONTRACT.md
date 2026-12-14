@@ -111,3 +111,66 @@ id: 3
 event: job_state
 data: {"seq":3,"ts_ms":1795342400460,"status":"succeeded","exit_code":0}
 ```
+
+---
+
+## 6. 干净空态就绪契约与 Agent 纯 `curl` 无交互操作规范
+
+### 6.1 干净空态自举与 `configured` 判定
+
+全新工作区首次启动时释放的 `configs/inventory.yaml` 不含任何虚构主机、IP、网卡或占位口令（`hosts: {}`、角色组为空、所有地址与凭据字段均为空串 `""`，读取接口不产生虚假 `"********"` 掩码）。
+
+`GET /api/v1/system/overview` 与 `GET / PUT / PATCH / DELETE /api/v1/inventory` 统一返回 `configured: bool`，当且仅当以下四项同时满足时为 `true`：
+1. 非 `localhost` 节点总数 `> 0`；
+2. `kube_control_plane` 角色组非空；
+3. `vars.control_plane_endpoint` 非空；
+4. `vars.registry.url` 非空。
+
+当 `configured == false` 时，`GET /api/v1/artifacts/status` 与 `POST /api/v1/artifacts/download` 保持可用；`POST /api/v1/operations/prep-hosts` 及 `POST /api/v1/operations/run`（`deploy` / `cleanup`）直接返回 HTTP `400 INVALID_ARGUMENT`。
+
+### 6.2 Agent 纯 `curl` 全生命周期接口
+
+所有端点均支持无状态 `Authorization: Bearer <admin_token>`（无需维护浏览器 Cookie）：
+
+- `PUT /api/v1/inventory/ssh-key`：提交 JSON `{"private_key_pem":"..."}` 或 `text/plain` 私钥原文，以 `0600` 写入 `<work_dir>/pki/ssh/id_ssh` 并自动更新 `vars.ansible_ssh_private_key_file`（绝不回显私钥原文）。
+- `PATCH /api/v1/inventory`：按 RFC 7396 JSON Merge Patch 深度合并配置（字段值传 `null` 删除对应键或主机，未提及字段与磁盘密文无损保留）。
+- `PUT /api/v1/inventory`：除 JSON `{"mode":"structured"|"yaml",...}` 外，识别 `Content-Type: application/x-yaml` / `text/yaml` 原始请求体直传。
+- `DELETE /api/v1/inventory`：留存 `.bak`（`0600`）后原子恢复为内嵌干净空态骨架。
+- `GET /api/v1/jobs/{id}/logs`：支持 `?after_seq=0&limit=200&tail=50&failed_only=false`，返回 `{job_id, status, exit_code, next_seq, failed_tasks, events}`。
+- `GET /api/v1/backups/kubeconfig`：以 `application/x-yaml` 直接返回已回收的首控节点 `admin.conf`（未回收时返回 `404 NOT_FOUND`）。
+
+```bash
+BASE="http://127.0.0.1:19912/api/v1"
+AUTH="Authorization: Bearer $(tr -d '\r\n' < .rtkk-daemon/admin.token)"
+
+# 1. 核验初始干净空态 (configured=false, hosts=0)
+curl -fsS -H "$AUTH" "$BASE/system/overview"
+
+# 2. 托管 0600 SSH 私钥并增量创建集群拓扑与参数
+curl -fsS -X PUT -H "$AUTH" -H "Content-Type: text/plain" \
+  --data-binary @~/.ssh/id_ed25519 "$BASE/inventory/ssh-key"
+
+curl -fsS -X PATCH -H "$AUTH" -H "Content-Type: application/json" "$BASE/inventory" -d '{
+  "vars": {
+    "control_plane_endpoint": "192.168.26.30:6443",
+    "vip_interface": "ens18",
+    "dns_upstream": "192.168.26.1",
+    "cilium_kube_proxy_replacement": true,
+    "cilium_routing_mode": "native",
+    "cilium_auto_direct_node_routes": true,
+    "registry": {"url": "192.168.26.3/rtkk", "host": "192.168.26.3", "username": "admin", "password": "<SECRET>"}
+  },
+  "hosts": {"cp-1": "192.168.26.31", "wk-1": "192.168.26.40"},
+  "roles": {"kube_control_plane": ["cp-1"], "kube_node": ["wk-1"], "etcd": ["cp-1"]}
+}'
+
+# 3. 探活、9 模板语法预检与异步编排执行
+curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d '{}' "$BASE/inventory/probe"
+curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d '{"templates":["all"]}' "$BASE/templates/render"
+JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"playbook":"deploy","tags":[]}' "$BASE/operations/run" | jq -r '.job_id')"
+
+# 4. 结构化 JSON 日志轮询与单命令导出 0600 kubeconfig
+curl -fsS -H "$AUTH" "$BASE/jobs/${JOB_ID}/logs?tail=30"
+umask 0077 && curl -fsS -H "$AUTH" "$BASE/backups/kubeconfig" > ~/.kube/config
+```
