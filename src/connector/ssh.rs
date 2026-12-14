@@ -123,6 +123,14 @@ fn verify_host_key_sync(
                             known_hosts_path.display()
                         ))
                     })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        known_hosts_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
                 Ok(())
             }
             HostKeyPolicy::Off => Ok(()),
@@ -134,12 +142,14 @@ async fn try_auth_pubkey_memory(
     session: &mut AsyncSession<tokio::net::TcpStream>,
     username: &str,
     pkey_content: &str,
+    passphrase: Option<&str>,
 ) -> Result<bool, ConnectorError> {
     if pkey_content.trim().is_empty() {
         return Ok(false);
     }
+    let pass = passphrase.filter(|s| !s.is_empty());
     session
-        .userauth_pubkey_memory(username, None, pkey_content, None)
+        .userauth_pubkey_memory(username, None, pkey_content, pass)
         .await
         .map_err(|e| {
             ConnectorError::AuthenticationFailed(format!("PrivateKeyContent auth failed: {e}"))
@@ -151,6 +161,7 @@ async fn try_auth_pubkey_path(
     session: &mut AsyncSession<tokio::net::TcpStream>,
     username: &str,
     pkey_path: &str,
+    passphrase: Option<&str>,
     fallback_password: bool,
 ) -> Result<(bool, bool), ConnectorError> {
     let trimmed = pkey_path.trim();
@@ -171,8 +182,9 @@ async fn try_auth_pubkey_path(
             path.display()
         )));
     }
+    let pass = passphrase.filter(|s| !s.is_empty());
     match session
-        .userauth_pubkey_file(username, None, &path, None)
+        .userauth_pubkey_file(username, None, &path, pass)
         .await
     {
         Ok(()) => Ok((true, false)),
@@ -216,8 +228,9 @@ async fn authenticate_session(
 ) -> Result<(), ConnectorError> {
     let mut authenticated = false;
     let mut configured_key_hard_failed = false;
+    let passphrase = config.private_key_passphrase.as_deref();
     if let Some(ref pkey_content) = config.private_key_content
-        && try_auth_pubkey_memory(session, &config.username, pkey_content).await?
+        && try_auth_pubkey_memory(session, &config.username, pkey_content, passphrase).await?
     {
         authenticated = true;
     }
@@ -226,6 +239,7 @@ async fn authenticate_session(
             session,
             &config.username,
             pkey_path,
+            passphrase,
             config.private_key_fallback_password,
         )
         .await?;
@@ -907,6 +921,103 @@ impl SshConnector {
             return Err(ConnectorError::IOError(e.to_string()));
         }
         Ok(())
+    }
+
+    async fn fetch_bytes_via_sftp(
+        &self,
+        src: &Path,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConnectorError> {
+        let session_mutex = self
+            .session
+            .as_ref()
+            .ok_or_else(|| ConnectorError::IOError("SSH session not initialized".to_string()))?;
+        let session = session_mutex.lock().await;
+        let sftp = session
+            .sftp()
+            .await
+            .map_err(|e| ConnectorError::IOError(e.to_string()))?;
+        let mut remote_file = sftp
+            .open(src)
+            .await
+            .map_err(|e| ConnectorError::IOError(e.to_string()))?;
+        let mut out = Vec::new();
+        let mut buffer = vec![0u8; 65536];
+        loop {
+            let n = futures_util::io::AsyncReadExt::read(&mut remote_file, &mut buffer)
+                .await
+                .map_err(|e| ConnectorError::IOError(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(ConnectorError::IOError(format!(
+                    "remote file {} exceeds maximum allowed fetch size ({max_bytes} bytes)",
+                    src.display()
+                )));
+            }
+            if let Some(slice) = buffer.get(..n) {
+                out.extend_from_slice(slice);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads remote file `src` directly into memory up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectorError`] if reading fails or `src` exceeds `max_bytes`.
+    pub async fn fetch_bytes_bounded(
+        &self,
+        src: &Path,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConnectorError> {
+        if let Some((method, _, _)) = self.active_escalation() {
+            if method == BecomeMethod::Su {
+                let (pid, rand_id) = unique_tmp_id();
+                let stage = PathBuf::from(format!("/tmp/.rtkk_fetch_{pid}_{rand_id:016x}"));
+                let src_q = shell_single_quote(&src.to_string_lossy());
+                let stage_q = shell_single_quote(&stage.to_string_lossy());
+                let ssh_user_q = shell_single_quote(&self.config.username);
+                let stage_res = self
+                    .execute_shell(&format!(
+                        "install -m 0600 -o {ssh_user_q} -- {src_q} {stage_q}"
+                    ))
+                    .await?;
+                if stage_res.exit_code != 0 {
+                    let _ = self.execute_shell(&format!("rm -f {stage_q}")).await;
+                    return Err(ConnectorError::IOError(format!(
+                        "privileged su stage of {} failed (rc={}): {}",
+                        src.display(),
+                        stage_res.exit_code,
+                        String::from_utf8_lossy(&stage_res.stderr)
+                    )));
+                }
+                let res = self.fetch_bytes_via_sftp(&stage, max_bytes).await;
+                self.sftp_unlink_quiet(&stage).await;
+                let _ = self.execute_shell(&format!("rm -f {stage_q}")).await;
+                return res;
+            }
+            let src_q = shell_single_quote(&src.to_string_lossy());
+            let res = self.execute_shell(&format!("cat -- {src_q}")).await?;
+            if res.exit_code != 0 {
+                return Err(ConnectorError::IOError(format!(
+                    "privileged read {} failed (rc={}): {}",
+                    src.display(),
+                    res.exit_code,
+                    String::from_utf8_lossy(&res.stderr)
+                )));
+            }
+            if res.stdout.len() > max_bytes {
+                return Err(ConnectorError::IOError(format!(
+                    "remote file {} exceeds maximum allowed fetch size ({max_bytes} bytes)",
+                    src.display()
+                )));
+            }
+            return Ok(res.stdout);
+        }
+        self.fetch_bytes_via_sftp(src, max_bytes).await
     }
 
     /// Streams local file `local_path` to remote `dest` with permissions `mode`.

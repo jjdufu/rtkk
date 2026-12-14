@@ -20,6 +20,7 @@ pub use harbor_api::{
     list_harbor_artifacts, list_harbor_projects_reconciled, list_harbor_repositories,
 };
 pub use image_list::{ImageSpec, ImageSyncConfig, SourceAuth};
+pub(crate) use image_list::{extract_vars_and_sync, registry_from_doc};
 pub use mirror::{
     DEFAULT_FALLBACK_MIRROR_PROJECT, HarborMirrorSyncOutcome, PublicRegistryMirror,
     TransparentMirrorTarget, collect_mirror_project_names, default_public_registry_mirrors,
@@ -57,6 +58,9 @@ pub struct RegistryConfig {
     /// Optional path to a custom `PEM` root `CA` certificate bundle for `TLS` verification.
     #[serde(default)]
     pub ca_cert_file: Option<String>,
+    /// Optional in-memory `PEM` root `CA` certificate bundle decrypted from `cluster_secrets`.
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
 }
 
 /// CLI/API options for pulling or synchronizing a list of container images.
@@ -126,13 +130,28 @@ fn build_http_client(
     timeout_secs: u64,
     ca_cert_file: Option<&str>,
 ) -> Result<reqwest::Client, String> {
+    build_http_client_with_pem(insecure, timeout_secs, ca_cert_file, None)
+}
+
+fn build_http_client_with_pem(
+    insecure: bool,
+    timeout_secs: u64,
+    ca_cert_file: Option<&str>,
+    ca_cert_pem: Option<&str>,
+) -> Result<reqwest::Client, String> {
     let effective_timeout = timeout_secs.max(1);
     let connect_secs = effective_timeout.min(15);
     let mut builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(insecure)
         .connect_timeout(Duration::from_secs(connect_secs))
         .timeout(Duration::from_secs(effective_timeout));
-    if let Some(ca_path) = ca_cert_file.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(pem_text) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        for block in split_pem_certificates(pem_text.as_bytes()) {
+            let cert = reqwest::Certificate::from_pem(&block)
+                .map_err(|e| format!("failed to parse in-memory CA PEM certificate: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+    } else if let Some(ca_path) = ca_cert_file.map(str::trim).filter(|s| !s.is_empty()) {
         let resolved_ca = crate::utils::expand_tilde_path(ca_path);
         let pem_bytes = std::fs::read(&resolved_ca).map_err(|e| {
             format!(
@@ -174,10 +193,11 @@ async fn push_extracted_images(
     registry: &RegistryConfig,
     http_timeout_secs: u64,
 ) -> Result<(), String> {
-    let http_client = build_http_client(
+    let http_client = build_http_client_with_pem(
         registry.insecure,
         http_timeout_secs,
         registry.ca_cert_file.as_deref(),
+        registry.ca_cert_pem.as_deref(),
     )?;
     let domain = &images_to_push
         .first()
@@ -451,22 +471,26 @@ pub async fn ping_registry_endpoint(registry: &RegistryConfig) -> RegistryPingRe
     let elapsed_ms =
         |s: std::time::Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (domain, project) = split_registry_domain_and_project(&registry.url);
-    let http_client =
-        match build_http_client(registry.insecure, 10, registry.ca_cert_file.as_deref()) {
-            Ok(c) => c,
-            Err(e) => {
-                return RegistryPingReport {
-                    reachable: false,
-                    resolved_scheme: String::new(),
-                    auth_mode: "failed".to_string(),
-                    is_harbor: false,
-                    project,
-                    project_exists: false,
-                    latency_ms: elapsed_ms(started),
-                    detail: e,
-                };
-            }
-        };
+    let http_client = match build_http_client_with_pem(
+        registry.insecure,
+        10,
+        registry.ca_cert_file.as_deref(),
+        registry.ca_cert_pem.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return RegistryPingReport {
+                reachable: false,
+                resolved_scheme: String::new(),
+                auth_mode: "failed".to_string(),
+                is_harbor: false,
+                project,
+                project_exists: false,
+                latency_ms: elapsed_ms(started),
+                detail: e,
+            };
+        }
+    };
 
     let base_url = match client::probe_registry_base_url(&http_client, &domain, registry).await {
         Ok(u) => u,
@@ -606,6 +630,64 @@ pub async fn execute_push_images_filtered(
     Ok(())
 }
 
+/// Loads and renders [`ImageSpec`] entries from an in-memory `images.yaml` template string.
+///
+/// # Errors
+///
+/// Returns an error if template evaluation or `YAML` parsing fails.
+pub fn load_rendered_image_specs_from_str(
+    vars: &Value,
+    images_yaml: &str,
+) -> Result<Vec<ImageSpec>, String> {
+    image_list::load_image_specs_from_str(images_yaml, vars)
+}
+
+/// Pulls images specified by an in-memory `images.yaml` template directly inside the current process,
+/// emitting [`crate::logging::ExecutionEvent::ArtifactProgress`] frames to the active event sink.
+///
+/// # Errors
+///
+/// Returns an error if image rendering, upstream pull, or tarball writing fails.
+pub async fn execute_pull_images_in_memory(
+    vars: &Value,
+    images_yaml: &str,
+    registry: &RegistryConfig,
+    sync: &ImageSyncConfig,
+    image_names: &[String],
+    force: bool,
+) -> Result<Vec<String>, String> {
+    let all_specs = image_list::load_image_specs_from_str(images_yaml, vars)?;
+    let specs = filter_image_specs(all_specs, image_names)?;
+    pull_all_images(&specs, sync, registry, force).await
+}
+
+/// Pushes pre-pulled `.tar` archives matching an in-memory `images.yaml` template directly inside the
+/// current process, emitting [`crate::logging::ExecutionEvent::ArtifactProgress`] frames.
+///
+/// # Errors
+///
+/// Returns an error if any tarball is missing/invalid or registry upload fails.
+pub async fn execute_push_images_in_memory(
+    vars: &Value,
+    images_yaml: &str,
+    registry: &RegistryConfig,
+    sync: &ImageSyncConfig,
+    image_names: &[String],
+    force_retag: bool,
+) -> Result<usize, String> {
+    let all_specs = image_list::load_image_specs_from_str(images_yaml, vars)?;
+    let specs = filter_image_specs(all_specs, image_names)?;
+    push_specs_from_output_dir(
+        &specs,
+        &sync.output_dir,
+        registry,
+        sync.http_timeout_secs,
+        force_retag,
+    )
+    .await?;
+    Ok(specs.len())
+}
+
 /// Loads and renders [`ImageSpec`] entries from `images_path` against raw inventory YAML `doc`.
 ///
 /// # Errors
@@ -671,6 +753,13 @@ async fn push_specs_from_output_dir(
             http_timeout_secs,
         )
         .await?;
+        let tar_size = std::fs::metadata(&tar_path).map_or(0, |m| m.len());
+        let _ = crate::logging::emit_event(crate::logging::ExecutionEvent::ArtifactProgress {
+            item: spec.name.clone(),
+            bytes_done: tar_size,
+            bytes_total: Some(tar_size),
+            phase: "push_blob".to_string(),
+        });
     }
     Ok(())
 }
@@ -1029,8 +1118,28 @@ pub async fn execute_mirror_images(
     opts: &MirrorImportOptions,
 ) -> Result<MirrorImportOutcome, String> {
     let doc = parse_inventory_doc(&opts.inventory_path).await?;
-    let registry = image_list::registry_from_doc(&doc)?;
-    let (vars, mut sync) = image_list::extract_vars_and_sync(&doc)?;
+    execute_mirror_images_from_doc(&doc, None, opts).await
+}
+
+/// Pulls one or more upstream images and imports them directly into their transparent `Harbor`
+/// mirror paths using an in-memory cluster inventory document and optional `PEM` CA certificate.
+///
+/// # Errors
+///
+/// Returns an error if registry configuration is invalid, any requested image cannot be mapped,
+/// upstream pull fails, or pushing to the private registry fails.
+pub async fn execute_mirror_images_from_doc(
+    doc: &serde_json::Value,
+    ca_cert_pem: Option<&str>,
+    opts: &MirrorImportOptions,
+) -> Result<MirrorImportOutcome, String> {
+    let mut registry = image_list::registry_from_doc(doc)?;
+    if let Some(pem) = ca_cert_pem
+        && !pem.trim().is_empty()
+    {
+        registry.ca_cert_pem = Some(pem.to_owned());
+    }
+    let (vars, mut sync) = image_list::extract_vars_and_sync(doc)?;
     if let Some(ref d) = opts.output_dir {
         sync.output_dir.clone_from(d);
     }
@@ -1074,10 +1183,11 @@ pub async fn execute_mirror_images(
     ensure_harbor_mirror_projects(&registry, &target_projects, false).await?;
 
     let platform = pull::platform_tuple(&sync.platform)?;
-    let pull_client = build_http_client(
+    let pull_client = build_http_client_with_pem(
         sync.insecure,
         sync.http_timeout_secs,
         registry.ca_cert_file.as_deref(),
+        registry.ca_cert_pem.as_deref(),
     )?;
 
     let mirror_tar_dir = save_tar.then(|| Path::new(&sync.output_dir).join("mirror"));
@@ -1117,7 +1227,7 @@ pub async fn execute_mirror_images(
         succeeded_plans.push(plan.clone());
     }
 
-    if append_extra_images {
+    if append_extra_images && !opts.inventory_path.trim().is_empty() {
         append_extra_images_to_inventory(&opts.inventory_path, &succeeded_plans)?;
     }
 
@@ -1137,10 +1247,11 @@ async fn pull_all_images(
     std::fs::create_dir_all(&sync.output_dir)
         .map_err(|e| format!("failed to create output directory {}: {e}", sync.output_dir))?;
     let platform = pull::platform_tuple(&sync.platform)?;
-    let client = build_http_client(
+    let client = build_http_client_with_pem(
         sync.insecure,
         sync.http_timeout_secs,
         registry.ca_cert_file.as_deref(),
+        registry.ca_cert_pem.as_deref(),
     )?;
     let mut tar_paths = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -1152,6 +1263,15 @@ async fn pull_all_images(
                     crate::log_println!(
                         "Skip existing tar for {} -> {out_str} (use --force to rewrite)",
                         spec.name
+                    );
+                    let existing_len = std::fs::metadata(&out).map_or(0, |m| m.len());
+                    let _ = crate::logging::emit_event(
+                        crate::logging::ExecutionEvent::ArtifactProgress {
+                            item: spec.name.clone(),
+                            bytes_done: existing_len,
+                            bytes_total: Some(existing_len),
+                            phase: "pull_blob".to_string(),
+                        },
                     );
                     tar_paths.push(out_str);
                     continue;
@@ -1173,6 +1293,13 @@ async fn pull_all_images(
         let pulled = pull::pull_image(&client, spec, sync, registry, &platform).await?;
         legacy_write::write_legacy_tar(&pulled, &out)?;
         pulled.cleanup_temp();
+        let written_len = std::fs::metadata(&out).map_or(0, |m| m.len());
+        let _ = crate::logging::emit_event(crate::logging::ExecutionEvent::ArtifactProgress {
+            item: spec.name.clone(),
+            bytes_done: written_len,
+            bytes_total: Some(written_len),
+            phase: "pull_blob".to_string(),
+        });
         crate::log_println!("Wrote {out_str}");
         tar_paths.push(out_str);
     }

@@ -61,7 +61,6 @@ gtmpl = "0.7"
 gtmpl_value = "0.5"
 reqwest = { version = "0.12", features = ["json", "socks", "stream"] }
 bytes = "1.0"
-terminal_size = "0.4"
 futures-util = "0.3"
 get_if_addrs = "0.5"
 thiserror = "2.0"
@@ -84,6 +83,8 @@ axum = { version = "0.8", default-features = false, features = ["json", "tokio",
 tower-http = { version = "0.6", default-features = false, features = ["trace", "set-header", "limit"] }
 subtle = "2.6"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.34", default-features = false, features = ["bundled"] }
+aes-gcm = "0.10"
 
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -128,3 +129,19 @@ path = "test/workspace_and_events_tests.rs"
 [[test]]
 name = "daemon_core_tests"
 path = "test/daemon_core_tests.rs"
+
+[[test]]
+name = "db_store_tests"
+path = "test/db_store_tests.rs"
+
+[[test]]
+name = "diskless_engine_tests"
+path = "test/diskless_engine_tests.rs"
+
+[[test]]
+name = "harden_and_scale_tests"
+path = "test/harden_and_scale_tests.rs"
+
+[[test]]
+name = "monitor_tests"
+path = "test/monitor_tests.rs"

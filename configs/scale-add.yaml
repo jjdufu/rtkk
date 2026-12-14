@@ -1,0 +1,140 @@
+- name: Scale-Add Stage 1 - Verify Control Plane Health and Mint Short-Lived Join Command
+  hosts: kube_control_plane
+  tasks:
+    - name: Verify Kubernetes API server readiness
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw=/readyz"
+      run_once: true
+      changed_when: "false"
+      tags: ["scale-add"]
+    - name: Mint 30m kubeadm worker join command
+      shell: "kubeadm token create --print-join-command --ttl 30m"
+      run_once: true
+      register: worker_join_cmd
+      set_global: true
+      changed_when: "false"
+      tags: ["scale-add"]
+
+- name: Scale-Add Stage 2 - Converge /etc/hosts Mapping Across All Cluster Nodes
+  hosts: k8s_cluster
+  tasks:
+    - name: Sync RTKK HOSTS block on all cluster nodes
+      shell: |
+        set -eu
+        tmp="/tmp/.rtkk-hosts.$$"
+        awk 'BEGIN{skip=0} /^# BEGIN RTKK HOSTS/{skip=1;next} /^# END RTKK HOSTS/{skip=0;next} !skip{print}' /etc/hosts > "$tmp"
+        {
+          printf '# BEGIN RTKK HOSTS\n'
+          {{- range $h := .groups.k8s_cluster }}
+          {{- $hv := index $.hostvars $h }}
+          printf '%s %s\n' '{{ default $h $hv.ip }}' '{{ $h }}'
+          {{- end }}
+          printf '# END RTKK HOSTS\n'
+        } >> "$tmp"
+        install -m 0644 "$tmp" /etc/hosts
+        rm -f "$tmp"
+      tags: ["scale-add", "hosts"]
+
+- name: Scale-Add Stage 3 - Bootstrap and Join Newly Added Worker Nodes Only
+  hosts: kube_node
+  serial: 1
+  roles:
+    - role: debian13-preflight
+      tags: ["scale-add", "preflight"]
+  tasks:
+    - name: Check whether Worker node is already joined
+      shell: "if [ -f /etc/kubernetes/kubelet.conf ]; then printf 'joined'; else printf 'fresh'; fi"
+      register: worker_join_state
+      changed_when: "false"
+      tags: ["scale-add"]
+    - name: Upload containerd archive to fresh Worker
+      copy:
+        src: "downloads://tar/containerd.tar.gz"
+        dest: "/tmp/containerd.tar.gz"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Extract containerd binaries atomically on fresh Worker
+      shell: |
+        set -eu
+        staging="/tmp/.rtkk-containerd-$$"
+        rm -rf "$staging" && mkdir -p "$staging"
+        tar -C "$staging" -xzf /tmp/containerd.tar.gz
+        for b in "$staging"/bin/*; do
+          install -m 0755 "$b" "/usr/local/bin/$(basename "$b")"
+        done
+        rm -rf "$staging" /tmp/containerd.tar.gz
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Upload runc and Kubernetes Worker binaries
+      copy:
+        src: "downloads://bin/{{ .item }}"
+        dest: "/usr/local/bin/{{ .item }}"
+        mode: "0755"
+      with_items: ["runc", "kubeadm", "kubelet", "kubectl"]
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Upload and extract CNI plugins on fresh Worker
+      copy:
+        src: "downloads://tar/cni-plugins.tgz"
+        dest: "/tmp/cni-plugins.tgz"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Extract CNI plugins into /opt/cni/bin
+      shell: "mkdir -p /opt/cni/bin && tar -C /opt/cni/bin -xzf /tmp/cni-plugins.tgz && rm -f /tmp/cni-plugins.tgz"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Render containerd configuration on fresh Worker
+      template:
+        src: "templates/containerd-config.toml.gtmpl"
+        dest: "/etc/containerd/config.toml"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Enable and start containerd on fresh Worker
+      systemd:
+        name: containerd
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Write role-tiered kubelet tuning drop-in on fresh Worker
+      copy:
+        content: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          systemReserved:
+            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+            memory: "{{ default "512Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "2Gi" .kubelet_system_reserved_ephemeral_storage }}"
+          kubeReserved:
+            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+          evictionHard:
+            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Join fresh Worker node into cluster
+      shell: "{{ .global.worker_join_cmd.stdout }} --cri-socket unix:///run/containerd/containerd.sock"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Wait for newly joined Worker node to report Ready
+      shell: 'test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ .inventory_hostname }} -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" = "True"'
+      delegate_to: "{{ .first_control_plane }}"
+      retries: 30
+      delay: 3
+      changed_when: "false"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Archive encrypted Worker kubelet configuration snapshot
+      fetch:
+        src: "/etc/kubernetes/kubelet.conf"
+        dest: "backup://kubeconfig/nodes/{{ .ip }}/kubelet.conf"
+      tags: ["scale-add", "backup"]

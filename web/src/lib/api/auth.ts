@@ -1,4 +1,6 @@
+import type { ArtifactsLockSnapshot } from "./artifacts";
 import { apiRequest } from "./client";
+import type { ClusterRecord } from "./clusters";
 import type { JobSummary } from "./jobs";
 
 export interface HealthResponse {
@@ -19,31 +21,51 @@ export interface LogoutResponse {
 export interface AuthMeResponse {
   authenticated: boolean;
   version: string;
-  work_dir: string;
+  data_dir: string;
   bind_addr: string;
 }
 
-export interface SystemCounts {
-  hosts: number;
-  control_plane_hosts: number;
-  worker_hosts: number;
-  etcd_hosts: number;
+export interface ClusterStatusCounts {
+  draft: number;
+  configured: number;
+  running: number;
+  healthy: number;
+  degraded: number;
+  error: number;
+}
+
+export interface SharedDownloadsSummary {
   binaries_ready: number;
   binaries_total: number;
   archives_ready: number;
   archives_total: number;
+  debs_bundle_ready: boolean;
   images_ready: number;
-  images_total: number;
-  certificates: number;
-  backups: number;
+  total_bytes: number;
+}
+
+export interface SystemOverviewStats {
+  total_clusters: number;
+  healthy_clusters: number;
+  degraded_clusters: number;
+  error_clusters: number;
+  running_clusters: number;
+  pending_clusters: number;
+  active_cluster_jobs: number;
+  active_global_jobs: number;
 }
 
 export interface SystemOverviewResponse {
-  workspace_initialized: boolean;
-  configured: boolean;
-  active_mutating_job_id: string | null;
+  data_dir: string;
+  clusters_total: number;
+  status_counts: ClusterStatusCounts;
+  active_cluster_jobs: number;
+  active_global_jobs: number;
+  artifacts_lock: ArtifactsLockSnapshot;
+  downloads: SharedDownloadsSummary;
+  stats: SystemOverviewStats;
+  clusters: ClusterRecord[];
   recent_jobs: JobSummary[];
-  counts: SystemCounts;
 }
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {

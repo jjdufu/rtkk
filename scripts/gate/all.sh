@@ -37,8 +37,8 @@ fi
 echo "=== [G3] Running Active End-to-End Gates ==="
 cargo build --locked
 
-# Stage B + Phase 2 Step 00..08 full end-to-end gate suite active.
-ACTIVE_GATES="${RTKK_ACTIVE_GATES:-step00 step01 step02 step03 step04 step05 step06 step07 step08}"
+# Phase 3 v1.0 Step 00..09 full end-to-end gate suite active.
+ACTIVE_GATES="${RTKK_ACTIVE_GATES:-step00 step01 step02 step03 step04 step05 step06 step07 step08 step09}"
 for gate_step in $ACTIVE_GATES; do
   bash "scripts/gate/${gate_step}.sh"
 done

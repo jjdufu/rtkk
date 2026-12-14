@@ -11,7 +11,7 @@
 
 ---
 
-## 2. Phase 0 / Stage A 已锁定 Rust 依赖基线（`Cargo.toml` 共 27 项）
+## 2. Phase 0 / Stage A 已锁定 Rust 依赖基线（`Cargo.toml` 共 26 项）
 
 | Crate 名称 | 锁定版本 | 启用 Features | 开源许可证 | 核心用途 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -25,7 +25,7 @@
 | `reqwest` | `0.12` | `json`, `socks`, `stream` | `MIT OR Apache-2.0` | HTTP 文件拉取与纯 Rust OCI Distribution v2 传输 |
 | `bytes` | `1.0` | 默认最小集 | `MIT` | 网络流分块与零拷贝字节切片缓冲 |
 | `futures-util` | `0.3` | 默认最小集 | `MIT OR Apache-2.0` | 异步字节流迭代与并发组合子 |
-| `clap` | `4.6.1` | `derive` | `MIT OR Apache-2.0` | 强类型命令行参数与子命令解析器 |
+| `clap` | `4.6.1` | `derive` | `MIT OR Apache-2.0` | 纯 Daemon 根级命令行参数解析器 |
 | `thiserror` | `2.0` | 默认最小集 | `MIT OR Apache-2.0` | 结构化 `RtkkError` 错误派生 |
 | `rcgen` | `0.14.7` | `pem`, `x509-parser` | `MIT OR Apache-2.0` | ECDSA P-256 X.509 根 CA 与叶证书签发 |
 | `x509-parser` | `0.18` | 默认最小集 | `MIT OR Apache-2.0` | X.509 证书有效期、SAN、KeyUsage 与签名链解析校验 |
@@ -36,7 +36,6 @@
 | `ipnet` | `2.10` | 默认最小集 | `MIT OR Apache-2.0` | CIDR 子网计算与 `generateIPsFromCIDR` 辅助函数 |
 | `semver` | `1.0` | 默认最小集 | `MIT OR Apache-2.0` | 组件版本语义化比较（如 containerd v2/v3 自动切换） |
 | `get_if_addrs` | `0.5` | 默认最小集 | `MIT OR BSD-3-Clause` | 本机网卡 IP 枚举（自动识别 `LocalConnector`） |
-| `terminal_size` | `0.4` | 默认最小集 | `MIT OR Apache-2.0` | TTY 终端宽度探测以渲染自适应进度条 |
 | `tracing` | `0.1` | 默认最小集 | `MIT` | 结构化诊断埋点 |
 | `tracing-subscriber` | `0.3` | `registry`, `fmt` | `MIT` | 日志格式化与订阅层路由 |
 | `tracing-appender` | `0.2` | 默认最小集 | `MIT` | 非阻塞日志文件追加器 |
@@ -68,3 +67,12 @@
 | `tailwindcss` / `@tailwindcss/vite` | `^4.0.0` | `devDependencies` | `MIT` | 基于 CSS 变量的原子样式编译（零运行时开销） |
 | `@types/react` / `@types/react-dom` | `^19.0.0` | `devDependencies` | `MIT` | React 19 类型声明 |
 | `@playwright/test` | `^1.51.0` | `devDependencies` | `Apache-2.0` | Step 07 纯离线断网、双色对比度、键盘无障碍与响应式 E2E 门禁 |
+
+---
+
+## 4. Phase 3（`v1.0`）新增依赖基线（Step 01 准入）
+
+| Crate 名称 | 准入版本 | 启用 Features | 开源许可证 | 引入理由（存量依赖无法替代处） |
+| :--- | :--- | :--- | :--- | :--- |
+| `rusqlite` | `0.34` | `bundled`（`default-features = false`） | `MIT` | 单二进制零外部依赖嵌入式 SQLite（WAL 并发、外键级联与事务持久化），存量 JSON/YAML 文件无法提供原子事务与多集群查询索引 |
+| `aes-gcm` | `0.10` | 默认最小集 | `MIT OR Apache-2.0` | 纯 Rust `AES-256-GCM` AEAD 信封加密（12B 随机 Nonce），保护集群凭据、PKI 私钥与节点备份落库密文，存量仅含 `sha2` 摘要无对称加密能力 |

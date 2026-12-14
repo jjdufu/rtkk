@@ -29,9 +29,8 @@ REQUIRED_CLIPPY_LINTS = {
 
 PRINT_WHITELIST = {
     "src/main.rs",
-    "src/cli.rs",
+    "src/args.rs",
     "src/logging/mod.rs",
-    "src/logging/progress.rs",
     "src/playbook/engine.rs",
 }
 

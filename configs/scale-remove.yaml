@@ -1,0 +1,41 @@
+- name: Scale-Remove Stage 1 - Drain Target Worker Nodes from Control Plane
+  hosts: kube_control_plane
+  tasks:
+    - name: Drain each target kube_node with 120s timeout
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ .item }} --ignore-daemonsets --delete-emptydir-data --force --timeout=120s"
+      with_items: "{{ .scale_remove_targets }}"
+      run_once: true
+      when: 'not (empty .scale_remove_targets)'
+      tags: ["scale-remove"]
+
+- name: Scale-Remove Stage 2 - Reset and Clean Target Worker Nodes
+  hosts: kube_node
+  serial: 1
+  tasks:
+    - name: Stop kubelet and containerd and reset kubeadm on removed Worker
+      shell: |
+        set -eu
+        systemctl stop kubelet || true
+        kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock || true
+        systemctl stop containerd || true
+        rm -rf /etc/kubernetes /var/lib/kubelet /etc/cni/net.d /var/lib/cni /var/run/cilium
+        ip link delete nodelocaldns 2>/dev/null || true
+        ip link delete cilium_host 2>/dev/null || true
+        ip link delete cilium_net 2>/dev/null || true
+        ip link delete cilium_vxlan 2>/dev/null || true
+        iptables -F || true
+        iptables -t nat -F || true
+        iptables -t mangle -F || true
+        iptables -X || true
+      when: 'has .inventory_hostname .scale_remove_targets'
+      tags: ["scale-remove"]
+
+- name: Scale-Remove Stage 3 - Delete Drained Worker Node Objects from Cluster
+  hosts: kube_control_plane
+  tasks:
+    - name: Delete drained Worker nodes via Kubernetes API
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf delete node {{ .item }} --ignore-not-found=true"
+      with_items: "{{ .scale_remove_targets }}"
+      run_once: true
+      when: 'not (empty .scale_remove_targets)'
+      tags: ["scale-remove"]

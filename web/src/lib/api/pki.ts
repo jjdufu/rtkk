@@ -1,4 +1,5 @@
 import { apiRequest } from "./client";
+import type { BackupCategory } from "./enums";
 
 export interface CertificateItem {
   rel_path: string;
@@ -43,8 +44,11 @@ export interface VerifyCertificateResponse {
 }
 
 export interface BackupItem {
+  node_ip: string;
+  category: BackupCategory;
   rel_path: string;
   size_bytes: number;
+  sha256: string;
   modified_ms: number;
 }
 
@@ -52,30 +56,52 @@ export interface BackupsListResponse {
   items: BackupItem[];
 }
 
-export function fetchCertificates(signal?: AbortSignal): Promise<CertificatesListResponse> {
-  return apiRequest<CertificatesListResponse>("/api/v1/pki/certificates", { signal });
+function clusterBase(cid: string): string {
+  return `/api/v1/clusters/${encodeURIComponent(cid)}`;
 }
 
-export function generateCertificate(payload: GenerateCertificatePayload): Promise<GenerateCertificateResponse> {
-  return apiRequest<GenerateCertificateResponse>("/api/v1/pki/generate", {
+export function fetchCertificates(
+  cid: string,
+  signal?: AbortSignal,
+): Promise<CertificatesListResponse> {
+  return apiRequest<CertificatesListResponse>(`${clusterBase(cid)}/pki/certificates`, { signal });
+}
+
+export function generateCertificate(
+  cid: string,
+  payload: GenerateCertificatePayload,
+): Promise<GenerateCertificateResponse> {
+  return apiRequest<GenerateCertificateResponse>(`${clusterBase(cid)}/pki/generate`, {
     method: "POST",
     body: payload,
   });
 }
 
-export function verifyCertificate(payload: VerifyCertificatePayload): Promise<VerifyCertificateResponse> {
-  return apiRequest<VerifyCertificateResponse>("/api/v1/pki/verify", {
+export function verifyCertificate(
+  cid: string,
+  payload: VerifyCertificatePayload,
+): Promise<VerifyCertificateResponse> {
+  return apiRequest<VerifyCertificateResponse>(`${clusterBase(cid)}/pki/verify`, {
     method: "POST",
     body: payload,
   });
 }
 
-export function fetchBackupsList(signal?: AbortSignal): Promise<BackupsListResponse> {
-  return apiRequest<BackupsListResponse>("/api/v1/backups", { signal });
+export function fetchBackupsList(
+  cid: string,
+  signal?: AbortSignal,
+): Promise<BackupsListResponse> {
+  return apiRequest<BackupsListResponse>(`${clusterBase(cid)}/backups`, { signal });
 }
 
-export function triggerBackupsArchiveDownload(): void {
+export function triggerBackupsArchiveDownload(cid: string): void {
   if (typeof window !== "undefined") {
-    window.location.assign("/api/v1/backups/archive");
+    window.location.assign(`${clusterBase(cid)}/backups/archive`);
+  }
+}
+
+export function triggerKubeconfigDownload(cid: string): void {
+  if (typeof window !== "undefined") {
+    window.location.assign(`${clusterBase(cid)}/backups/kubeconfig`);
   }
 }

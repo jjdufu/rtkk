@@ -1,9 +1,11 @@
 //! Playbook task definitions, template value rendering, and module dispatch.
 
 use crate::connector::{BecomeMethod, Connector};
+use crate::db::AssetStore;
 use crate::template::render_template_string;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(crate) mod cmd;
 pub(crate) mod copy;
@@ -13,12 +15,23 @@ pub(crate) mod harbor;
 pub(crate) mod http;
 pub(crate) mod modprobe;
 pub(crate) mod outcome;
+pub(crate) mod registry_sync;
 pub(crate) mod remote_fs;
 pub(crate) mod sysctl;
 pub(crate) mod systemd;
 pub(crate) mod template;
 
 pub use outcome::TaskModuleError;
+
+/// Optional diskless asset-store and cluster scope bound to task module execution.
+#[derive(Clone, Default)]
+pub struct TaskExecutionContext {
+    /// Embedded `SQLite` [`AssetStore`] backing `downloads://`, `cert://`, `secret://`,
+    /// `manifest://`, `pki://`, and `backup://` URIs.
+    pub asset_store: Option<Arc<dyn AssetStore>>,
+    /// Active cluster identifier when running cluster-scoped orchestration.
+    pub cluster_id: Option<String>,
+}
 
 /// Declarative playbook task specification and execution modifiers.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -47,6 +60,10 @@ pub struct Task {
     pub modprobe: Option<Value>,
     /// Parameters for the `ensure_harbor_projects` `Harbor` project bootstrapper.
     pub ensure_harbor_projects: Option<Value>,
+    /// Parameters for the native in-process `pull_images` `OCI` image pull module.
+    pub pull_images: Option<Value>,
+    /// Parameters for the native in-process `push_images` `OCI` image push module.
+    pub push_images: Option<Value>,
     /// Variable name in which to store the task result.
     pub register: Option<String>,
     /// Optional format hint for parsing `stdout` when registering (`json`, `yaml`, `text`).
@@ -165,6 +182,8 @@ fn count_action_modules(task: &Task) -> usize {
         task.sysctl.is_some(),
         task.modprobe.is_some(),
         task.ensure_harbor_projects.is_some(),
+        task.pull_images.is_some(),
+        task.push_images.is_some(),
     ]
     .iter()
     .filter(|x| **x)
@@ -182,6 +201,22 @@ pub async fn execute_task_module(
     connector: &Connector,
     host_vars: &mut Value,
 ) -> Result<TaskResult, TaskModuleError> {
+    execute_task_module_with_context(task, connector, host_vars, &TaskExecutionContext::default())
+        .await
+}
+
+/// Dispatches `task` to its configured action module with an explicit [`TaskExecutionContext`].
+///
+/// # Errors
+///
+/// Returns [`TaskModuleError`] if zero or multiple action modules are specified, template
+/// rendering fails, controlled URI validation fails, or module execution fails.
+pub async fn execute_task_module_with_context(
+    task: &Task,
+    connector: &Connector,
+    host_vars: &mut Value,
+    task_ctx: &TaskExecutionContext,
+) -> Result<TaskResult, TaskModuleError> {
     let module_count = count_action_modules(task);
     if module_count > 1 {
         return Err(TaskModuleError::Message(
@@ -194,13 +229,15 @@ pub async fn execute_task_module(
         ));
     }
     let context = crate::template::json_to_gtmpl(host_vars);
-    if let Some(res) = gen_cert::execute_gen_cert(task, connector, host_vars, &context).await? {
+    if let Some(res) =
+        gen_cert::execute_gen_cert(task, connector, host_vars, &context, task_ctx).await?
+    {
         return Ok(res);
     }
-    if let Some(res) = template::execute_template(task, connector, &context).await? {
+    if let Some(res) = template::execute_template(task, connector, &context, task_ctx).await? {
         return Ok(res);
     }
-    if let Some(res) = fetch::execute_fetch(task, connector, &context).await? {
+    if let Some(res) = fetch::execute_fetch(task, connector, host_vars, &context, task_ctx).await? {
         return Ok(res);
     }
     if let Some(res) = http::execute_http_get_file(task, connector, &context).await? {
@@ -209,7 +246,7 @@ pub async fn execute_task_module(
     if let Some(res) = cmd::execute_cmd_shell(task, connector, &context).await? {
         return Ok(res);
     }
-    if let Some(res) = copy::execute_copy(task, connector, &context).await? {
+    if let Some(res) = copy::execute_copy(task, connector, &context, task_ctx).await? {
         return Ok(res);
     }
     if let Some(res) = systemd::execute_systemd(task, connector, &context).await? {
@@ -222,6 +259,16 @@ pub async fn execute_task_module(
         return Ok(res);
     }
     if let Some(res) = harbor::execute_ensure_harbor_projects(task, host_vars, &context).await? {
+        return Ok(res);
+    }
+    if let Some(res) =
+        registry_sync::execute_pull_images_task(task, host_vars, &context, task_ctx).await?
+    {
+        return Ok(res);
+    }
+    if let Some(res) =
+        registry_sync::execute_push_images_task(task, host_vars, &context, task_ctx).await?
+    {
         return Ok(res);
     }
     Err(TaskModuleError::Message("unknown task module".to_string()))
@@ -253,6 +300,8 @@ pub fn task_needs_hostvars(task: &Task) -> bool {
         || value_contains_hostvars(task.sysctl.as_ref())
         || value_contains_hostvars(task.modprobe.as_ref())
         || value_contains_hostvars(task.ensure_harbor_projects.as_ref())
+        || value_contains_hostvars(task.pull_images.as_ref())
+        || value_contains_hostvars(task.push_images.as_ref())
         || task
             .block
             .as_ref()

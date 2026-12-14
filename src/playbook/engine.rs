@@ -9,7 +9,10 @@ use crate::connector::{
     BecomeMethod, Connector, ConnectorError, PrivilegeConfig, TargetConfig, create_connector,
 };
 use crate::playbook::{Play, Playbook};
-use crate::tasks::{Task, TaskModuleError, TaskResult, execute_task_module, task_needs_hostvars};
+use crate::tasks::{
+    Task, TaskExecutionContext, TaskModuleError, TaskResult, execute_task_module_with_context,
+    task_needs_hostvars,
+};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -166,6 +169,10 @@ pub struct ExecutionEngine {
     pub template_registry: crate::template::TemplateRegistry,
     /// Optional explicit workspace directory handle.
     pub workspace: Option<crate::workspace::Workspace>,
+    /// Optional diskless `AssetStore` enabling `downloads://`, `cert://`, `secret://`, `manifest://`, `pki://`, and `backup://` URIs.
+    pub asset_store: Option<Arc<dyn crate::db::AssetStore>>,
+    /// Optional active cluster identifier bound to this execution run.
+    pub cluster_id: Option<String>,
 }
 
 impl ExecutionEngine {
@@ -208,6 +215,8 @@ impl ExecutionEngine {
             event_sink: None,
             template_registry: crate::template::TemplateRegistry::new(),
             workspace: None,
+            asset_store: None,
+            cluster_id: None,
         }
     }
 
@@ -875,14 +884,20 @@ impl ExecutionEngine {
         let mut conn_guard = pooled.inner.lock().await;
         let prev_priv = conn_guard.privilege().cloned();
         conn_guard.set_privilege(effective_priv);
+        let task_ctx = TaskExecutionContext {
+            asset_store: self.asset_store.clone(),
+            cluster_id: self.cluster_id.clone(),
+        };
         let module_res = match timeout_secs {
             Some(secs) if secs > 0 => tokio::time::timeout(
                 Duration::from_secs(secs),
-                execute_task_module(task, &conn_guard, host_vars),
+                execute_task_module_with_context(task, &conn_guard, host_vars, &task_ctx),
             )
             .await
             .ok(),
-            _ => Some(execute_task_module(task, &conn_guard, host_vars).await),
+            _ => Some(
+                execute_task_module_with_context(task, &conn_guard, host_vars, &task_ctx).await,
+            ),
         };
         conn_guard.set_privilege(prev_priv);
         drop(conn_guard);

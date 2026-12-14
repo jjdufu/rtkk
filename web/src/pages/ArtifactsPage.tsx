@@ -1,33 +1,46 @@
 import {
   Activity,
   Download,
+  FileUp,
+  Lock,
   RefreshCw,
   RotateCcw,
   Upload,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { HarborPanel } from "../components/HarborPanel";
 import { Button } from "../components/primitives/Button";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
+import { Dialog } from "../components/primitives/Dialog";
 import { Drawer } from "../components/primitives/Drawer";
+import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { Tabs } from "../components/primitives/Tabs";
 import { useToast } from "../components/primitives/Toast";
+import { useActiveCluster } from "../hooks/useActiveCluster";
 import {
   fetchArtifactsStatus,
   pingRegistry,
   startArtifactsDownload,
   startRegistryPull,
   startRegistryPush,
+  uploadArtifactFile,
   type ArtifactsStatusResponse,
+  type ArtifactUploadResponse,
   type ImageArtifactItem,
   type RegistryPingResponse,
 } from "../lib/api/artifacts";
 import { ApiClientError } from "../lib/api/client";
-import { isTerminalJobStatus } from "../lib/api/enums";
+import { isTerminalJobStatus, type ArtifactUploadCategory } from "../lib/api/enums";
 import { cancelJobById } from "../lib/api/jobs";
 import { formatBytes, formatTimestampMs } from "../lib/format";
 import { useJobEventsSse } from "../lib/sse";
+
+export interface ArtifactsPageProps {
+  dataDir: string;
+  onNavigate?: (path: string) => void;
+}
 
 interface ComponentRow {
   key: string;
@@ -41,8 +54,16 @@ interface ComponentRow {
   modified_ms: number | null;
 }
 
-export function ArtifactsPage() {
+const UPLOAD_CATEGORY_OPTIONS: readonly SelectOption[] = [
+  { value: "bin", label: "二进制 (downloads/bin)" },
+  { value: "tar", label: "归档包 (downloads/tar)" },
+  { value: "images", label: "镜像包 (downloads/images)" },
+];
+
+export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
   const { pushToast } = useToast();
+  const { activeClusterId, activeCluster } = useActiveCluster();
+
   const [statusData, setStatusData] = useState<ArtifactsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -54,30 +75,42 @@ export function ArtifactsPage() {
   const [pingBusy, setPingBusy] = useState(false);
   const [pingResult, setPingResult] = useState<RegistryPingResponse | null>(null);
 
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadCategory, setUploadCategory] = useState<ArtifactUploadCategory>("tar");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadFilename, setUploadFilename] = useState("");
+  const [uploadSha256, setUploadSha256] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [lastUpload, setLastUpload] = useState<ArtifactUploadResponse | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [harborRefreshSignal, setHarborRefreshSignal] = useState(0);
   const stream = useJobEventsSse(activeJobId);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchArtifactsStatus();
+      const res = await fetchArtifactsStatus(activeClusterId ?? undefined);
       setStatusData(res);
     } catch (err) {
-      setError(err instanceof ApiClientError ? `${err.message} (${err.code})` : "离线资源读取失败");
+      setError(err instanceof ApiClientError ? `${err.message} (${err.code})` : "制品状态读取失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeClusterId]);
 
   useEffect(() => {
     void loadStatus();
+    setPingResult(null);
   }, [loadStatus]);
 
   useEffect(() => {
     if (stream.jobStatus && isTerminalJobStatus(stream.jobStatus)) {
       void loadStatus();
+      setHarborRefreshSignal((n) => n + 1);
     }
   }, [stream.jobStatus, loadStatus]);
 
@@ -92,7 +125,7 @@ export function ArtifactsPage() {
       version: b.version,
       rel_path: b.rel_path,
       exists: b.exists,
-      optional: false,
+      optional: b.optional,
       size_bytes: b.size_bytes,
       modified_ms: b.modified_ms,
     }));
@@ -151,9 +184,13 @@ export function ArtifactsPage() {
   }, [stream.frames]);
 
   const handlePing = async () => {
+    if (!activeClusterId) {
+      pushToast("error", "无活跃集群");
+      return;
+    }
     setPingBusy(true);
     try {
-      const res = await pingRegistry(null);
+      const res = await pingRegistry(activeClusterId, null);
       setPingResult(res);
       pushToast(res.reachable ? "success" : "error", res.reachable ? "私库可达" : "私库不可达");
     } catch (err) {
@@ -171,6 +208,49 @@ export function ArtifactsPage() {
       pushToast("info", `${title}已启动`);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : `${title}启动失败`);
+    }
+  };
+
+  const handleFilePick = (evt: ChangeEvent<HTMLInputElement>) => {
+    const f = evt.target.files?.[0] ?? null;
+    setUploadFile(f);
+    if (f) {
+      setUploadFilename(f.name);
+      if (f.name.endsWith(".tar")) {
+        setUploadCategory("images");
+      } else if (f.name.endsWith(".tar.gz") || f.name.endsWith(".tgz")) {
+        setUploadCategory("tar");
+      } else {
+        setUploadCategory("bin");
+      }
+    }
+  };
+
+  const handleUploadSubmit = async () => {
+    if (!uploadFile) {
+      pushToast("error", "未指定本地文件");
+      return;
+    }
+    const targetName = uploadFilename.trim() || uploadFile.name;
+    setUploading(true);
+    try {
+      const res = await uploadArtifactFile({
+        category: uploadCategory,
+        filename: targetName,
+        file: uploadFile,
+        sha256: uploadSha256.trim() || undefined,
+      });
+      setLastUpload(res);
+      setUploadOpen(false);
+      setUploadFile(null);
+      setUploadFilename("");
+      setUploadSha256("");
+      pushToast("success", `已上传 ${res.rel_path}`);
+      await loadStatus();
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : "上传制品失败");
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -205,7 +285,7 @@ export function ArtifactsPage() {
     },
     {
       key: "path",
-      header: "落盘路径",
+      header: "相对路径",
       render: (r) => (
         <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
           {r.rel_path}
@@ -269,12 +349,12 @@ export function ArtifactsPage() {
     },
     {
       key: "target",
-      header: "目标私库地址",
+      header: "私库目标",
       render: (r) => <span className="font-mono-code text-xs break-all">{r.target}</span>,
     },
     {
       key: "status",
-      header: "归档状态",
+      header: "状态",
       render: (r) => (
         <div className="flex flex-wrap items-center gap-1">
           <span
@@ -283,12 +363,8 @@ export function ArtifactsPage() {
           >
             {r.exists ? "已缓存" : "未拉取"}
           </span>
-          {r.exists && !r.repo_tags_matched ? (
-            <span className="park-badge">跨库重标</span>
-          ) : null}
-          {r.exists && r.has_media_manifest ? (
-            <span className="park-badge">OCI 元数据</span>
-          ) : null}
+          {r.exists && !r.repo_tags_matched ? <span className="park-badge">重标</span> : null}
+          {r.exists && r.has_media_manifest ? <span className="park-badge">OCI</span> : null}
         </div>
       ),
     },
@@ -307,29 +383,50 @@ export function ArtifactsPage() {
 
   return (
     <div className="space-y-4 max-w-6xl">
+      <div
+        className="park-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        data-testid="shared-downloads-banner"
+      >
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="park-badge">多集群共享缓存</span>
+          <span className="font-mono-code truncate" style={{ color: "var(--text-muted)" }}>
+            {dataDir}/downloads/
+          </span>
+          {statusData ? (
+            <span
+              className="park-badge font-mono-code tabular-nums"
+              style={{
+                borderColor: statusData.lock.writing ? "var(--warning)" : "var(--border)",
+              }}
+            >
+              <Lock size={11} />
+              <span>
+                {statusData.lock.writing
+                  ? `写入中 · ${statusData.lock.writer_holder ?? ""}`
+                  : statusData.lock.active_readers > 0
+                    ? `只读并发 (${statusData.lock.active_readers})`
+                    : "读写锁空闲"}
+              </span>
+            </span>
+          ) : null}
+        </div>
+        {lastUpload ? (
+          <span className="font-mono-code tabular-nums" style={{ color: "var(--success)" }}>
+            已传 {lastUpload.filename} ({formatBytes(lastUpload.size_bytes)} ·{" "}
+            {lastUpload.sha256.slice(0, 12)})
+          </span>
+        ) : null}
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Button
-            variant="secondary"
+            variant="primary"
             size="sm"
-            icon={<Activity size={13} />}
-            disabled={pingBusy}
-            onClick={() => void handlePing()}
+            icon={<FileUp size={13} />}
+            onClick={() => setUploadOpen(true)}
           >
-            {pingBusy ? "探测中…" : "探测私库"}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Download size={13} />}
-            onClick={() =>
-              void launchJob(
-                () => startArtifactsDownload(["binaries", "archives", "charts", "debs"], false),
-                "预下载",
-              )
-            }
-          >
-            下载缺失项
+            上传制品
           </Button>
           <Button
             variant="secondary"
@@ -338,7 +435,36 @@ export function ArtifactsPage() {
             onClick={() =>
               void launchJob(
                 () =>
-                  startRegistryPull({
+                  startArtifactsDownload({
+                    cluster_id: activeClusterId ?? undefined,
+                    scopes: ["binaries", "archives", "charts", "debs"],
+                    force: false,
+                  }),
+                "拉取制品",
+              )
+            }
+          >
+            拉取制品
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Activity size={13} />}
+            disabled={!activeClusterId || pingBusy}
+            onClick={() => void handlePing()}
+          >
+            {pingBusy ? "探测中…" : "探测私库"}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Download size={13} />}
+            disabled={!activeClusterId}
+            onClick={() =>
+              activeClusterId &&
+              void launchJob(
+                () =>
+                  startRegistryPull(activeClusterId, {
                     image_names: selectedImageArray,
                     force: false,
                     insecure: true,
@@ -353,10 +479,12 @@ export function ArtifactsPage() {
             variant="secondary"
             size="sm"
             icon={<RotateCcw size={13} />}
+            disabled={!activeClusterId}
             onClick={() =>
+              activeClusterId &&
               void launchJob(
                 () =>
-                  startRegistryPull({
+                  startRegistryPull(activeClusterId, {
                     image_names: selectedImageArray,
                     force: true,
                     insecure: true,
@@ -368,10 +496,14 @@ export function ArtifactsPage() {
             强制重拉
           </Button>
           <Button
-            variant="primary"
+            variant="secondary"
             size="sm"
             icon={<Upload size={13} />}
-            onClick={() => void launchJob(() => startRegistryPush(selectedImageArray), "推送私库")}
+            disabled={!activeClusterId}
+            onClick={() =>
+              activeClusterId &&
+              void launchJob(() => startRegistryPush(activeClusterId, selectedImageArray), "推送私库")
+            }
           >
             推送私库
           </Button>
@@ -405,14 +537,10 @@ export function ArtifactsPage() {
             <span className="font-semibold">
               {pingResult.reachable ? "私库连通正常" : "私库连接异常"}
             </span>
+            <span className="park-badge font-mono-code">{pingResult.resolved_scheme || "—"}</span>
+            <span className="park-badge font-mono-code">{pingResult.auth_mode || "—"}</span>
             <span className="park-badge font-mono-code">
-              协议 · {pingResult.resolved_scheme || "—"}
-            </span>
-            <span className="park-badge font-mono-code">
-              鉴权 · {pingResult.auth_mode || "—"}
-            </span>
-            <span className="park-badge font-mono-code">
-              {pingResult.is_harbor ? "Harbor v2" : "OCI v2"} · 项目 {pingResult.project || "—"} (
+              {pingResult.is_harbor ? "Harbor v2" : "OCI v2"} · {pingResult.project || "—"} (
               {pingResult.project_exists ? "已存在" : "待创建"})
             </span>
           </div>
@@ -442,7 +570,7 @@ export function ArtifactsPage() {
                   Debian 13 依赖包
                 </div>
                 <div className="mt-1 text-xl font-semibold">
-                  {statusData.summary.debs_bundle_ready ? "离线包就绪" : "在线 APT 模式"}
+                  {statusData.summary.debs_bundle_ready ? "离线包就绪" : "在线 APT"}
                 </div>
               </div>
 
@@ -476,7 +604,7 @@ export function ArtifactsPage() {
                 },
                 {
                   value: "images",
-                  label: "容器镜像清单",
+                  label: "容器镜像",
                   badge: statusData.images.length,
                   content: (
                     <div className="space-y-3">
@@ -485,14 +613,14 @@ export function ArtifactsPage() {
                           type="search"
                           value={imageQuery}
                           onChange={(e) => setImageQuery(e.target.value)}
-                          placeholder="搜索镜像名 / 仓库路径"
-                          aria-label="搜索镜像"
+                          placeholder="coredns / cilium"
+                          aria-label="筛选镜像"
                           className="park-input w-64"
                         />
                         <span className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
                           {selectedImages.size > 0
-                            ? `已勾选 ${selectedImages.size} 项（子集执行）`
-                            : "未勾选时默认作用于全量清单"}
+                            ? `已勾选 ${selectedImages.size} 项`
+                            : `全量 ${statusData.images.length} 项`}
                         </span>
                       </div>
                       <DataTable
@@ -508,11 +636,111 @@ export function ArtifactsPage() {
                     </div>
                   ),
                 },
+                {
+                  value: "harbor",
+                  label: "Harbor 治理",
+                  badge: activeCluster ? activeCluster.name : undefined,
+                  content: activeClusterId ? (
+                    <HarborPanel
+                      clusterId={activeClusterId}
+                      onJobStarted={(jobId) => {
+                        setActiveJobId(jobId);
+                        setDrawerOpen(true);
+                      }}
+                      onNavigate={onNavigate}
+                      refreshSignal={harborRefreshSignal}
+                    />
+                  ) : (
+                    <div className="park-card p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                      暂无集群
+                    </div>
+                  ),
+                },
               ]}
             />
           </div>
         ) : null}
       </StateView>
+
+      <Dialog
+        open={uploadOpen}
+        onOpenChange={setUploadOpen}
+        title="上传制品"
+        footer={
+          <>
+            <Button variant="secondary" disabled={uploading} onClick={() => setUploadOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={uploading || !uploadFile}
+              onClick={() => void handleUploadSubmit()}
+            >
+              {uploading ? "上传中…" : "上传制品"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <Select
+            label="目标目录"
+            value={uploadCategory}
+            options={UPLOAD_CATEGORY_OPTIONS}
+            onChange={(v) => setUploadCategory(v as ArtifactUploadCategory)}
+          />
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium">本地文件</label>
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="hidden"
+              onChange={handleFilePick}
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<FileUp size={13} />}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                浏览文件
+              </Button>
+              <span className="text-xs font-mono-code tabular-nums truncate" style={{ color: "var(--text-muted)" }}>
+                {uploadFile ? `${uploadFile.name} (${formatBytes(uploadFile.size)})` : "—"}
+              </span>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="upload-filename" className="block mb-1 text-xs font-medium">
+              目标文件名
+            </label>
+            <input
+              id="upload-filename"
+              type="text"
+              value={uploadFilename}
+              onChange={(e) => setUploadFilename(e.target.value)}
+              placeholder="debian13-deps.tar.gz"
+              className="park-input font-mono-code"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="upload-sha256" className="block mb-1 text-xs font-medium">
+              SHA256 校验（可选）
+            </label>
+            <input
+              id="upload-sha256"
+              type="text"
+              value={uploadSha256}
+              onChange={(e) => setUploadSha256(e.target.value)}
+              placeholder="64 位十六进制摘要"
+              className="park-input font-mono-code"
+            />
+          </div>
+        </div>
+      </Dialog>
 
       <Drawer
         open={drawerOpen}
@@ -540,7 +768,9 @@ export function ArtifactsPage() {
         <div className="space-y-4 text-xs">
           <div className="flex items-center justify-between">
             <span className="font-mono-code">{activeJobId ?? "—"}</span>
-            <span className="park-badge">{stream.jobStatus ?? (stream.connected ? "运行中" : "等待中")}</span>
+            <span className="park-badge">
+              {stream.jobStatus ?? (stream.connected ? "运行中" : "等待中")}
+            </span>
           </div>
 
           {latestProgressMap.length > 0 ? (

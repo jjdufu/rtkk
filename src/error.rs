@@ -30,4 +30,10 @@ pub enum RtkkError {
     /// Daemon `HTTP` server, authentication, or job management failure.
     #[error("daemon: {0}")]
     Daemon(String),
+    /// Embedded `SQLite` storage, migration, or query failure.
+    #[error("storage: {0}")]
+    Storage(String),
+    /// `AES-256-GCM` envelope encryption, decryption, or master key failure.
+    #[error("crypto: {0}")]
+    Crypto(String),
 }

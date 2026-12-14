@@ -8,7 +8,7 @@
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 修改 | [src/cli.rs](../../src/cli.rs) | 移除内聚在 CLI 模块的 `load_inventory`、`load_inventory_with_overrides`、`build_target_configs_for_flat`，改为委托 `crate::inventory` 公开函数 |
+| `orchestrator` | 修改 | `src/cli.rs` | 移除内聚在 CLI 模块的 `load_inventory`、`load_inventory_with_overrides`、`build_target_configs_for_flat`，改为委托 `crate::inventory` 公开函数 |
 | `orchestrator` | 修改 | [src/daemon/state.rs](../../src/daemon/state.rs) / [src/daemon/mod.rs](../../src/daemon/mod.rs) | `DaemonState` 挂载 `Arc<SqliteStore>`，启动时执行 SQLite 迁移、内置资产对账与 `known_hosts` 路径绑定 |
 | `orchestrator` | 修改 | [Cargo.toml](../../Cargo.toml) | 注册集成测试 `[[test]] name = "diskless_engine_tests"` |
 | `squad-engine` | 修改 | `src/inventory/mod.rs`（及新建 `src/inventory/loader.rs`） | 承接 YAML 字符串/结构体双源 Inventory 解析、变量合并、内存 `cluster_secrets` 解密注入 `TargetConfig` 及 `.cluster_manifests` 运行时列表合成 |

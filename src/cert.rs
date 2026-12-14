@@ -832,3 +832,325 @@ pub fn generate_certificate(args: &GenCertArgs) -> Result<bool, ConnectorError> 
     write_key_and_cert(&args.out_key, &args.out_cert, &key_pem, &cert_pem)?;
     Ok(true)
 }
+
+/// Parsed `X.509` metadata extracted from an in-memory certificate `PEM`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertMetadata {
+    /// Subject Common Name (or formatted subject string if CN absent).
+    pub cn: String,
+    /// Issuer Common Name (or formatted issuer string if CN absent).
+    pub issuer: String,
+    /// Whether `BasicConstraints` marks this certificate as a `CA`.
+    pub is_ca: bool,
+    /// Extracted Subject Alternative Names (`DNS` names and `IP` literals).
+    pub sans: Vec<String>,
+    /// Validity start timestamp in Unix epoch milliseconds.
+    pub not_before_ms: i64,
+    /// Validity end timestamp in Unix epoch milliseconds.
+    pub not_after_ms: i64,
+}
+
+/// In-memory generated `X.509` certificate and `ECDSA` `P-256` private key pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedCertPair {
+    /// Public `X.509` certificate `PEM`.
+    pub cert_pem: String,
+    /// `ECDSA` `P-256` private key `PEM`.
+    pub key_pem: String,
+    /// Extracted certificate metadata for database indexing.
+    pub metadata: CertMetadata,
+}
+
+fn extract_cn_or_subject(name: &x509_parser::x509::X509Name<'_>) -> String {
+    if let Some(attr) = name.iter_common_name().next()
+        && let Ok(val) = attr.as_str()
+        && !val.trim().is_empty()
+    {
+        return val.to_owned();
+    }
+    name.to_string()
+}
+
+/// Parses an in-memory `X.509` certificate `PEM` into structured [`CertMetadata`].
+///
+/// # Errors
+///
+/// Returns [`ConnectorError`] if `cert_pem` is not a valid `PEM`-encoded `X.509` certificate.
+pub fn parse_x509_metadata_pem(cert_pem: &str) -> Result<CertMetadata, ConnectorError> {
+    let (_, pem_obj) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse certificate PEM: {e}")))?;
+    let cert = pem_obj
+        .parse_x509()
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse X.509 certificate: {e}")))?;
+    let not_before_ms = cert
+        .validity()
+        .not_before
+        .timestamp()
+        .checked_mul(1000)
+        .ok_or_else(|| ConnectorError::IOError("not_before timestamp overflow".to_string()))?;
+    let not_after_ms = cert
+        .validity()
+        .not_after
+        .timestamp()
+        .checked_mul(1000)
+        .ok_or_else(|| ConnectorError::IOError("not_after timestamp overflow".to_string()))?;
+    Ok(CertMetadata {
+        cn: extract_cn_or_subject(cert.subject()),
+        issuer: extract_cn_or_subject(cert.issuer()),
+        is_ca: cert.is_ca(),
+        sans: extract_cert_sans(&cert),
+        not_before_ms,
+        not_after_ms,
+    })
+}
+
+/// Checks whether an in-memory `(cert_pem, key_pem)` pair is valid, matches requested
+/// `is_ca`/`sans`, matches each other's public key, and (if provided) verifies against `ca_cert_pem`.
+#[must_use]
+pub fn check_existing_cert_pem(
+    cert_pem: &str,
+    key_pem: &str,
+    is_ca: bool,
+    requested_sans: &[String],
+    ca_cert_pem: Option<&str>,
+) -> bool {
+    let Ok((_, pem_obj)) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()) else {
+        return false;
+    };
+    let Ok(cert) = pem_obj.parse_x509() else {
+        return false;
+    };
+    if !cert.validity().is_valid() || cert.is_ca() != is_ca {
+        return false;
+    }
+    let Ok(key_pair) = rcgen::KeyPair::from_pem(key_pem) else {
+        return false;
+    };
+    if key_pair.public_key_raw() != cert.public_key().subject_public_key.data.as_ref() {
+        return false;
+    }
+    if !cert_has_all_sans(&cert, requested_sans) {
+        return false;
+    }
+    if let Some(ca_pem) = ca_cert_pem {
+        let Ok((_, ca_pem_obj)) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes()) else {
+            return false;
+        };
+        let Ok(ca_cert) = ca_pem_obj.parse_x509() else {
+            return false;
+        };
+        if !ca_cert.validity().is_valid()
+            || !ca_cert.is_ca()
+            || cert.issuer() != ca_cert.subject()
+            || cert.verify_signature(Some(ca_cert.public_key())).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies an in-memory `X.509` certificate `PEM` against optional private key and `CA` `PEM`.
+///
+/// # Errors
+///
+/// Returns [`ConnectorError`] if parsing, validity, keypair matching, or `CA` signature fails.
+pub fn verify_certificate_pem(
+    cert_pem: &str,
+    key_pem: Option<&str>,
+    ca_cert_pem: Option<&str>,
+) -> Result<CertVerifyReport, ConnectorError> {
+    let (_, pem_obj) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse certificate PEM: {e}")))?;
+    let cert = pem_obj
+        .parse_x509()
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse X.509 certificate: {e}")))?;
+    if !cert.validity().is_valid() {
+        return Err(ConnectorError::AuthenticationFailed(
+            "Certificate is expired or not yet valid".to_string(),
+        ));
+    }
+    let key_matched = if let Some(kpem) = key_pem {
+        let kp = rcgen::KeyPair::from_pem(kpem).map_err(|e| {
+            ConnectorError::IOError(format!("Failed to parse private key PEM: {e}"))
+        })?;
+        if kp.public_key_raw() != cert.public_key().subject_public_key.data.as_ref() {
+            return Err(ConnectorError::AuthenticationFailed(
+                "Private key does not match certificate public key".to_string(),
+            ));
+        }
+        Some(true)
+    } else {
+        None
+    };
+    let ca_verified = if let Some(cpem) = ca_cert_pem {
+        let (_, ca_pem_obj) = x509_parser::pem::parse_x509_pem(cpem.as_bytes())
+            .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA cert PEM: {e}")))?;
+        let ca_cert = ca_pem_obj
+            .parse_x509()
+            .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA X.509 cert: {e}")))?;
+        if !ca_cert.validity().is_valid() {
+            return Err(ConnectorError::AuthenticationFailed(
+                "CA certificate is expired or not yet valid".to_string(),
+            ));
+        }
+        if !ca_cert.is_ca() {
+            return Err(ConnectorError::AuthenticationFailed(
+                "Root certificate is not marked as a CA".to_string(),
+            ));
+        }
+        if cert.issuer() != ca_cert.subject() {
+            return Err(ConnectorError::AuthenticationFailed(
+                "Certificate issuer does not match CA subject".to_string(),
+            ));
+        }
+        cert.verify_signature(Some(ca_cert.public_key()))
+            .map_err(|e| {
+                ConnectorError::AuthenticationFailed(format!(
+                    "Certificate signature verification against CA failed: {e}"
+                ))
+            })?;
+        Some(true)
+    } else {
+        None
+    };
+    Ok(CertVerifyReport {
+        subject: cert.subject().to_string(),
+        issuer: cert.issuer().to_string(),
+        not_before: cert.validity().not_before.to_string(),
+        not_after: cert.validity().not_after.to_string(),
+        is_ca: cert.is_ca(),
+        sans: extract_cert_sans(&cert),
+        key_matched,
+        ca_verified,
+    })
+}
+
+fn clamp_not_after_to_ca_pem(
+    not_after: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    ca_cert_pem: &str,
+) -> Result<time::OffsetDateTime, ConnectorError> {
+    let (_, pem_obj) = x509_parser::pem::parse_x509_pem(ca_cert_pem.as_bytes())
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA cert PEM: {e}")))?;
+    let ca_cert = pem_obj
+        .parse_x509()
+        .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA X.509 cert: {e}")))?;
+    if !ca_cert.validity().is_valid() {
+        return Err(ConnectorError::AuthenticationFailed(
+            "CA certificate is expired or not yet valid".to_string(),
+        ));
+    }
+    if !ca_cert.is_ca() {
+        return Err(ConnectorError::IOError(
+            "Provided root_cert is not a CA certificate".to_string(),
+        ));
+    }
+    let ca_not_after =
+        time::OffsetDateTime::from_unix_timestamp(ca_cert.validity().not_after.timestamp())
+            .map_err(|e| ConnectorError::IOError(format!("Invalid CA not_after timestamp: {e}")))?;
+    let clamped = if not_after > ca_not_after {
+        ca_not_after
+    } else {
+        not_after
+    };
+    if clamped <= now {
+        return Err(ConnectorError::IOError(
+            "Certificate not_after timestamp must be in the future".to_string(),
+        ));
+    }
+    Ok(clamped)
+}
+
+/// Generates an `ECDSA` `P-256` certificate and key pair purely in memory without touching disk.
+///
+/// # Errors
+///
+/// Returns [`ConnectorError`] if duration is invalid, SANs are malformed, or signing fails.
+pub fn generate_certificate_in_memory(
+    cn: &str,
+    sans: &[String],
+    is_ca: bool,
+    duration_hours: u64,
+    root_ca: Option<(&str, &str)>,
+) -> Result<GeneratedCertPair, ConnectorError> {
+    validate_duration_range(duration_hours).map_err(ConnectorError::IOError)?;
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    for san in sans {
+        if let Ok(ip) = san.parse::<std::net::IpAddr>() {
+            params.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
+        } else {
+            let ia5 = rcgen::string::Ia5String::try_from(san.clone())
+                .map_err(|e| ConnectorError::IOError(format!("Invalid DNS name '{san}': {e}")))?;
+            params.subject_alt_names.push(rcgen::SanType::DnsName(ia5));
+        }
+    }
+    if is_ca {
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+        params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
+    } else {
+        params
+            .key_usages
+            .push(rcgen::KeyUsagePurpose::DigitalSignature);
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    }
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now.checked_sub(time::Duration::hours(1)).ok_or_else(|| {
+        ConnectorError::IOError("Timestamp underflow computing not_before".to_string())
+    })?;
+    let duration_i64 = i64::try_from(duration_hours)
+        .map_err(|e| ConnectorError::IOError(format!("Invalid duration value: {e}")))?;
+    let requested_not_after = now
+        .checked_add(time::Duration::hours(duration_i64))
+        .ok_or_else(|| {
+            ConnectorError::IOError("Timestamp overflow computing not_after".to_string())
+        })?;
+    params.not_after = if let Some((ca_cert_pem, _)) = root_ca {
+        clamp_not_after_to_ca_pem(requested_not_after, now, ca_cert_pem)?
+    } else {
+        requested_not_after
+    };
+
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| ConnectorError::IOError(format!("Failed to generate KeyPair: {e}")))?;
+    let (cert_pem, key_pem) = if let Some((ca_cert_pem, ca_key_pem)) = root_ca {
+        let (_, ca_pem_obj) = x509_parser::pem::parse_x509_pem(ca_cert_pem.as_bytes())
+            .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA cert PEM: {e}")))?;
+        let ca_x509 = ca_pem_obj
+            .parse_x509()
+            .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA X.509: {e}")))?;
+        let ca_key = rcgen::KeyPair::from_pem(ca_key_pem)
+            .map_err(|e| ConnectorError::IOError(format!("Failed to parse CA key: {e}")))?;
+        if ca_key.public_key_raw() != ca_x509.public_key().subject_public_key.data.as_ref() {
+            return Err(ConnectorError::AuthenticationFailed(
+                "Root CA private key does not match root CA certificate".to_string(),
+            ));
+        }
+        let issuer = rcgen::Issuer::from_ca_cert_pem(ca_cert_pem, ca_key).map_err(|e| {
+            ConnectorError::IOError(format!("Failed to parse CA cert for issuer: {e}"))
+        })?;
+        let cert = rcgen::CertifiedIssuer::signed_by(params, &leaf_key, &issuer)
+            .map_err(|e| ConnectorError::IOError(format!("Failed to sign certificate: {e}")))?;
+        (cert.pem(), leaf_key.serialize_pem())
+    } else {
+        let cert = rcgen::CertifiedIssuer::self_signed(params, &leaf_key).map_err(|e| {
+            ConnectorError::IOError(format!("Failed to self-sign certificate: {e}"))
+        })?;
+        (cert.pem(), leaf_key.serialize_pem())
+    };
+    let metadata = parse_x509_metadata_pem(&cert_pem)?;
+    Ok(GeneratedCertPair {
+        cert_pem,
+        key_pem,
+        metadata,
+    })
+}

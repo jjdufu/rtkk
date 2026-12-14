@@ -1,10 +1,9 @@
-//! Health probe (`GET /api/v1/health`) and workspace overview (`GET /api/v1/system/overview`).
+//! Health probe (`GET /api/v1/health`) and platform multi-cluster overview (`GET /api/v1/system/overview`).
 
 use crate::daemon::auth::RequireAuth;
-use crate::daemon::jobs::JobSummary;
-use crate::daemon::routes::inventory::is_inventory_configured;
-use crate::daemon::state::DaemonState;
-use crate::inventory::Inventory;
+use crate::daemon::jobs::{ArtifactsLockSnapshot, JobSummary};
+use crate::daemon::state::{ApiError, DaemonState};
+use crate::db::models::{ClusterRecord, ClusterStatus, SystemOverviewStats};
 use axum::Json;
 use axum::extract::State;
 use serde::Serialize;
@@ -30,48 +29,65 @@ pub async fn get_health(State(state): State<DaemonState>) -> Json<HealthResponse
     })
 }
 
-/// Readiness and topology counters returned inside [`SystemOverviewResponse`].
+/// Per-status counts across all managed clusters.
 #[derive(Debug, Default, Serialize)]
-pub struct OverviewCounts {
-    /// Total inventory hosts excluding `localhost`.
-    pub hosts: usize,
-    /// Hosts in `kube_control_plane`.
-    pub control_plane_hosts: usize,
-    /// Hosts in `kube_node`.
-    pub worker_hosts: usize,
-    /// Hosts in `etcd`.
-    pub etcd_hosts: usize,
-    /// Ready binary count under `downloads/bin`.
+pub struct ClusterStatusCounts {
+    /// Clusters in `draft` state.
+    pub draft: usize,
+    /// Clusters in `configured` state.
+    pub configured: usize,
+    /// Clusters in `running` state.
+    pub running: usize,
+    /// Clusters in `healthy` state.
+    pub healthy: usize,
+    /// Clusters in `degraded` state.
+    pub degraded: usize,
+    /// Clusters in `error` state.
+    pub error: usize,
+}
+
+/// Shared `<data_dir>/downloads/` artifact readiness summary.
+#[derive(Debug, Default, Serialize)]
+pub struct SharedDownloadsSummary {
+    /// Ready core binaries under `<data_dir>/downloads/bin`.
     pub binaries_ready: usize,
     /// Expected core binary count (`5`).
     pub binaries_total: usize,
-    /// Ready archive count under `downloads/tar`.
+    /// Ready core archives under `<data_dir>/downloads/tar`.
     pub archives_ready: usize,
     /// Expected core archive count (`5`).
     pub archives_total: usize,
-    /// Ready `.tar` image archives under `downloads/images`.
+    /// Whether `debian13-deps.tar.gz` is present.
+    pub debs_bundle_ready: bool,
+    /// Ready `.tar` image archives under `<data_dir>/downloads/images`.
     pub images_ready: usize,
-    /// Expected image count rendered from `configs/images.yaml`.
-    pub images_total: usize,
-    /// Public `.crt` certificates found under `pki/`.
-    pub certificates: usize,
-    /// Backup files found under `rtkk_bak/`.
-    pub backups: usize,
+    /// Total byte size across cached files in `<data_dir>/downloads/`.
+    pub total_bytes: u64,
 }
 
-/// Authenticated workspace overview response returned by `GET /api/v1/system/overview`.
+/// Authenticated platform overview response returned by `GET /api/v1/system/overview`.
 #[derive(Debug, Serialize)]
 pub struct SystemOverviewResponse {
-    /// Whether `configs/inventory.yaml` exists in the workspace.
-    pub workspace_initialized: bool,
-    /// Whether minimum cluster topology, control-plane endpoint, and private registry URL are configured.
-    pub configured: bool,
-    /// Active mutating job ID if a cluster write operation is running.
-    pub active_mutating_job_id: Option<String>,
-    /// Up to 10 most recent jobs.
+    /// Canonicalized or configured `<data_dir>` path.
+    pub data_dir: String,
+    /// Total managed cluster count.
+    pub clusters_total: usize,
+    /// Per-health-state cluster counts.
+    pub status_counts: ClusterStatusCounts,
+    /// Number of currently active cluster-scoped jobs.
+    pub active_cluster_jobs: usize,
+    /// Number of currently active global-scoped jobs.
+    pub active_global_jobs: usize,
+    /// Current `GlobalArtifactsRwLock` state.
+    pub artifacts_lock: ArtifactsLockSnapshot,
+    /// Shared `<data_dir>/downloads/` cache summary.
+    pub downloads: SharedDownloadsSummary,
+    /// Aggregate `SQLite` platform counters.
+    pub stats: SystemOverviewStats,
+    /// Managed cluster records (ordered by update recency).
+    pub clusters: Vec<ClusterRecord>,
+    /// Up to 10 most recent platform jobs.
     pub recent_jobs: Vec<JobSummary>,
-    /// Aggregated cluster & artifact counts.
-    pub counts: OverviewCounts,
 }
 
 const CORE_BINARIES: &[&str] = &["kubeadm", "kubelet", "kubectl", "runc", "helm"];
@@ -83,95 +99,149 @@ const CORE_ARCHIVES: &[&str] = &[
     "cilium-chart.tgz",
 ];
 
-fn count_files_with_ext_recursive(dir: &Path, ext: Option<&str>) -> usize {
+fn scan_dir_stats(dir: &Path, ext: Option<&str>) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
     let mut count = 0usize;
+    let mut bytes = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            count = count.saturating_add(count_files_with_ext_recursive(&p, ext));
+            let (c, b) = scan_dir_stats(&p, ext);
+            count = count.saturating_add(c);
+            bytes = bytes.saturating_add(b);
         } else if p.is_file() {
-            match ext {
-                None => count = count.saturating_add(1),
-                Some(wanted) => {
-                    if p.extension().and_then(|e| e.to_str()) == Some(wanted) {
-                        count = count.saturating_add(1);
-                    }
+            let matched = match ext {
+                None => true,
+                Some(wanted) => p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(wanted)),
+            };
+            if matched {
+                count = count.saturating_add(1);
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    bytes = bytes.saturating_add(meta.len());
                 }
             }
         }
     }
-    count
+    (count, bytes)
 }
 
-fn compute_overview_counts(ws: &crate::workspace::Workspace) -> (OverviewCounts, bool) {
-    let mut counts = OverviewCounts {
+fn scan_shared_downloads(downloads_dir: &Path) -> SharedDownloadsSummary {
+    let mut summary = SharedDownloadsSummary {
         binaries_total: CORE_BINARIES.len(),
         archives_total: CORE_ARCHIVES.len(),
-        ..OverviewCounts::default()
+        ..SharedDownloadsSummary::default()
     };
-    let mut configured = false;
 
+    let bin_dir = downloads_dir.join("bin");
     for bin in CORE_BINARIES {
-        if ws.downloads_bin_dir().join(bin).is_file() {
-            counts.binaries_ready = counts.binaries_ready.saturating_add(1);
+        if let Ok(meta) = std::fs::metadata(bin_dir.join(bin))
+            && meta.is_file()
+        {
+            summary.binaries_ready = summary.binaries_ready.saturating_add(1);
+            summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
         }
     }
+
+    let tar_dir = downloads_dir.join("tar");
     for arc in CORE_ARCHIVES {
-        if ws.downloads_tar_dir().join(arc).is_file() {
-            counts.archives_ready = counts.archives_ready.saturating_add(1);
+        if let Ok(meta) = std::fs::metadata(tar_dir.join(arc))
+            && meta.is_file()
+        {
+            summary.archives_ready = summary.archives_ready.saturating_add(1);
+            summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
         }
     }
-    counts.images_ready = count_files_with_ext_recursive(&ws.downloads_images_dir(), Some("tar"));
-    counts.certificates = count_files_with_ext_recursive(&ws.pki_dir(), Some("crt"));
-    counts.backups = count_files_with_ext_recursive(&ws.backups_dir(), None);
-
-    if let Ok(inv_text) = std::fs::read_to_string(ws.inventory_path())
-        && let Ok(inv) = serde_yml::from_str::<Inventory>(&inv_text)
-        && let Ok(mut flat) = crate::inventory::resolve_inventory(&inv)
+    if let Ok(meta) = std::fs::metadata(tar_dir.join("debian13-deps.tar.gz"))
+        && meta.is_file()
     {
-        counts.hosts = flat.groups.get("all").map_or(0, Vec::len);
-        counts.control_plane_hosts = flat.groups.get("kube_control_plane").map_or(0, Vec::len);
-        counts.worker_hosts = flat.groups.get("kube_node").map_or(0, Vec::len);
-        counts.etcd_hosts = flat
-            .groups
-            .get("etcd")
-            .map_or(counts.control_plane_hosts, Vec::len);
-
-        crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
-        let inv_str = ws.inventory_path().to_string_lossy().into_owned();
-        crate::playbook::inject_runtime_vars(&mut flat.host_vars, &inv_str);
-        if let Ok(doc) = serde_yml::from_str::<serde_json::Value>(&inv_text) {
-            configured = is_inventory_configured(&doc, &flat);
-            if let Ok(specs) =
-                crate::registry::load_rendered_image_specs_from_doc(&doc, &ws.images_path())
-            {
-                counts.images_total = specs.len();
-            }
-        }
+        summary.debs_bundle_ready = true;
+        summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
     }
 
-    (counts, configured)
+    let (img_count, img_bytes) = scan_dir_stats(&downloads_dir.join("images"), Some("tar"));
+    summary.images_ready = img_count;
+    summary.total_bytes = summary.total_bytes.saturating_add(img_bytes);
+    summary
 }
 
-/// Authenticated workspace overview handler (`GET /api/v1/system/overview`).
+/// Authenticated platform multi-cluster overview handler (`GET /api/v1/system/overview`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::internal`] if querying `SQLite` fails.
 pub async fn get_system_overview(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
-) -> Json<SystemOverviewResponse> {
-    let ws = state.workspace().clone();
-    let (counts, configured) = tokio::task::spawn_blocking(move || compute_overview_counts(&ws))
+) -> Result<Json<SystemOverviewResponse>, ApiError> {
+    let clusters = state
+        .store()
+        .list_clusters()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to list clusters: {e}")))?;
+    let overview_stats = state
+        .store()
+        .system_overview_stats()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to query overview stats: {e}")))?;
+
+    let mut status_counts = ClusterStatusCounts::default();
+    for c in &clusters {
+        match c.status {
+            ClusterStatus::Draft => status_counts.draft = status_counts.draft.saturating_add(1),
+            ClusterStatus::Configured => {
+                status_counts.configured = status_counts.configured.saturating_add(1);
+            }
+            ClusterStatus::Running => {
+                status_counts.running = status_counts.running.saturating_add(1);
+            }
+            ClusterStatus::Healthy => {
+                status_counts.healthy = status_counts.healthy.saturating_add(1);
+            }
+            ClusterStatus::Degraded => {
+                status_counts.degraded = status_counts.degraded.saturating_add(1);
+            }
+            ClusterStatus::Error => status_counts.error = status_counts.error.saturating_add(1),
+        }
+    }
+
+    let downloads_dir = state.store().layout().downloads_dir();
+    let downloads = tokio::task::spawn_blocking(move || scan_shared_downloads(&downloads_dir))
         .await
         .unwrap_or_default();
-    let (recent_jobs, _) = state.jobs().list_jobs(10, None);
 
-    Json(SystemOverviewResponse {
-        workspace_initialized: state.workspace().inventory_path().is_file(),
-        configured,
-        active_mutating_job_id: state.jobs().active_mutating_job_id(),
+    let (recent_jobs, _) = state.jobs().list_jobs(10, None);
+    let recent_jobs = if recent_jobs.is_empty() {
+        state
+            .jobs()
+            .list_jobs_persisted(None, None, None, 10, None)
+            .await?
+    } else {
+        recent_jobs
+    };
+
+    let data_dir = std::fs::canonicalize(state.data_dir())
+        .unwrap_or_else(|_| state.data_dir().to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+
+    let active_cluster_jobs = usize::try_from(overview_stats.active_cluster_jobs).unwrap_or(0);
+    let active_global_jobs = usize::try_from(overview_stats.active_global_jobs).unwrap_or(0);
+
+    Ok(Json(SystemOverviewResponse {
+        data_dir,
+        clusters_total: clusters.len(),
+        status_counts,
+        active_cluster_jobs,
+        active_global_jobs,
+        artifacts_lock: state.jobs().artifacts_lock_snapshot(),
+        downloads,
+        stats: overview_stats,
+        clusters,
         recent_jobs,
-        counts,
-    })
+    }))
 }

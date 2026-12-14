@@ -90,7 +90,7 @@ export function CommandPalette({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="概览 / 集群配置 / 离线资源"
+          placeholder="集群总览 / 集群配置 / 制品与私库"
           autoFocus
           className="park-input"
         />

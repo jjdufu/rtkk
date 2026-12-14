@@ -1,15 +1,18 @@
-//! Persistent single-flight mutating [`JobManager`], cooperative cancellation, and JSONL event storage.
+//! Scoped two-tier concurrency locks (`ClusterLock` + `GlobalArtifactsRwLock`),
+//! cooperative cancellation, and `SQLite`-backed job/event persistence.
 
 use crate::daemon::state::ApiError;
-use crate::error::RtkkError;
+use crate::db::SqliteStore;
+use crate::db::models::{
+    ConcurrencyClass as DbConcurrencyClass, CreateJobInput, FinishJobInput, JobEventRecord,
+    JobRecord as DbJobRecord, JobScope, JobStatus as DbJobStatus,
+};
 use crate::logging::{EventSink, ExecutionEvent, with_event_sink};
-use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, broadcast};
@@ -33,8 +36,26 @@ pub enum JobStatus {
 impl JobStatus {
     /// Returns `true` if this job has reached a final state.
     #[must_use]
-    pub fn is_terminal(self) -> bool {
+    pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    const fn to_db(self) -> DbJobStatus {
+        match self {
+            Self::Queued | Self::Running => DbJobStatus::Running,
+            Self::Succeeded => DbJobStatus::Succeeded,
+            Self::Failed => DbJobStatus::Failed,
+            Self::Cancelled => DbJobStatus::Cancelled,
+        }
+    }
+
+    const fn from_db(status: DbJobStatus) -> Self {
+        match status {
+            DbJobStatus::Running => Self::Running,
+            DbJobStatus::Succeeded => Self::Succeeded,
+            DbJobStatus::Failed => Self::Failed,
+            DbJobStatus::Cancelled => Self::Cancelled,
+        }
     }
 }
 
@@ -42,10 +63,58 @@ impl JobStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobConcurrencyClass {
-    /// Acquires workspace-wide exclusive mutating lock (`409` on contention).
+    /// Acquires scoped write lock (`409` on contention).
     Mutating,
-    /// Runs concurrently without blocking or being blocked by mutating jobs.
+    /// Runs concurrently without acquiring exclusive mutation locks.
     Readonly,
+}
+
+impl JobConcurrencyClass {
+    const fn to_db(self) -> DbConcurrencyClass {
+        match self {
+            Self::Mutating => DbConcurrencyClass::Mutating,
+            Self::Readonly => DbConcurrencyClass::Readonly,
+        }
+    }
+
+    const fn from_db(cc: DbConcurrencyClass) -> Self {
+        match cc {
+            DbConcurrencyClass::Mutating => Self::Mutating,
+            DbConcurrencyClass::Readonly => Self::Readonly,
+        }
+    }
+}
+
+/// Two-tier non-blocking lock acquisition plan for an asynchronous job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobLockPlan {
+    /// No concurrency lock required.
+    None,
+    /// Exclusive write lock on a single cluster (`ClusterLock(cid)`).
+    ClusterExclusive(String),
+    /// Exclusive write lock on a single cluster plus shared read lock on `<data_dir>/downloads/`.
+    ClusterExclusiveAndArtifactsRead(String),
+    /// Exclusive write lock on `<data_dir>/downloads/`.
+    GlobalArtifactsExclusive,
+}
+
+/// Parameters for launching a cluster-scoped or global-scoped asynchronous job.
+#[derive(Debug, Clone)]
+pub struct SpawnScopedJobSpec {
+    /// Execution scope (`Cluster` or `Global`).
+    pub scope: JobScope,
+    /// Owning cluster identifier (`Some` when `scope == JobScope::Cluster`).
+    pub cluster_id: Option<String>,
+    /// Logical operation kind (e.g. `deploy`, `harden`, `artifacts_download`).
+    pub kind: String,
+    /// Concise human-readable title.
+    pub title: String,
+    /// Concurrency classification.
+    pub concurrency_class: JobConcurrencyClass,
+    /// Two-tier lock plan enforced immediately on submission.
+    pub lock_plan: JobLockPlan,
+    /// Serialized request parameters stored in `jobs.params_json`.
+    pub params_json: Value,
 }
 
 /// Per-host task outcome counters aggregated during a job.
@@ -66,7 +135,13 @@ pub struct HostJobStats {
 pub struct JobSummary {
     /// Unique monotonic job identifier (`job_<ms>_<rand>`).
     pub id: String,
-    /// Logical operation category (`"playbook_run"`, `"registry_pull"`, etc.).
+    /// Execution scope (`cluster` or `global`).
+    #[serde(default = "default_global_scope")]
+    pub scope: JobScope,
+    /// Owning cluster identifier when `scope == JobScope::Cluster`.
+    #[serde(default)]
+    pub cluster_id: Option<String>,
+    /// Logical operation category (`"deploy"`, `"harden"`, `"artifacts_download"`, etc.).
     pub kind: String,
     /// Concise human-readable title.
     pub title: String,
@@ -84,6 +159,10 @@ pub struct JobSummary {
     pub error: Option<String>,
 }
 
+const fn default_global_scope() -> JobScope {
+    JobScope::Global
+}
+
 /// Detailed job metadata including per-host execution statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobDetail {
@@ -94,7 +173,7 @@ pub struct JobDetail {
     pub host_stats: HashMap<String, HostJobStats>,
 }
 
-/// Single JSONL record persisted to `<work_dir>/logs/jobs/<job_id>.jsonl`.
+/// Single sequenced execution event persisted in `SQLite` `job_events` and replayed over SSE.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SequencedExecutionEvent {
     /// 1-based monotonic sequence number within this job.
@@ -156,28 +235,184 @@ impl JobCancelHandle {
     }
 }
 
+#[derive(Debug, Default)]
+struct ScopeLocks {
+    cluster_locks: HashMap<String, String>,
+    artifacts_writer: Option<String>,
+    artifacts_readers: HashMap<String, usize>,
+    inspecting_clusters: HashSet<String>,
+}
+
+impl ScopeLocks {
+    fn try_acquire_cluster(&mut self, cluster_id: &str, holder: &str) -> Result<(), ApiError> {
+        if let Some(active) = self.cluster_locks.get(cluster_id) {
+            return Err(ApiError::conflict_active_job(active));
+        }
+        self.cluster_locks
+            .insert(cluster_id.to_owned(), holder.to_owned());
+        Ok(())
+    }
+
+    fn release_cluster(&mut self, cluster_id: &str, holder: &str) {
+        if self
+            .cluster_locks
+            .get(cluster_id)
+            .is_some_and(|h| h == holder)
+        {
+            self.cluster_locks.remove(cluster_id);
+        }
+    }
+
+    fn try_acquire_artifacts_read(&mut self, holder: &str) -> Result<(), ApiError> {
+        if let Some(ref writer) = self.artifacts_writer {
+            return Err(ApiError::conflict_active_job(writer));
+        }
+        let entry = self.artifacts_readers.entry(holder.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        Ok(())
+    }
+
+    fn release_artifacts_read(&mut self, holder: &str) {
+        if let Some(count) = self.artifacts_readers.get_mut(holder) {
+            if *count <= 1 {
+                self.artifacts_readers.remove(holder);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn try_acquire_artifacts_write(&mut self, holder: &str) -> Result<(), ApiError> {
+        if let Some(ref writer) = self.artifacts_writer {
+            return Err(ApiError::conflict_active_job(writer));
+        }
+        if let Some(reader) = self.artifacts_readers.keys().next() {
+            return Err(ApiError::conflict_active_job(reader));
+        }
+        self.artifacts_writer = Some(holder.to_owned());
+        Ok(())
+    }
+
+    fn release_artifacts_write(&mut self, holder: &str) {
+        if self.artifacts_writer.as_deref() == Some(holder) {
+            self.artifacts_writer = None;
+        }
+    }
+
+    fn try_acquire_plan(&mut self, plan: &JobLockPlan, holder: &str) -> Result<(), ApiError> {
+        match plan {
+            JobLockPlan::None => Ok(()),
+            JobLockPlan::ClusterExclusive(cid) => self.try_acquire_cluster(cid, holder),
+            JobLockPlan::ClusterExclusiveAndArtifactsRead(cid) => {
+                self.try_acquire_cluster(cid, holder)?;
+                if let Err(err) = self.try_acquire_artifacts_read(holder) {
+                    self.release_cluster(cid, holder);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            JobLockPlan::GlobalArtifactsExclusive => self.try_acquire_artifacts_write(holder),
+        }
+    }
+
+    fn release_plan(&mut self, plan: &JobLockPlan, holder: &str) {
+        match plan {
+            JobLockPlan::None => {}
+            JobLockPlan::ClusterExclusive(cid) => self.release_cluster(cid, holder),
+            JobLockPlan::ClusterExclusiveAndArtifactsRead(cid) => {
+                self.release_artifacts_read(holder);
+                self.release_cluster(cid, holder);
+            }
+            JobLockPlan::GlobalArtifactsExclusive => self.release_artifacts_write(holder),
+        }
+    }
+}
+
+/// RAII guard holding an exclusive `ClusterLock(cid)` for synchronous config/secret/delete operations.
 #[derive(Debug)]
-struct JobRecord {
+pub struct ClusterLockGuard {
+    locks: Arc<Mutex<ScopeLocks>>,
+    cluster_id: String,
+    holder: String,
+}
+
+impl Drop for ClusterLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.locks.lock() {
+            guard.release_cluster(&self.cluster_id, &self.holder);
+        }
+    }
+}
+
+/// RAII guard holding either a read or write lock on `GlobalArtifactsRwLock`.
+#[derive(Debug)]
+pub struct ArtifactsLockGuard {
+    locks: Arc<Mutex<ScopeLocks>>,
+    holder: String,
+    is_write: bool,
+}
+
+impl Drop for ArtifactsLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.locks.lock() {
+            if self.is_write {
+                guard.release_artifacts_write(&self.holder);
+            } else {
+                guard.release_artifacts_read(&self.holder);
+            }
+        }
+    }
+}
+
+/// RAII guard enforcing single-flight inspection per cluster and shared read lock on artifacts.
+#[derive(Debug)]
+pub struct InspectLockGuard {
+    locks: Arc<Mutex<ScopeLocks>>,
+    cluster_id: String,
+    holder: String,
+}
+
+impl Drop for InspectLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.locks.lock() {
+            guard.inspecting_clusters.remove(&self.cluster_id);
+            guard.release_artifacts_read(&self.holder);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveJobState {
     detail: JobDetail,
-    next_seq: u64,
-    jsonl_path: PathBuf,
-    meta_path: PathBuf,
+    lock_plan: JobLockPlan,
+    seq_counter: Arc<AtomicI64>,
     broadcaster: broadcast::Sender<LiveJobFrame>,
     cancel_handle: Arc<JobCancelHandle>,
 }
 
-#[derive(Debug)]
-struct JobStore {
-    active_mutating_job: Option<String>,
+#[derive(Debug, Default)]
+struct ActiveJobTable {
     order: Vec<String>,
-    jobs: HashMap<String, JobRecord>,
+    jobs: HashMap<String, ActiveJobState>,
 }
 
-/// Coordinates job queuing, single-flight write exclusion, JSONL persistence, and live SSE fan-out.
+/// Snapshot of global artifacts lock state for UI/API diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactsLockSnapshot {
+    /// Whether an exclusive writer currently holds `GlobalArtifactsRwLock`.
+    pub writing: bool,
+    /// Active writer job or request holder ID, if any.
+    pub writer_holder: Option<String>,
+    /// Number of concurrent cluster readers holding shared read access.
+    pub active_readers: usize,
+}
+
+/// Coordinates multi-cluster two-tier locks, live SSE fan-out, and `SQLite` job persistence.
 #[derive(Debug)]
 pub struct JobManager {
-    jobs_dir: PathBuf,
-    store: Arc<Mutex<JobStore>>,
+    store: Arc<SqliteStore>,
+    locks: Arc<Mutex<ScopeLocks>>,
+    active: Arc<Mutex<ActiveJobTable>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -186,29 +421,37 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn persist_meta_best_effort(meta_path: &Path, detail: &JobDetail) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(detail) {
-        let _ = std::fs::write(meta_path, bytes);
+fn event_metadata(event: &ExecutionEvent) -> (&'static str, Option<String>, bool) {
+    match event {
+        ExecutionEvent::PlayStarted { .. } => ("play_started", None, false),
+        ExecutionEvent::TaskStarted { host, .. } => ("task_started", Some(host.clone()), false),
+        ExecutionEvent::TaskProgress { host, .. } => ("task_progress", Some(host.clone()), false),
+        ExecutionEvent::TaskFinished { host, failed, .. } => {
+            ("task_finished", Some(host.clone()), *failed)
+        }
+        ExecutionEvent::ArtifactProgress { .. } => ("artifact_progress", None, false),
+        ExecutionEvent::LogLine { level, .. } => {
+            ("log_line", None, level.eq_ignore_ascii_case("error"))
+        }
     }
 }
 
 #[derive(Debug)]
-struct JobSink {
+struct SqliteJobSink {
     job_id: String,
-    store: Arc<Mutex<JobStore>>,
+    store: Arc<SqliteStore>,
+    active: Arc<Mutex<ActiveJobTable>>,
+    seq_counter: Arc<AtomicI64>,
+    broadcaster: broadcast::Sender<LiveJobFrame>,
+    rt_handle: tokio::runtime::Handle,
 }
 
-impl EventSink for JobSink {
+impl EventSink for SqliteJobSink {
     fn emit(&self, event: ExecutionEvent) {
         let ts_ms = now_epoch_ms();
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
-        let Some(rec) = guard.jobs.get_mut(&self.job_id) else {
-            return;
-        };
-        rec.next_seq = rec.next_seq.saturating_add(1);
-        let seq = rec.next_seq;
+        let db_seq = self.seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let frame_seq = u64::try_from(db_seq).unwrap_or(1);
+
         if let ExecutionEvent::TaskFinished {
             ref host,
             changed,
@@ -216,6 +459,8 @@ impl EventSink for JobSink {
             skipped,
             ..
         } = event
+            && let Ok(mut guard) = self.active.lock()
+            && let Some(rec) = guard.jobs.get_mut(&self.job_id)
         {
             let entry = rec.detail.host_stats.entry(host.clone()).or_default();
             if failed {
@@ -228,60 +473,291 @@ impl EventSink for JobSink {
                 entry.ok = entry.ok.saturating_add(1);
             }
         }
-        let seq_ev = SequencedExecutionEvent { seq, ts_ms, event };
-        if let Ok(line) = serde_json::to_string(&seq_ev)
-            && let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&rec.jsonl_path)
-        {
-            let _ = writeln!(file, "{line}");
-        }
-        let _ = rec.broadcaster.send(LiveJobFrame::Execution(seq_ev));
+
+        let (event_kind, host, failed) = event_metadata(&event);
+        let seq_ev = SequencedExecutionEvent {
+            seq: frame_seq,
+            ts_ms,
+            event,
+        };
+        let payload_json = serde_json::to_value(&seq_ev).unwrap_or(Value::Null);
+        let _ = self.broadcaster.send(LiveJobFrame::Execution(seq_ev));
+
+        let db_record = JobEventRecord {
+            job_id: self.job_id.clone(),
+            seq: db_seq,
+            ts_ms: i64::try_from(ts_ms).unwrap_or(i64::MAX),
+            event_kind: event_kind.to_owned(),
+            host,
+            failed,
+            payload_json,
+        };
+        let store = Arc::clone(&self.store);
+        self.rt_handle.spawn(async move {
+            let _ = store.append_job_events(vec![db_record]).await;
+        });
     }
 }
 
 impl JobManager {
-    /// Initializes a [`JobManager`] backed by `<workspace>/logs/jobs`, reloading historical metadata.
+    /// Initializes a [`JobManager`] backed by `store`.
+    #[must_use]
+    pub fn with_store(store: Arc<SqliteStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            locks: Arc::new(Mutex::new(ScopeLocks::default())),
+            active: Arc::new(Mutex::new(ActiveJobTable::default())),
+        })
+    }
+
+    /// Returns the underlying [`SqliteStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
+    /// Attempts to acquire an exclusive `ClusterLock(cid)` for synchronous config or delete actions.
     ///
     /// # Errors
     ///
-    /// Returns [`RtkkError::Daemon`] if the jobs log directory cannot be created or read.
-    pub fn initialize(workspace: &Workspace) -> Result<Arc<Self>, RtkkError> {
-        let jobs_dir = workspace.logs_jobs_dir();
-        std::fs::create_dir_all(&jobs_dir).map_err(|e| {
-            RtkkError::Daemon(format!(
-                "failed to create jobs directory {}: {e}",
-                jobs_dir.display()
-            ))
-        })?;
-        let mut store = JobStore {
-            active_mutating_job: None,
-            order: Vec::new(),
-            jobs: HashMap::new(),
-        };
-        load_existing_jobs(&jobs_dir, &mut store);
-        Ok(Arc::new(Self {
-            jobs_dir,
-            store: Arc::new(Mutex::new(store)),
-        }))
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if another mutating operation holds `cid`.
+    pub fn try_acquire_cluster_lock(
+        &self,
+        cluster_id: &str,
+        holder: &str,
+    ) -> Result<ClusterLockGuard, ApiError> {
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+        guard.try_acquire_cluster(cluster_id, holder)?;
+        Ok(ClusterLockGuard {
+            locks: Arc::clone(&self.locks),
+            cluster_id: cluster_id.to_owned(),
+            holder: holder.to_owned(),
+        })
     }
 
-    /// Returns the currently running mutating `job_id`, if any.
+    /// Attempts to acquire an exclusive write lock on `<data_dir>/downloads/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if any reader or writer holds the artifacts lock.
+    pub fn try_acquire_artifacts_write(
+        &self,
+        holder: &str,
+    ) -> Result<ArtifactsLockGuard, ApiError> {
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+        guard.try_acquire_artifacts_write(holder)?;
+        Ok(ArtifactsLockGuard {
+            locks: Arc::clone(&self.locks),
+            holder: holder.to_owned(),
+            is_write: true,
+        })
+    }
+
+    /// Attempts to acquire a shared read lock on `<data_dir>/downloads/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if a writer holds the artifacts lock.
+    pub fn try_acquire_artifacts_read(&self, holder: &str) -> Result<ArtifactsLockGuard, ApiError> {
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+        guard.try_acquire_artifacts_read(holder)?;
+        Ok(ArtifactsLockGuard {
+            locks: Arc::clone(&self.locks),
+            holder: holder.to_owned(),
+            is_write: false,
+        })
+    }
+
+    /// Attempts to begin a cluster health inspection: verifies `ClusterLock(cid)` is free,
+    /// enforces single-flight `InspectRunning(cid)`, and acquires shared read access to artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if the cluster is currently mutating,
+    /// already being inspected, or global artifacts are being written.
+    pub fn try_begin_inspect(&self, cluster_id: &str) -> Result<InspectLockGuard, ApiError> {
+        let holder = format!("inspect:{cluster_id}");
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+        if let Some(active) = guard.cluster_locks.get(cluster_id) {
+            return Err(ApiError::conflict_active_job(active));
+        }
+        if guard.inspecting_clusters.contains(cluster_id) {
+            return Err(ApiError::conflict_active_job(&holder));
+        }
+        guard.try_acquire_artifacts_read(&holder)?;
+        guard.inspecting_clusters.insert(cluster_id.to_owned());
+        Ok(InspectLockGuard {
+            locks: Arc::clone(&self.locks),
+            cluster_id: cluster_id.to_owned(),
+            holder,
+        })
+    }
+
+    /// Returns `true` if `cluster_id` currently holds a mutating `ClusterLock` or active inspection.
+    #[must_use]
+    pub fn is_cluster_busy_for_monitor(&self, cluster_id: &str) -> bool {
+        self.locks.lock().is_ok_and(|g| {
+            g.cluster_locks.contains_key(cluster_id)
+                || g.inspecting_clusters.contains(cluster_id)
+                || g.artifacts_writer.is_some()
+        })
+    }
+
+    /// Returns a snapshot of `GlobalArtifactsRwLock` status.
+    #[must_use]
+    pub fn artifacts_lock_snapshot(&self) -> ArtifactsLockSnapshot {
+        self.locks.lock().map_or_else(
+            |_| ArtifactsLockSnapshot {
+                writing: false,
+                writer_holder: None,
+                active_readers: 0,
+            },
+            |g| ArtifactsLockSnapshot {
+                writing: g.artifacts_writer.is_some(),
+                writer_holder: g.artifacts_writer.clone(),
+                active_readers: g.artifacts_readers.len(),
+            },
+        )
+    }
+
+    /// Returns any currently active global or cluster mutating job ID (compatibility helper).
     #[must_use]
     pub fn active_mutating_job_id(&self) -> Option<String> {
-        self.store
-            .lock()
-            .ok()
-            .and_then(|g| g.active_mutating_job.clone())
+        self.locks.lock().ok().and_then(|g| {
+            g.artifacts_writer
+                .clone()
+                .or_else(|| g.cluster_locks.values().next().cloned())
+        })
     }
 
-    /// Spawns an asynchronous background job, atomically enforcing single-flight exclusion for
-    /// [`JobConcurrencyClass::Mutating`] jobs.
+    /// Launches a scoped asynchronous job with strict two-tier concurrency lock enforcement
+    /// and immediate `SQLite` `jobs` persistence.
     ///
     /// # Errors
     ///
-    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if another mutating job is currently active.
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if the requested lock plan conflicts,
+    /// or `500 INTERNAL_ERROR` if persisting the initial job row fails.
+    pub async fn spawn_scoped_job<F, Fut>(
+        self: &Arc<Self>,
+        spec: SpawnScopedJobSpec,
+        runner: F,
+    ) -> Result<JobSummary, ApiError>
+    where
+        F: FnOnce(Arc<JobCancelHandle>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let created_at_ms = now_epoch_ms();
+        let suffix: u32 = rand::random();
+        let job_id = format!("job_{created_at_ms}_{suffix:08x}");
+
+        {
+            let mut lock_guard = self
+                .locks
+                .lock()
+                .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+            lock_guard.try_acquire_plan(&spec.lock_plan, &job_id)?;
+        }
+
+        let db_input = CreateJobInput {
+            id: job_id.clone(),
+            scope: spec.scope,
+            cluster_id: spec.cluster_id.clone(),
+            kind: spec.kind.clone(),
+            title: spec.title.clone(),
+            concurrency_class: spec.concurrency_class.to_db(),
+            params_json: spec.params_json.clone(),
+        };
+        if let Err(err) = self.store.create_job(db_input).await {
+            if let Ok(mut lock_guard) = self.locks.lock() {
+                lock_guard.release_plan(&spec.lock_plan, &job_id);
+            }
+            return Err(ApiError::internal(format!(
+                "failed to persist job record: {err}"
+            )));
+        }
+
+        let summary = JobSummary {
+            id: job_id.clone(),
+            scope: spec.scope,
+            cluster_id: spec.cluster_id,
+            kind: spec.kind,
+            title: spec.title,
+            concurrency_class: spec.concurrency_class,
+            status: JobStatus::Running,
+            created_at_ms,
+            started_at_ms: Some(created_at_ms),
+            finished_at_ms: None,
+            error: None,
+        };
+        let detail = JobDetail {
+            summary: summary.clone(),
+            host_stats: HashMap::new(),
+        };
+        let (tx, _rx) = broadcast::channel(1024);
+        let cancel_handle = Arc::new(JobCancelHandle::default());
+        let seq_counter = Arc::new(AtomicI64::new(0));
+
+        {
+            let mut table = self
+                .active
+                .lock()
+                .map_err(|_| ApiError::internal("active jobs lock poisoned"))?;
+            table.order.push(job_id.clone());
+            table.jobs.insert(
+                job_id.clone(),
+                ActiveJobState {
+                    detail,
+                    lock_plan: spec.lock_plan,
+                    seq_counter: Arc::clone(&seq_counter),
+                    broadcaster: tx.clone(),
+                    cancel_handle: Arc::clone(&cancel_handle),
+                },
+            );
+        }
+
+        let mgr = Arc::clone(self);
+        let rt_handle = tokio::runtime::Handle::current();
+        let sink: Arc<dyn EventSink> = Arc::new(SqliteJobSink {
+            job_id: job_id.clone(),
+            store: Arc::clone(&self.store),
+            active: Arc::clone(&self.active),
+            seq_counter,
+            broadcaster: tx,
+            rt_handle,
+        });
+
+        tokio::spawn(async move {
+            let cancel_for_select = Arc::clone(&cancel_handle);
+            let outcome = with_event_sink(sink, async move {
+                tokio::select! {
+                    res = runner(Arc::clone(&cancel_for_select)) => Some(res),
+                    () = cancel_for_select.cancelled() => None,
+                }
+            })
+            .await;
+            mgr.complete_job_async(&job_id, outcome).await;
+        });
+
+        Ok(summary)
+    }
+
+    /// Compatibility wrapper preserving single-workspace `spawn_job` semantics for legacy callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`) if another global mutating job is active.
     pub fn spawn_job<F, Fut>(
         self: &Arc<Self>,
         kind: impl Into<String>,
@@ -296,13 +772,28 @@ impl JobManager {
         let created_at_ms = now_epoch_ms();
         let suffix: u32 = rand::random();
         let job_id = format!("job_{created_at_ms}_{suffix:08x}");
-        let jsonl_path = self.jobs_dir.join(format!("{job_id}.jsonl"));
-        let meta_path = self.jobs_dir.join(format!("{job_id}.meta.json"));
+        let lock_plan = if concurrency_class == JobConcurrencyClass::Mutating {
+            JobLockPlan::GlobalArtifactsExclusive
+        } else {
+            JobLockPlan::None
+        };
 
+        {
+            let mut lock_guard = self
+                .locks
+                .lock()
+                .map_err(|_| ApiError::internal("scope lock poisoned"))?;
+            lock_guard.try_acquire_plan(&lock_plan, &job_id)?;
+        }
+
+        let kind_str = kind.into();
+        let title_str = title.into();
         let summary = JobSummary {
             id: job_id.clone(),
-            kind: kind.into(),
-            title: title.into(),
+            scope: JobScope::Global,
+            cluster_id: None,
+            kind: kind_str.clone(),
+            title: title_str.clone(),
             concurrency_class,
             status: JobStatus::Running,
             created_at_ms,
@@ -316,42 +807,48 @@ impl JobManager {
         };
         let (tx, _rx) = broadcast::channel(1024);
         let cancel_handle = Arc::new(JobCancelHandle::default());
+        let seq_counter = Arc::new(AtomicI64::new(0));
 
         {
-            let mut guard = self
-                .store
+            let mut table = self
+                .active
                 .lock()
-                .map_err(|_| ApiError::internal("job store lock poisoned"))?;
-            if concurrency_class == JobConcurrencyClass::Mutating
-                && let Some(ref active_id) = guard.active_mutating_job
-            {
-                return Err(ApiError::conflict_active_job(active_id));
-            }
-            let _ = std::fs::File::create(&jsonl_path);
-            persist_meta_best_effort(&meta_path, &detail);
-            if concurrency_class == JobConcurrencyClass::Mutating {
-                guard.active_mutating_job = Some(job_id.clone());
-            }
-            guard.order.push(job_id.clone());
-            guard.jobs.insert(
+                .map_err(|_| ApiError::internal("active jobs lock poisoned"))?;
+            table.order.push(job_id.clone());
+            table.jobs.insert(
                 job_id.clone(),
-                JobRecord {
+                ActiveJobState {
                     detail,
-                    next_seq: 0,
-                    jsonl_path,
-                    meta_path,
-                    broadcaster: tx,
+                    lock_plan,
+                    seq_counter: Arc::clone(&seq_counter),
+                    broadcaster: tx.clone(),
                     cancel_handle: Arc::clone(&cancel_handle),
                 },
             );
         }
 
         let mgr = Arc::clone(self);
-        let sink: Arc<dyn EventSink> = Arc::new(JobSink {
+        let rt_handle = tokio::runtime::Handle::current();
+        let sink: Arc<dyn EventSink> = Arc::new(SqliteJobSink {
             job_id: job_id.clone(),
             store: Arc::clone(&self.store),
+            active: Arc::clone(&self.active),
+            seq_counter,
+            broadcaster: tx,
+            rt_handle,
         });
+        let db_input = CreateJobInput {
+            id: job_id.clone(),
+            scope: JobScope::Global,
+            cluster_id: None,
+            kind: kind_str,
+            title: title_str,
+            concurrency_class: concurrency_class.to_db(),
+            params_json: serde_json::json!({}),
+        };
+
         tokio::spawn(async move {
+            let _ = mgr.store.create_job(db_input).await;
             let cancel_for_select = Arc::clone(&cancel_handle);
             let outcome = with_event_sink(sink, async move {
                 tokio::select! {
@@ -360,26 +857,14 @@ impl JobManager {
                 }
             })
             .await;
-            mgr.complete_job(&job_id, outcome);
+            mgr.complete_job_async(&job_id, outcome).await;
         });
 
         Ok(summary)
     }
 
-    fn complete_job(&self, job_id: &str, outcome: Option<Result<(), String>>) {
+    async fn complete_job_async(&self, job_id: &str, outcome: Option<Result<(), String>>) {
         let finished_ms = now_epoch_ms();
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
-        if guard.active_mutating_job.as_deref() == Some(job_id) {
-            guard.active_mutating_job = None;
-        }
-        let Some(rec) = guard.jobs.get_mut(job_id) else {
-            return;
-        };
-        if rec.detail.summary.status.is_terminal() {
-            return;
-        }
         let (final_status, err_msg) = match outcome {
             None => (
                 JobStatus::Cancelled,
@@ -388,13 +873,48 @@ impl JobManager {
             Some(Ok(())) => (JobStatus::Succeeded, None),
             Some(Err(e)) => (JobStatus::Failed, Some(e)),
         };
-        rec.detail.summary.status = final_status;
-        rec.detail.summary.finished_at_ms = Some(finished_ms);
-        rec.detail.summary.error.clone_from(&err_msg);
-        rec.next_seq = rec.next_seq.saturating_add(1);
-        let state_seq = rec.next_seq;
-        persist_meta_best_effort(&rec.meta_path, &rec.detail);
-        let _ = rec.broadcaster.send(LiveJobFrame::State {
+
+        let transition = {
+            let Ok(mut table) = self.active.lock() else {
+                return;
+            };
+            let Some(rec) = table.jobs.get_mut(job_id) else {
+                return;
+            };
+            if rec.detail.summary.status.is_terminal() {
+                return;
+            }
+            rec.detail.summary.status = final_status;
+            rec.detail.summary.finished_at_ms = Some(finished_ms);
+            rec.detail.summary.error.clone_from(&err_msg);
+            let state_seq =
+                u64::try_from(rec.seq_counter.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(1);
+            let host_stats = serde_json::to_value(&rec.detail.host_stats).unwrap_or(Value::Null);
+            let plan = rec.lock_plan.clone();
+            let broadcaster = rec.broadcaster.clone();
+            Some((state_seq, host_stats, plan, broadcaster))
+        };
+
+        let Some((state_seq, host_stats, plan, broadcaster)) = transition else {
+            return;
+        };
+
+        let _ = self.store.flush_job_events().await;
+        let _ = self
+            .store
+            .finish_job(FinishJobInput {
+                id: job_id.to_owned(),
+                status: final_status.to_db(),
+                host_stats_json: host_stats,
+                error: err_msg.clone(),
+            })
+            .await;
+
+        if let Ok(mut locks) = self.locks.lock() {
+            locks.release_plan(&plan, job_id);
+        }
+
+        let _ = broadcaster.send(LiveJobFrame::State {
             seq: state_seq,
             ts_ms: finished_ms,
             status: final_status,
@@ -402,7 +922,7 @@ impl JobManager {
         });
     }
 
-    /// Lists jobs in reverse chronological order with optional cursor pagination.
+    /// Lists jobs in reverse chronological order with optional cursor pagination (compat sync view).
     #[must_use]
     pub fn list_jobs(
         &self,
@@ -410,7 +930,7 @@ impl JobManager {
         cursor: Option<&str>,
     ) -> (Vec<JobSummary>, Option<String>) {
         let cap = limit.clamp(1, 100);
-        let Ok(guard) = self.store.lock() else {
+        let Ok(guard) = self.active.lock() else {
             return (Vec::new(), None);
         };
         let mut iter = guard.order.iter().rev();
@@ -438,11 +958,56 @@ impl JobManager {
         (items, next_cursor)
     }
 
-    /// Retrieves detailed metadata for a single job.
+    /// Queries persisted jobs directly from `SQLite` with optional scope/cluster/status filtering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] on storage query failure.
+    pub async fn list_jobs_persisted(
+        &self,
+        scope: Option<JobScope>,
+        cluster_id: Option<String>,
+        status: Option<JobStatus>,
+        limit: usize,
+        before_created_ms: Option<i64>,
+    ) -> Result<Vec<JobSummary>, ApiError> {
+        let rows = self
+            .store
+            .list_jobs(crate::db::models::JobListFilter {
+                scope,
+                cluster_id,
+                status: status.map(JobStatus::to_db),
+                limit: limit.clamp(1, 200),
+                before_created_ms,
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to list jobs: {e}")))?;
+        Ok(rows.into_iter().map(job_summary_from_db).collect())
+    }
+
+    /// Retrieves detailed metadata for a single job from active memory or `SQLite`.
     #[must_use]
     pub fn get_job(&self, job_id: &str) -> Option<JobDetail> {
-        let guard = self.store.lock().ok()?;
+        let guard = self.active.lock().ok()?;
         guard.jobs.get(job_id).map(|r| r.detail.clone())
+    }
+
+    /// Retrieves detailed metadata for a single job from active memory, falling back to `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::not_found`] if the job does not exist in memory or `SQLite`.
+    pub async fn get_job_async(&self, job_id: &str) -> Result<JobDetail, ApiError> {
+        if let Some(live) = self.get_job(job_id) {
+            return Ok(live);
+        }
+        let db_rec = self
+            .store
+            .get_job(job_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to load job: {e}")))?
+            .ok_or_else(|| ApiError::not_found(format!("Job '{job_id}' not found")))?;
+        Ok(job_detail_from_db(db_rec))
     }
 
     /// Requests cooperative cancellation of a job.
@@ -450,60 +1015,82 @@ impl JobManager {
     /// # Errors
     ///
     /// Returns [`ApiError::not_found`] if `job_id` does not exist.
-    pub fn cancel_job(&self, job_id: &str) -> Result<JobStatus, ApiError> {
-        let (handle, already_terminal, current_status) = {
+    pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatus, ApiError> {
+        let maybe_live = {
             let guard = self
-                .store
+                .active
                 .lock()
-                .map_err(|_| ApiError::internal("job store lock poisoned"))?;
-            let rec = guard
-                .jobs
-                .get(job_id)
-                .ok_or_else(|| ApiError::not_found(format!("job '{job_id}' not found")))?;
-            (
-                Arc::clone(&rec.cancel_handle),
-                rec.detail.summary.status.is_terminal(),
-                rec.detail.summary.status,
-            )
+                .map_err(|_| ApiError::internal("active jobs lock poisoned"))?;
+            guard.jobs.get(job_id).map(|rec| {
+                (
+                    Arc::clone(&rec.cancel_handle),
+                    rec.detail.summary.status.is_terminal(),
+                    rec.detail.summary.status,
+                )
+            })
         };
-        if already_terminal {
-            return Ok(current_status);
+
+        if let Some((handle, already_terminal, current_status)) = maybe_live {
+            if already_terminal {
+                return Ok(current_status);
+            }
+            handle.cancel();
+            self.complete_job_async(job_id, None).await;
+            return Ok(JobStatus::Cancelled);
         }
-        handle.cancel();
-        self.complete_job(job_id, None);
-        Ok(JobStatus::Cancelled)
+
+        let db_rec = self
+            .store
+            .get_job(job_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to query job: {e}")))?
+            .ok_or_else(|| ApiError::not_found(format!("job '{job_id}' not found")))?;
+        Ok(JobStatus::from_db(db_rec.status))
     }
 
-    /// Subscribes to a job's live broadcast channel and returns `(detail, jsonl_path, receiver)`.
-    ///
-    /// Subscribing inside the job store lock guarantees zero lost frames between JSONL disk replay
-    /// and live channel tailing.
+    /// Subscribes to a job's live broadcast channel (or returns a closed channel for historical DB jobs).
     ///
     /// # Errors
     ///
     /// Returns [`ApiError::not_found`] if `job_id` does not exist.
-    pub fn subscribe_job(
+    pub async fn subscribe_job(
         &self,
         job_id: &str,
-    ) -> Result<(JobDetail, PathBuf, broadcast::Receiver<LiveJobFrame>), ApiError> {
-        let guard = self
+    ) -> Result<
+        (
+            JobDetail,
+            Arc<SqliteStore>,
+            broadcast::Receiver<LiveJobFrame>,
+        ),
+        ApiError,
+    > {
+        let live_entry = {
+            let guard = self
+                .active
+                .lock()
+                .map_err(|_| ApiError::internal("active jobs lock poisoned"))?;
+            guard
+                .jobs
+                .get(job_id)
+                .map(|rec| (rec.detail.clone(), rec.broadcaster.subscribe()))
+        };
+        if let Some((detail, rx)) = live_entry {
+            return Ok((detail, Arc::clone(&self.store), rx));
+        }
+
+        let db_rec = self
             .store
-            .lock()
-            .map_err(|_| ApiError::internal("job store lock poisoned"))?;
-        let rec = guard
-            .jobs
-            .get(job_id)
+            .get_job(job_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to query job: {e}")))?
             .ok_or_else(|| ApiError::not_found(format!("job '{job_id}' not found")))?;
-        Ok((
-            rec.detail.clone(),
-            rec.jsonl_path.clone(),
-            rec.broadcaster.subscribe(),
-        ))
+        let (_, rx) = broadcast::channel(1);
+        Ok((job_detail_from_db(db_rec), Arc::clone(&self.store), rx))
     }
 
     /// Cancels any active running jobs on graceful Daemon shutdown.
     pub fn cancel_all_running(&self) {
-        let handles: Vec<Arc<JobCancelHandle>> = self.store.lock().map_or_default(|g| {
+        let handles: Vec<Arc<JobCancelHandle>> = self.active.lock().map_or_default(|g| {
             g.jobs
                 .values()
                 .filter(|r| !r.detail.summary.status.is_terminal())
@@ -516,50 +1103,27 @@ impl JobManager {
     }
 }
 
-fn load_existing_jobs(jobs_dir: &Path, store: &mut JobStore) {
-    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
-        return;
-    };
-    let mut loaded: Vec<JobDetail> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".meta.json"))
-        {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(mut detail) = serde_json::from_slice::<JobDetail>(&raw) else {
-            continue;
-        };
-        if !detail.summary.status.is_terminal() {
-            detail.summary.status = JobStatus::Failed;
-            detail.summary.error = Some("Interrupted by daemon restart".to_string());
-            persist_meta_best_effort(&path, &detail);
-        }
-        loaded.push(detail);
+fn job_summary_from_db(rec: DbJobRecord) -> JobSummary {
+    JobSummary {
+        id: rec.id,
+        scope: rec.scope,
+        cluster_id: rec.cluster_id,
+        kind: rec.kind,
+        title: rec.title,
+        concurrency_class: JobConcurrencyClass::from_db(rec.concurrency_class),
+        status: JobStatus::from_db(rec.status),
+        created_at_ms: u64::try_from(rec.created_at_ms).unwrap_or(0),
+        started_at_ms: Some(u64::try_from(rec.started_at_ms).unwrap_or(0)),
+        finished_at_ms: rec.finished_at_ms.and_then(|v| u64::try_from(v).ok()),
+        error: rec.error,
     }
-    loaded.sort_by_key(|d| d.summary.created_at_ms);
-    for detail in loaded {
-        let id = detail.summary.id.clone();
-        let jsonl_path = jobs_dir.join(format!("{id}.jsonl"));
-        let meta_path = jobs_dir.join(format!("{id}.meta.json"));
-        let (tx, _) = broadcast::channel(16);
-        store.order.push(id.clone());
-        store.jobs.insert(
-            id,
-            JobRecord {
-                detail,
-                next_seq: 0,
-                jsonl_path,
-                meta_path,
-                broadcaster: tx,
-                cancel_handle: Arc::new(JobCancelHandle::default()),
-            },
-        );
+}
+
+fn job_detail_from_db(rec: DbJobRecord) -> JobDetail {
+    let host_stats: HashMap<String, HostJobStats> =
+        serde_json::from_value(rec.host_stats_json.clone()).unwrap_or_default();
+    JobDetail {
+        summary: job_summary_from_db(rec),
+        host_stats,
     }
 }

@@ -455,6 +455,41 @@ impl LocalConnector {
         Ok(())
     }
 
+    /// Reads file `src` directly into memory up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectorError`] if reading fails or `src` exceeds `max_bytes`.
+    pub async fn fetch_bytes_bounded(
+        &self,
+        src: &Path,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConnectorError> {
+        if self.active_escalation().is_some() {
+            let src_q = shell_single_quote(&src.to_string_lossy());
+            let res = self.execute_shell(&format!("cat -- {src_q}")).await?;
+            if res.exit_code != 0 {
+                return Err(ConnectorError::IOError(format!(
+                    "privileged read {} failed (rc={}): {}",
+                    src.display(),
+                    res.exit_code,
+                    String::from_utf8_lossy(&res.stderr)
+                )));
+            }
+            if res.stdout.len() > max_bytes {
+                return Err(ConnectorError::IOError(format!(
+                    "file {} exceeds maximum allowed fetch size ({max_bytes} bytes)",
+                    src.display()
+                )));
+            }
+            return Ok(res.stdout);
+        }
+        let mut file = tokio::fs::File::open(src)
+            .await
+            .map_err(|e| ConnectorError::IOError(format!("open {}: {e}", src.display())))?;
+        read_stream_bounded(&mut file, max_bytes, "fetch_bytes").await
+    }
+
     /// Copies local file `local_path` to `dest` with permissions `mode`.
     ///
     /// # Errors

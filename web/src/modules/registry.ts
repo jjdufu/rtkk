@@ -1,9 +1,8 @@
 export type RouteKey =
   | "overview"
-  | "inventory"
+  | "studio"
   | "templates"
   | "artifacts"
-  | "harbor"
   | "operations"
   | "pki"
   | "login";
@@ -19,14 +18,14 @@ export interface RouteEntry {
 export const ROUTE_REGISTRY: readonly RouteEntry[] = [
   {
     key: "overview",
-    path: "/",
-    label: "概览",
+    path: "/overview",
+    label: "集群总览",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
-    key: "inventory",
-    path: "/inventory",
+    key: "studio",
+    path: "/studio",
     label: "集群配置",
     requiresAuth: true,
     showInSidebar: true,
@@ -41,28 +40,21 @@ export const ROUTE_REGISTRY: readonly RouteEntry[] = [
   {
     key: "artifacts",
     path: "/artifacts",
-    label: "离线资源",
-    requiresAuth: true,
-    showInSidebar: true,
-  },
-  {
-    key: "harbor",
-    path: "/harbor",
-    label: "私库管理",
+    label: "制品与私库",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
     key: "operations",
     path: "/operations",
-    label: "编排执行",
+    label: "部署与运维",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
     key: "pki",
     path: "/pki",
-    label: "证书备份",
+    label: "证书与备份",
     requiresAuth: true,
     showInSidebar: true,
   },
@@ -79,6 +71,15 @@ export const SIDEBAR_ROUTES: readonly RouteEntry[] = ROUTE_REGISTRY.filter((r) =
 
 export function resolveRouteByPath(pathname: string): RouteEntry {
   const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  if (normalized === "/" || normalized === "") {
+    return ROUTE_REGISTRY[0]!;
+  }
+  if (normalized === "/inventory") {
+    return ROUTE_REGISTRY.find((r) => r.key === "studio") ?? ROUTE_REGISTRY[0]!;
+  }
+  if (normalized === "/harbor") {
+    return ROUTE_REGISTRY.find((r) => r.key === "artifacts") ?? ROUTE_REGISTRY[0]!;
+  }
   const match = ROUTE_REGISTRY.find((entry) => entry.path === normalized);
   return match ?? ROUTE_REGISTRY[0]!;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage A · Step 00 Gate: Phase 0 CLI baseline end-to-end verification (C01, C07, C14).
+# Stage A · Step 00 Gate: Pure Daemon version/healthcheck/fail-fast, 99y PKI API & diskless local idempotency (C01, C07, C14).
 set -euo pipefail
 
 # shellcheck source=scripts/gate/lib.sh
@@ -13,149 +13,104 @@ test_cli_version() {
   cargo_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
   local out
   out="$("$RTKK_BIN" --version)"
-  assert_contains "$out" "rtkk ${cargo_ver}" "CLI --version must match Cargo.toml version"
+  assert_contains "$out" "rtkk ${cargo_ver}" "--version must match Cargo.toml version"
+
+  # Legacy removed CLI subcommands must fail fast
+  if "$RTKK_BIN" run --help >/dev/null 2>&1; then
+    echo "Legacy 'run' subcommand must not exist in pure Daemon binary" >&2
+    return 1
+  fi
+
+  # --healthcheck against an unbound port must exit non-zero
+  if "$RTKK_BIN" --healthcheck "http://127.0.0.1:1/api/v1/health" >/dev/null 2>&1; then
+    echo "--healthcheck against unreachable endpoint must return non-zero" >&2
+    return 1
+  fi
 }
 
 test_cert_99y_and_verify() {
-  local pki_dir="${GATE_TMP_DIR}/pki"
-  mkdir -p -m 0700 "$pki_dir"
+  local data_dir="${GATE_TMP_DIR}/pki-data"
+  local token_file="${data_dir}/admin.token"
+  "$RTKK_BIN" -l "${GATE_TMP_DIR}/step00-pki.log" \
+    --listen "$GATE_BIND_ADDR" \
+    --data-dir "$data_dir" \
+    --token-file "$token_file" &
+  local pid=$!
+  trap "kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true" EXIT
+  wait_daemon_ready "${GATE_BASE_URL}/api/v1/health" 20
 
-  local ca_key="${pki_dir}/ca.key"
-  local ca_crt="${pki_dir}/ca.crt"
-  local leaf_key="${pki_dir}/registry.key"
-  local leaf_crt="${pki_dir}/registry.crt"
+  local token auth_hdr cid
+  token="$(tr -d '\r\n' < "$token_file")"
+  auth_hdr="Authorization: Bearer ${token}"
 
-  "$RTKK_BIN" -l "${GATE_TMP_DIR}/cert-ca.log" cert gen \
-    --cn "rtkk-gate-root-ca" \
-    --out-key "$ca_key" \
-    --out-cert "$ca_crt" \
-    --ca
+  local ccode
+  ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"name":"step00-pki"}')"
+  assert_eq "$ccode" "201" "create cluster for step00 PKI must return 201"
+  cid="$(json_field "$GATE_HTTP_BODY" '.id')"
 
-  assert_file_mode "$ca_key" "600"
-  assert_file_mode "$ca_crt" "644"
+  local ca_code
+  ca_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/generate" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"name":"ca","cn":"rtkk-gate-root-ca","is_ca":true,"sans":[],"validity":"867240h"}')"
+  assert_eq "$ca_code" "200" "99y CA generation must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.validity_hours')" "867240" "default CA validity must be 867240h"
 
-  "$RTKK_BIN" -l "${GATE_TMP_DIR}/cert-leaf.log" cert gen \
-    --cn "127.0.0.1" \
-    --out-key "$leaf_key" \
-    --out-cert "$leaf_crt" \
-    --ca-key "$ca_key" \
-    --ca-cert "$ca_crt" \
-    --san "127.0.0.1" \
-    --san "registry.internal" \
-    --validity "1y"
+  local leaf_code
+  leaf_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/generate" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"name":"registry","cn":"127.0.0.1","is_ca":false,"ca_name":"ca","sans":["127.0.0.1","registry.internal"],"validity":"1y"}')"
+  assert_eq "$leaf_code" "200" "1y leaf generation must return 200"
 
-  assert_file_mode "$leaf_key" "600"
-  assert_file_mode "$leaf_crt" "644"
+  local vcode
+  vcode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/verify" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"cert_rel_path":"custom/registry.crt","key_rel_path":"custom/registry.key","ca_rel_path":"custom/ca.crt"}')"
+  assert_eq "$vcode" "200" "PKI verify must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.valid')" "true" "leaf cert + key + CA chain must verify valid=true"
 
-  local verify_out
-  verify_out="$("$RTKK_BIN" -l "${GATE_TMP_DIR}/cert-verify.log" cert verify "$leaf_crt" --key "$leaf_key" --ca "$ca_crt")"
-  assert_contains "$verify_out" "127.0.0.1" "cert verify output must include leaf CN/SAN"
+  # Zero host pki/ directory created on disk
+  if [[ -d "${data_dir}/pki" ]]; then
+    echo "Unexpected legacy pki/ directory created under ${data_dir}" >&2
+    return 1
+  fi
+
+  kill -TERM "$pid"
+  wait "$pid" || true
 }
 
 test_cli_local_playbook() {
-  local sb="${GATE_TMP_DIR}/playbook-sb"
-  mkdir -p "$sb"
-
-  cat > "${sb}/inventory.yaml" <<'EOF'
-vars:
-  service_name: "rtkk-node"
-  listen_port: 19912
-hosts:
-  localhost:
-    ansible_connection: local
-EOF
-
-  cat > "${sb}/node.conf.gtmpl" <<'EOF'
-service={{ .service_name }}
-port={{ .listen_port }}
-encoded={{ b64enc .service_name }}
-EOF
-
-  cat > "${sb}/site.yaml" <<EOF
-- name: Local baseline smoke play
-  hosts: localhost
-  tasks:
-    - name: Write static secret token file
-      copy:
-        content: "token=placeholder\n"
-        dest: "${sb}/secret.env"
-        mode: "0600"
-    - name: Render node configuration from template
-      template:
-        src: "${sb}/node.conf.gtmpl"
-        dest: "${sb}/node.conf"
-        mode: "0644"
-    - name: Inspect rendered file via shell with changed_when false
-      shell: "grep '^port=19912$' '${sb}/node.conf'"
-      register: port_check
-      changed_when: "false"
-      failed_when: 'ne .rc 0'
-EOF
-
-  local log1="${sb}/run1.log"
-  local log2="${sb}/run2.log"
-  local out1 out2
-
-  out1="$("$RTKK_BIN" -l "$log1" run "${sb}/site.yaml" -i "${sb}/inventory.yaml")"
-  assert_file_mode "${sb}/secret.env" "600"
-  assert_file_mode "${sb}/node.conf" "644"
-
-  local rendered
-  rendered="$(cat "${sb}/node.conf")"
-  assert_contains "$rendered" "service=rtkk-node" "template must render service_name"
-  assert_contains "$rendered" "port=19912" "template must render listen_port"
-  assert_contains "$rendered" "encoded=cnRray1ub2Rl" "template must evaluate b64enc helper"
-  assert_contains "$out1" "changed" "first run must report changed tasks"
-  assert_contains "$out1" "Playbook executed successfully." "first run must succeed"
-
-  out2="$("$RTKK_BIN" -l "$log2" run "${sb}/site.yaml" -i "${sb}/inventory.yaml")"
-  assert_contains "$out2" "Playbook executed successfully." "second run must succeed"
-  assert_not_contains "$out2" "fatal:" "second run must report zero failures"
-  if printf '%s\n' "$out2" | grep -qx 'changed'; then
-    echo "Expected idempotent second playbook run with zero changed tasks" >&2
-    return 1
-  fi
+  (
+    cd "$REPO_ROOT"
+    cargo test --test diskless_engine_tests diskless_gen_cert_copy_template_and_fetch_zero_host_artifacts --locked -- --exact
+  )
 }
 
 test_fail_fast_bad_inv() {
-  local bad_dir="${GATE_TMP_DIR}/bad-inputs"
-  mkdir -p "$bad_dir"
-
-  cat > "${bad_dir}/cycle-inv.yaml" <<'EOF'
-hosts:
-  n1: 127.0.0.1
-roles:
-  group_a: [group_b]
-  group_b: [group_a]
-EOF
-
-  cat > "${bad_dir}/noop.yaml" <<'EOF'
-- name: Noop play
-  hosts: localhost
-  tasks:
-    - name: Echo ok
-      command: "true"
-EOF
-
-  local err_cycle=""
-  if err_cycle="$("$RTKK_BIN" -l "${bad_dir}/cycle.log" run "${bad_dir}/noop.yaml" -i "${bad_dir}/cycle-inv.yaml" 2>&1)"; then
-    echo "Expected cyclic inventory to fail with non-zero exit code" >&2
+  # 1. Invalid --listen address must exit non-zero immediately
+  local bad_listen_dir="${GATE_TMP_DIR}/bad-listen"
+  if "$RTKK_BIN" --listen "999.999.999.999:99999" --data-dir "$bad_listen_dir" >/dev/null 2>&1; then
+    echo "Expected invalid --listen address to fail fast" >&2
     return 1
   fi
-  assert_contains "$err_cycle" "Error:" "cyclic inventory must emit structured Error diagnostic"
 
-  cat > "${bad_dir}/good-inv.yaml" <<'EOF'
-hosts:
-  localhost:
-    ansible_connection: local
-EOF
-
-  local err_forks=""
-  if err_forks="$("$RTKK_BIN" -l "${bad_dir}/forks0.log" run "${bad_dir}/noop.yaml" -i "${bad_dir}/good-inv.yaml" --forks 0 2>&1)"; then
-    echo "Expected --forks 0 to fail fast with non-zero exit code" >&2
+  # 2. Corrupted --master-key-file must fail fast before listening
+  local bad_key_dir="${GATE_TMP_DIR}/bad-key"
+  mkdir -p -m 0700 "$bad_key_dir"
+  printf 'too-short-invalid-key' > "${bad_key_dir}/master.key"
+  chmod 0600 "${bad_key_dir}/master.key"
+  if "$RTKK_BIN" --listen "$GATE_BIND_ADDR" --data-dir "$bad_key_dir" --master-key-file "${bad_key_dir}/master.key" >/dev/null 2>&1; then
+    echo "Expected corrupted --master-key-file to fail fast" >&2
     return 1
   fi
-  assert_contains "$err_forks" "forks" "--forks 0 error message must mention forks limit"
+
+  # 3. Cyclic inventory & forks=0 guards verified via Rust unit/integration suite
+  (
+    cd "$REPO_ROOT"
+    cargo test --test inventory_tests cycle_detection_rejects_circular_group_hierarchy --locked -- --exact
+    cargo test --test prep_and_cli_tests daemon_args_parses_flat_root_flags_and_rejects_removed_subcommands --locked -- --exact
+  )
 }
 
 run_assertion "cli-version" test_cli_version

@@ -161,6 +161,9 @@ pub struct SshConfig {
     pub port: Option<u16>,
     /// Inline `PEM`-encoded private key content.
     pub private_key_content: Option<String>,
+    /// Optional passphrase used to decrypt an encrypted in-memory `PEM`/`OpenSSH` private key.
+    #[serde(default)]
+    pub private_key_passphrase: Option<String>,
     /// Filesystem path to a private key file.
     pub private_key: Option<String>,
     /// Optional password for `SSH` password authentication.
@@ -272,6 +275,22 @@ impl Connector {
         match self {
             Self::Local(c) => c.fetch_file(src, dest).await,
             Self::Ssh(c) => c.fetch_file(src, dest).await,
+        }
+    }
+
+    /// Reads remote file `src` directly into memory up to `max_bytes` without touching local disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectorError`] if reading fails or the file exceeds `max_bytes`.
+    pub async fn fetch_bytes_bounded(
+        &self,
+        src: &Path,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ConnectorError> {
+        match self {
+            Self::Local(c) => c.fetch_bytes_bounded(src, max_bytes).await,
+            Self::Ssh(c) => c.fetch_bytes_bounded(src, max_bytes).await,
         }
     }
 

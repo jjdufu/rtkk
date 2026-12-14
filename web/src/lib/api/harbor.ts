@@ -111,66 +111,79 @@ export interface HarborMirrorImportPayload {
   append_extra_images?: boolean;
 }
 
-export function fetchHarborProjects(): Promise<HarborProjectsResponse> {
-  return apiRequest<HarborProjectsResponse>("/api/v1/harbor/projects");
+function harborBase(cid: string): string {
+  return `/api/v1/clusters/${encodeURIComponent(cid)}/harbor`;
+}
+
+export function fetchHarborProjects(
+  cid: string,
+  signal?: AbortSignal,
+): Promise<HarborProjectsResponse> {
+  return apiRequest<HarborProjectsResponse>(`${harborBase(cid)}/projects`, { signal });
 }
 
 export function syncHarborProjects(
+  cid: string,
   projects: string[] = [],
   strict = false,
 ): Promise<HarborProjectsSyncOutcome> {
-  return apiRequest<HarborProjectsSyncOutcome>("/api/v1/harbor/projects/sync", {
+  return apiRequest<HarborProjectsSyncOutcome>(`${harborBase(cid)}/projects/sync`, {
     method: "POST",
     body: { projects, strict },
   });
 }
 
 export function fetchHarborRepositories(
+  cid: string,
   project: string,
   query = "",
 ): Promise<HarborRepositoriesResponse> {
   const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
   return apiRequest<HarborRepositoriesResponse>(
-    `/api/v1/harbor/projects/${encodeURIComponent(project)}/repositories${qs}`,
+    `${harborBase(cid)}/projects/${encodeURIComponent(project)}/repositories${qs}`,
   );
 }
 
 export function fetchHarborArtifacts(
+  cid: string,
   project: string,
   repository: string,
 ): Promise<HarborArtifactsResponse> {
   const qs = `?repository=${encodeURIComponent(repository)}`;
   return apiRequest<HarborArtifactsResponse>(
-    `/api/v1/harbor/projects/${encodeURIComponent(project)}/artifacts${qs}`,
+    `${harborBase(cid)}/projects/${encodeURIComponent(project)}/artifacts${qs}`,
   );
 }
 
 export function deleteHarborArtifact(
+  cid: string,
   project: string,
   repository: string,
   reference: string,
 ): Promise<{ deleted: boolean }> {
   const qs = `?repository=${encodeURIComponent(repository)}&reference=${encodeURIComponent(reference)}`;
   return apiRequest<{ deleted: boolean }>(
-    `/api/v1/harbor/projects/${encodeURIComponent(project)}/artifacts${qs}`,
+    `${harborBase(cid)}/projects/${encodeURIComponent(project)}/artifacts${qs}`,
     { method: "DELETE" },
   );
 }
 
 export function planHarborMirror(
+  cid: string,
   images: string[],
   checkRemote = true,
 ): Promise<HarborMirrorPlanResponse> {
-  return apiRequest<HarborMirrorPlanResponse>("/api/v1/harbor/mirror/plan", {
+  return apiRequest<HarborMirrorPlanResponse>(`${harborBase(cid)}/mirror/plan`, {
     method: "POST",
     body: { images, check_remote: checkRemote },
   });
 }
 
 export function startHarborMirrorImport(
+  cid: string,
   payload: HarborMirrorImportPayload,
 ): Promise<HarborSpawnedJob> {
-  return apiRequest<HarborSpawnedJob>("/api/v1/harbor/mirror/import", {
+  return apiRequest<HarborSpawnedJob>(`${harborBase(cid)}/mirror/import`, {
     method: "POST",
     body: payload,
   });

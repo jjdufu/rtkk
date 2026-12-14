@@ -98,7 +98,7 @@ run_containerless_step07_checks() {
   e2e_tmp="$(mktemp -d)"
   e2e_work="${e2e_tmp}/work"
   mkdir -p "$e2e_work"
-  token_file="${e2e_work}/.rtkk-daemon/admin.token"
+  token_file="${e2e_work}/admin.token"
   daemon_pid=""
 
   cleanup_e2e() {
@@ -109,9 +109,9 @@ run_containerless_step07_checks() {
     rm -rf "$e2e_tmp"
   }
 
-  ./target/debug/rtkk -l "${e2e_tmp}/daemon-e2e.log" serve \
+  ./target/debug/rtkk -l "${e2e_tmp}/daemon-e2e.log" \
     --listen "127.0.0.1:19912" \
-    --work-dir "$e2e_work" \
+    --data-dir "$e2e_work" \
     --token-file "$token_file" &
   daemon_pid=$!
   trap cleanup_e2e EXIT INT TERM
@@ -164,8 +164,8 @@ case "$MODE" in
     if [ -n "${RTKK_ACTIVE_GATES:-}" ] || (command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1); then
       bash scripts/gate/all.sh
     else
-      echo "note: Docker daemon unavailable inside Debian 13 container; running step00..step06 + offline Playwright E2E"
-      RTKK_ACTIVE_GATES="step00 step01 step02 step03 step04 step05 step06" bash scripts/gate/all.sh
+      echo "note: Docker daemon unavailable inside Debian 13 container; running step00..step06,step08,step09 + offline Playwright E2E"
+      RTKK_ACTIVE_GATES="step00 step01 step02 step03 step04 step05 step06 step08 step09" bash scripts/gate/all.sh
       run_containerless_step07_checks
     fi
     ;;

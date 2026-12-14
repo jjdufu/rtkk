@@ -2,7 +2,7 @@
   hosts: localhost
   tasks:
     - name: Create local download directories
-      command: "mkdir -p ./downloads/bin ./downloads/tar ./downloads/images ./logs"
+      command: "mkdir -p ./downloads/bin ./downloads/tar ./downloads/images"
       tags: ["download"]
     - name: Download kubeadm binary
       http_get_file:
@@ -52,8 +52,21 @@
         dest: "./downloads/tar/helm.tar.gz"
         mode: "0644"
       tags: ["download", "archives"]
-    - name: Extract Helm binary
-      shell: 'tar -zxvf ./downloads/tar/helm.tar.gz --strip-components=1 -C ./downloads/bin linux-{{ default "amd64" .download_arch }}/helm && chmod 0755 ./downloads/bin/kubeadm ./downloads/bin/kubelet ./downloads/bin/kubectl ./downloads/bin/runc ./downloads/bin/helm'
+    - name: Extract Helm binary atomically
+      shell: |
+        arch='{{ default "amd64" .download_arch }}'
+        staging="./downloads/bin/.staging-helm-$$"
+        rm -rf "$staging" && mkdir -p "$staging"
+        tar -zxf ./downloads/tar/helm.tar.gz --strip-components=1 -C "$staging" "linux-${arch}/helm"
+        if [ ! -s "$staging/helm" ]; then
+          rm -rf "$staging"
+          echo "extracted helm binary is empty" >&2
+          exit 1
+        fi
+        chmod 0755 "$staging/helm"
+        mv -f "$staging/helm" ./downloads/bin/helm
+        rm -rf "$staging"
+        chmod 0755 ./downloads/bin/kubeadm ./downloads/bin/kubelet ./downloads/bin/kubectl ./downloads/bin/runc ./downloads/bin/helm
       tags: ["download", "binaries"]
     - name: Download Cilium Helm chart archive
       http_get_file:
@@ -64,10 +77,27 @@
       tags: ["download", "charts"]
     - name: Cache offline Debian 13 .deb dependency bundle when running on Debian 13
       shell: |
+        target_archive='{{ default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive }}'
+        if [ -s "$target_archive" ]; then
+          printf 'skipped'
+          exit 0
+        fi
         if [ -f /etc/os-release ] && . /etc/os-release && [ "${ID:-}" = "debian" ] && [ "${VERSION_ID:-}" = "13" ] && command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
-          rm -rf ./downloads/tmp-debs && mkdir -p ./downloads/tmp-debs
-          pkgs="$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances conntrack iptables socat ethtool ipset ca-certificates kmod procps iproute2 {{- if .extra_apt_packages }}{{- range .extra_apt_packages }} '{{ . }}'{{- end }}{{- end }} | grep '^[a-z0-9]' | sort -u | tr '\n' ' ')"
-          (cd ./downloads/tmp-debs && apt-get download $pkgs) && tar -C ./downloads/tmp-debs -czf '{{ default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive }}' . && rm -rf ./downloads/tmp-debs
+          staging="./downloads/.staging-debs-$$"
+          rm -rf "$staging" && mkdir -p "$staging"
+          apt_opts=""
+          if [ "$(id -u)" -ne 0 ] && [ ! -d /var/lib/apt/lists ]; then
+            apt_state="./downloads/.apt-state"
+            mkdir -p "$apt_state/lists/partial" "$apt_state/archives/partial"
+            apt_opts="-o Dir::State::lists=$apt_state/lists -o Dir::Cache::archives=$apt_state/archives"
+          fi
+          pkgs="$(apt-cache $apt_opts depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances conntrack iptables socat ethtool ipset ca-certificates kmod procps iproute2 {{- if .extra_apt_packages }}{{- range .extra_apt_packages }} '{{ . }}'{{- end }}{{- end }} 2>/dev/null | grep '^[a-z0-9]' | sort -u | tr '\n' ' ')"
+          if [ -z "$pkgs" ]; then
+            rm -rf "$staging"
+            printf 'skipped'
+            exit 0
+          fi
+          (cd "$staging" && apt-get $apt_opts download $pkgs) && tar -C "$staging" -czf "${target_archive}.tmp.$$" . && mv -f "${target_archive}.tmp.$$" "$target_archive" && rm -rf "$staging"
           printf 'cached'
         else
           printf 'skipped'
@@ -75,9 +105,11 @@
       changed_when: 'eq .stdout "cached"'
       tags: ["download", "debs"]
     - name: Pull public images to local tarballs
-      command: '{{ default .rtkk_bin .rtkk_exe }} pull-images -i {{ default "configs/inventory.yaml" .inventory_file }} --images-file {{ default "configs/images.yaml" .images_file }} -l logs/pull-images.log'
+      pull_images:
+        output_dir: '{{ default "./downloads/images" .image_sync.output_dir }}'
       tags: ["download", "images"]
     - name: Push image tars to private registry
-      command: '{{ default .rtkk_bin .rtkk_exe }} push-images -i {{ default "configs/inventory.yaml" .inventory_file }} --images-file {{ default "configs/images.yaml" .images_file }} -l logs/push-images.log'
+      push_images:
+        output_dir: '{{ default "./downloads/images" .image_sync.output_dir }}'
       when: 'and (ne .push_to_registry false) (ne .push_to_registry "false")'
       tags: ["push"]

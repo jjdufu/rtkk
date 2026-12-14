@@ -147,8 +147,15 @@ pub(crate) fn load_image_specs(images_file: &str, vars: &Value) -> Result<Vec<Im
     }
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read images file {images_file}: {e}"))?;
+    load_image_specs_from_str(&content, vars)
+}
+
+pub(crate) fn load_image_specs_from_str(
+    content: &str,
+    vars: &Value,
+) -> Result<Vec<ImageSpec>, String> {
     let ctx = crate::template::json_to_gtmpl(vars);
-    let rendered = crate::template::render_template_string(&content, &ctx)
+    let rendered = crate::template::render_template_string(content, &ctx)
         .map_err(|e| format!("failed to render images file templates: {e}"))?;
     let file: ImagesFile = serde_yml::from_str(&rendered)
         .map_err(|e| format!("failed to parse images YAML after render: {e}"))?;

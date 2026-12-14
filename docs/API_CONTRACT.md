@@ -1,6 +1,6 @@
 # Daemon HTTP REST 与 SSE 实时事件流接口总契约
 
-本文档定义 `rtkk serve` 常驻守护进程（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、敏感凭据脱敏写回协议、单飞互斥锁规则、统一错误响应体及 SSE 断点回放规范。具体路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
+本文档定义 `rtkk` 纯 Daemon（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、嵌入式 SQLite 加密凭据托管、双层作用域锁、统一错误响应体、SQLite SSE 断点回放及 Agent 纯 `curl` 多集群自动化规范。完整 61 条路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
 
 ---
 
@@ -8,169 +8,110 @@
 
 | 请求路径前缀 | 响应行为 |
 | :--- | :--- |
-| `/api/v1/*` | 结构化 JSON API 或 `text/event-stream` SSE 端点；所有响应携带 `X-Request-Id: req_<hex>` 追踪头 |
-| `/api/*`（未匹配路由） | 强制返回 HTTP `404 Not Found` 结构化 JSON 错误体，**严禁**回退为 HTML 页面 |
+| `/api/v1/*` | 结构化 JSON API、二进制流或 `text/event-stream` SSE 端点；所有响应携带 `X-Request-Id: req_<hex>` 追踪头 |
+| `POST /api/v1/artifacts/upload` | 流式大文件上传端点（请求体上限 `4 GiB`，边写入 `.upload-*.part` 边计算 SHA256 后原子 `rename`） |
+| 其余 `/api/v1/*` | 请求体上限 `16 MiB` |
+| `/api/*`（未匹配路由） | 强制返回 HTTP `404 Not Found` 结构化 JSON 错误体，严禁回退为 HTML 页面 |
 | `/assets/*`、`/favicon.svg` | 内嵌前端编译静态产物，协商 `Accept-Encoding: gzip` 并返回强校验 `ETag: "<sha256>"` 与 `Cache-Control: public, max-age=31536000, immutable`（命中 `If-None-Match` 返回 `304 Not Modified`） |
-| 其余非 `/api/*` 的 `GET` / `HEAD` 请求 | 回退返回内嵌 SPA 入口 `index.html`（`Cache-Control: no-cache`），支撑前端路由（`/inventory`、`/templates`、`/artifacts`、`/harbor`、`/operations`、`/pki`、`/login`）直接刷新 |
+| 其余非 `/api/*` 的 `GET` / `HEAD` 请求 | 回退返回内嵌 SPA 入口 `index.html`（`Cache-Control: no-cache`），支撑前端路由（`/overview`、`/studio`、`/templates`、`/artifacts`、`/operations`、`/pki`、`/login`）直接刷新 |
 
 ---
 
 ## 2. 访问令牌初始化与双通道会话鉴权
 
-### 2.1 高熵管理令牌引导
+### 2.1 高熵管理令牌与主密钥引导
 
-`rtkk serve` 启动时按以下优先级加载管理令牌：
-1. 环境变量 `RTKK_AUTH_TOKEN`（非空且长度 `>= 16` 字节）；
-2. `--token-file` 或 `<work_dir>/.rtkk-daemon/admin.token` 已有文件内容；
-3. 若上述均未提供，使用操作系统 CSPRNG 生成 32 字节随机熵（编码为 43 字符无填充 Base64URL），创建 `0700` 目录 `<work_dir>/.rtkk-daemon/` 并以 `0600` 权限原子写入 `admin.token`。
+`rtkk` 启动时自动收敛 `<data_dir>` 目录权限为 `0700`，并按以下优先级初始化安全凭据（文件权限均强制 `0600`）：
+1. **管理令牌**：`RTKK_AUTH_TOKEN`（长度 `>= 16` 字节） → `--token-file` / `RTKK_TOKEN_FILE` / `<data_dir>/admin.token` 已有内容 → 自动生成 32 字节 CSPRNG 随机熵（43 字符 Base64URL）并原子落盘；
+2. **主加密密钥**：`--master-key-file` / `RTKK_MASTER_KEY_FILE` / `<data_dir>/master.key`（32 字节 `AES-256-GCM` 密钥；首次启动自动生成，重启通过 `system_settings.cipher_canary` 验签，错密钥立即拒绝启动）。
 
 ### 2.2 鉴权通道与常量时间校验
 
-除公开探活端点 `GET /api/v1/health` 与登录端点 `POST /api/v1/auth/login` 外，其余全部 `/api/v1/*` 接口（含 SSE 流 `GET /api/v1/jobs/{id}/events`）强制要求已认证身份，支持两种等效凭据：
-
-1. **浏览器会话 Cookie（WebUI 默认）**：
-   - 调用 `POST /api/v1/auth/login` 提交 `{"token": "<admin_token>"}`；
-   - 服务端使用 `subtle::ConstantTimeEq` 执行常量时间字节比对，校验通过后签发随机 32 字节会话 ID，设置响应头：
-     `Set-Cookie: rtkk_session=<sid>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`（当检测到 `X-Forwarded-Proto: https` 或 TLS 连接时追加 `Secure`）。
-2. **脚本 / CLI Bearer 头**：
-   - 请求头携带 `Authorization: Bearer <admin_token>`，服务端同样执行常量时间比对。
-
-未携带凭据、会话过期或令牌不匹配时，统一返回 HTTP `401 Unauthorized` JSON 错误体。
+除公开探活端点 `GET /api/v1/health` 与登录端点 `POST /api/v1/auth/login` 外，其余全部 `/api/v1/*` 接口强制要求已认证身份：
+1. **浏览器会话 Cookie**：`POST /api/v1/auth/login` 经 `subtle::ConstantTimeEq` 常量时间比对后签发 `rtkk_session=<sid>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`（`X-Forwarded-Proto: https` 时追加 `Secure`）；
+2. **自动化 Bearer 头**：`Authorization: Bearer <admin_token>` 常量时间比对。
 
 ---
 
 ## 3. 统一错误响应体规范
 
-所有非 `2xx` 的 `/api/*` 响应固定使用 `Content-Type: application/json; charset=utf-8`，精确包含三个顶层字段：
+所有非 `2xx` 的 `/api/*` 响应固定使用 `Content-Type: application/json; charset=utf-8`，精确包含三字段：
 
 ```json
 {
   "code": "CONFLICT_ACTIVE_JOB",
-  "message": "Mutating job job_0193a8f2c1 is currently running in this workspace",
+  "message": "Another mutating cluster job (job_0193a8f2c1) is currently running",
   "request_id": "req_9b41e702a3c8"
 }
 ```
 
-### 标准错误码字典
-
 | HTTP 状态码 | `code` 枚举值 | 触发条件 |
 | :--- | :--- | :--- |
-| `400` | `INVALID_ARGUMENT` | 请求 JSON 语法非法、参数缺失、CIDR/IP/版本号校验失败或 Inventory 存在循环组依赖 |
+| `400` | `INVALID_ARGUMENT` | 参数缺失/非法、拓扑环路、非法 `scale-add`/`scale-remove` 控制面变更、`< 300s` 巡检周期或 SHA256 不匹配 |
 | `401` | `UNAUTHORIZED` | 未提供有效会话 Cookie / Bearer 令牌，或登录令牌错误 |
-| `404` | `NOT_FOUND` | 未知 `/api/*` 路径，或指定的 `job_id` / Playbook / 证书名称不存在 |
-| `409` | `CONFLICT_ACTIVE_JOB` | 当前工作区已有运行中的集群变更型任务，拒绝并发写操作 |
-| `422` | `TEMPLATE_RENDER_ERROR` | `.gtmpl` 模板语法错误、条件求值失败或渲染产物 TOML/YAML 校验不通过 |
-| `429` | `AUTH_RATE_LIMITED` | 连续登录失败触发源地址退避限流保护 |
-| `500` | `INTERNAL_ERROR` | 工作区磁盘 I/O 异常或未预期的内部执行错误 |
-| `502` | `UPSTREAM_UNREACHABLE` | 在线探测目标 SSH 节点或远端 OCI / Harbor 仓库网络不可达 |
+| `404` | `NOT_FOUND` | 未知 `/api/*` 路径，或指定的 `cid` / `job_id` / Playbook / 证书 / 备份不存在 |
+| `409` | `CONFLICT` / `CONFLICT_ACTIVE_JOB` | 集群重名，或 `ClusterLock(cid)` / `GlobalArtifactsRwLock` 写锁冲突 |
+| `422` | `TEMPLATE_RENDER_ERROR` | `.gtmpl` 模板语法错误或渲染结果语法校验失败 |
+| `429` | `AUTH_RATE_LIMITED` | 连续登录失败触发源地址限流 |
+| `500` | `INTERNAL_ERROR` | 存储 I/O 或内部执行异常 |
+| `502` | `UPSTREAM_UNREACHABLE` | 目标 SSH 节点或远端 OCI / Harbor 不可达 |
 
 ---
 
-## 4. 敏感凭据掩码脱敏与无损回写协议
+## 4. 敏感凭据加密托管、指纹脱敏与保密回滚
 
-1. **读取必脱敏**：`GET /api/v1/inventory` 等配置读取接口在序列化响应前，递归将以下敏感路径的值替换为固定掩码常量 `"********"`（原始结构与 YAML 预览文本同步脱敏）：
-   - `vars.ansible_ssh_pass`、`vars.ansible_become_pass`、`vars.ansible_become_password`、`vars.become_pass`
-   - `vars.registry.password`、`vars.registry.auth_basic`
-   - `vars.image_sync.source_auths.*.password`
-   - `hosts.*.ansible_ssh_pass`、`hosts.*.ansible_become_pass` 及嵌套组 `vars` 中的同名字段
-   - 任何内联私钥文本字段（`private_key_content`）；PKI 接口仅返回公开证书 X.509 元数据，严禁在任何 HTTP 响应中返回 `.key` 私钥内容。
-2. **未改密文无损保留**：客户端调用 `PUT /api/v1/inventory` 提交配置时：
-   - 若某敏感字段值为 `"********"`，服务端从磁盘现存 `configs/inventory.yaml` 读取对应原值回填，绝不将 `"********"` 写入配置文件；
-   - 若 `vars.registry.password` 发生实质更新且用户未手动指定独立 `auth_basic`，服务端自动重新派生 `base64(username:new_password)`；
-   - 落盘前先将原文件备份至 `configs/inventory.yaml.bak`（`0600`），再通过同目录临时文件 `rename` 原子替换。
+1. **零明文落库**：集群配置保存（`POST /clusters` YAML 导入、`PUT`/`PATCH .../config`）自动剥离 `ansible_ssh_pass`、`ansible_become_pass`、`registry.password`、`registry.auth_basic`、`source_auths.*.password` 及主机级密码，以 12B 随机 Nonce `AES-256-GCM` 密文写入 `cluster_secrets`；SSH 私钥（含可选 `passphrase`）与私库 CA 通过 `PUT .../secrets/{ssh-key,registry-ca}` 直接加密入库。
+2. **只写不回显**：`GET .../config` 仅通过 `"********"` 与 12 位 `SHA-256` `secret_fingerprints` 标示凭据存在；`GET .../pki/certificates` 严禁查询私钥密文列；`GET .../config/export` 输出纯净脱敏 YAML/JSON。
+3. **保密回滚与安全克隆**：`POST .../config/rollback` 恢复历史拓扑与参数但**保留当前有效 `cluster_secrets`**；`POST .../clone` 默认 `copy_secrets: false` 且绝不复制源集群 `certificates` 与 `backups`。
 
 ---
 
-## 5. 任务单飞互斥锁与 SSE 断点回放协议
+## 5. 双层作用域并发锁与 SQLite SSE 事件回放
 
-### 5.1 读写任务并发分级
+| 锁层级 | 互斥规则 |
+| :--- | :--- |
+| **`ClusterLock(cid)`** | 单集群变更操作（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`/`prep-hosts`/配置写/凭据写/删集群）互斥，冲突返 `409 CONFLICT_ACTIVE_JOB`；不同集群并发互不阻塞 |
+| **`GlobalArtifactsRwLock`** | `artifacts/download`、`artifacts/upload`、`registry/pull`、`harbor/mirror/import` 持写锁；`deploy`/`harden`/`scale-add`/`registry/push` 持读锁允许跨集群并发 |
+| **`InspectRunning(cid)`** | 12 项巡检自动避让 `ClusterLock(cid)`（定时静默跳过，手动 `inspections/run` 返回 `409`） |
 
-| 任务类别 | 代表操作 | 互斥策略 |
-| :--- | :--- | :--- |
-| **变更型任务（Mutating）** | `artifacts/download`、`registry/pull`、`registry/push`、`harbor/mirror/import`、`operations/prep-hosts`、`operations/run`（`deploy` 完整或 `preflight`、`cleanup`、`download`） | 全局单飞排他锁：同一 `Workspace` 任一时刻最多运行 **1** 个变更任务，冲突请求立即返回 `409 CONFLICT_ACTIVE_JOB` |
-| **只读型任务与即时诊断（Read-Only）** | `inventory/validate`、`inventory/probe`、`templates/render`、`registry/ping`、`harbor/projects`、`harbor/mirror/plan`、`operations/run`（仅 `--tags check`）、`pki/verify` | 无排他写锁，允许在变更任务运行期间并发查询或预检 |
-
-### 5.2 JSONL 事件持久化与 SSE 流格式（`GET /api/v1/jobs/{id}/events`）
-
-每个异步任务启动后，事件同步追加写入 `<work_dir>/logs/jobs/<job_id>.jsonl`（每行一个带单调递增序号 `seq` 与 UTC 毫秒时间戳 `ts_ms` 的 JSON 对象）。客户端订阅 `GET /api/v1/jobs/{id}/events`（可选 `?after_seq=<n>` 或 `Last-Event-ID` 头）时：
-
-1. **历史无缝回放**：先按序读取 JSONL 文件中 `seq > after_seq` 的全部历史事件逐帧下发；
-2. **实时增量尾随**：若任务仍处于 `running` 状态，无缝切换至内存 `tokio::sync::broadcast` 通道按 `seq` 去重推送实时事件，每 `15s` 发送 `: keep-alive` 注释帧防反向代理空闲断连；
-3. **终止收敛帧**：任务进入终态（`succeeded` / `failed` / `cancelled`）后发送最后一帧 `event: job_state` 并优雅闭合流。
-
-```text
-id: 1
-event: execution
-data: {"seq":1,"ts_ms":1795342400120,"event":{"kind":"play_started","play_name":"Play 1 - Preflight","hosts":["c23-p61"]}}
-
-id: 2
-event: execution
-data: {"seq":2,"ts_ms":1795342400450,"event":{"kind":"task_finished","task_name":"Verify OS","host":"c23-p61","changed":false,"failed":false,"skipped":false,"stdout":"debian-13","stderr":"","duration_ms":312}}
-
-id: 3
-event: job_state
-data: {"seq":3,"ts_ms":1795342400460,"status":"succeeded","exit_code":0}
-```
+所有异步任务事件经单写微批线程落入 SQLite `job_events`：`GET /api/v1/jobs/{id}/events` 先按 `seq ASC` 回放历史再无缝衔接实时广播；`GET /api/v1/jobs/{id}/logs` 支持 `after_seq`/`limit`/`tail`/`failed_only` 毫秒级检索。
 
 ---
 
-## 6. 干净空态就绪契约与 Agent 纯 `curl` 无交互操作规范
-
-### 6.1 干净空态自举与 `configured` 判定
-
-全新工作区首次启动时释放的 `configs/inventory.yaml` 不含任何虚构主机、IP、网卡或占位口令（`hosts: {}`、角色组为空、所有地址与凭据字段均为空串 `""`，读取接口不产生虚假 `"********"` 掩码）。
-
-`GET /api/v1/system/overview` 与 `GET / PUT / PATCH / DELETE /api/v1/inventory` 统一返回 `configured: bool`，当且仅当以下四项同时满足时为 `true`：
-1. 非 `localhost` 节点总数 `> 0`；
-2. `kube_control_plane` 角色组非空；
-3. `vars.control_plane_endpoint` 非空；
-4. `vars.registry.url` 非空。
-
-当 `configured == false` 时，`GET /api/v1/artifacts/status` 与 `POST /api/v1/artifacts/download` 保持可用；`POST /api/v1/operations/prep-hosts` 及 `POST /api/v1/operations/run`（`deploy` / `cleanup`）直接返回 HTTP `400 INVALID_ARGUMENT`。
-
-### 6.2 Agent 纯 `curl` 全生命周期接口
-
-所有端点均支持无状态 `Authorization: Bearer <admin_token>`（无需维护浏览器 Cookie）：
-
-- `PUT /api/v1/inventory/ssh-key`：提交 JSON `{"private_key_pem":"..."}` 或 `text/plain` 私钥原文，以 `0600` 写入 `<work_dir>/pki/ssh/id_ssh` 并自动更新 `vars.ansible_ssh_private_key_file`（绝不回显私钥原文）。
-- `PATCH /api/v1/inventory`：按 RFC 7396 JSON Merge Patch 深度合并配置（字段值传 `null` 删除对应键或主机，未提及字段与磁盘密文无损保留）。
-- `PUT /api/v1/inventory`：除 JSON `{"mode":"structured"|"yaml",...}` 外，识别 `Content-Type: application/x-yaml` / `text/yaml` 原始请求体直传。
-- `DELETE /api/v1/inventory`：留存 `.bak`（`0600`）后原子恢复为内嵌干净空态骨架。
-- `GET /api/v1/jobs/{id}/logs`：支持 `?after_seq=0&limit=200&tail=50&failed_only=false`，返回 `{job_id, status, exit_code, next_seq, failed_tasks, events}`。
-- `GET /api/v1/backups/kubeconfig`：以 `application/x-yaml` 直接返回已回收的首控节点 `admin.conf`（未回收时返回 `404 NOT_FOUND`）。
+## 6. Agent 纯 `curl` 多集群全链路操作范式
 
 ```bash
 BASE="http://127.0.0.1:19912/api/v1"
-AUTH="Authorization: Bearer $(tr -d '\r\n' < .rtkk-daemon/admin.token)"
+AUTH="Authorization: Bearer $(tr -d '\r\n' < ./data/admin.token)"
 
-# 1. 核验初始干净空态 (configured=false, hosts=0)
-curl -fsS -H "$AUTH" "$BASE/system/overview"
+# 1. 创建生产集群（或以 Content-Type: application/x-yaml 直接导入 v0.0.7 inventory.yaml）
+CID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name":"prod-k8s","description":"Debian 13 HA Cluster"}' "$BASE/clusters" | jq -r '.id')"
 
-# 2. 托管 0600 SSH 私钥并增量创建集群拓扑与参数
+# 2. 零落盘托管加密 SSH 私钥（含可选口令）、私库自签 CA 与自定义清单
+curl -fsS -X PUT -H "$AUTH" -H "Content-Type: application/json" "$BASE/clusters/${CID}/secrets/ssh-key" \
+  -d "{\"private_key_pem\":$(jq -Rs . < ~/.ssh/id_ed25519),\"passphrase\":\"\"}"
 curl -fsS -X PUT -H "$AUTH" -H "Content-Type: text/plain" \
-  --data-binary @~/.ssh/id_ed25519 "$BASE/inventory/ssh-key"
+  --data-binary @./harbor-ca.crt "$BASE/clusters/${CID}/secrets/registry-ca"
+curl -fsS -X PUT -H "$AUTH" -H "Content-Type: application/json" \
+  "$BASE/clusters/${CID}/manifests/01-l2-pool.yaml" \
+  -d '{"enabled":true,"apply_order":10,"is_template":false,"content":"apiVersion: cilium.io/v2alpha1\nkind: CiliumLoadBalancerIPPool\nmetadata:\n  name: default-pool\n"}'
 
-curl -fsS -X PATCH -H "$AUTH" -H "Content-Type: application/json" "$BASE/inventory" -d '{
-  "vars": {
-    "control_plane_endpoint": "192.168.26.30:6443",
-    "vip_interface": "ens18",
-    "dns_upstream": "192.168.26.1",
-    "cilium_kube_proxy_replacement": true,
-    "cilium_routing_mode": "native",
-    "cilium_auto_direct_node_routes": true,
-    "registry": {"url": "192.168.26.3/rtkk", "host": "192.168.26.3", "username": "admin", "password": "<SECRET>"}
-  },
-  "hosts": {"cp-1": "192.168.26.31", "wk-1": "192.168.26.40"},
-  "roles": {"kube_control_plane": ["cp-1"], "kube_node": ["wk-1"], "etcd": ["cp-1"]}
+# 3. 增量提交异构节点拓扑与 Master/Worker 分档 Kubelet 变量
+curl -fsS -X PATCH -H "$AUTH" -H "Content-Type: application/json" "$BASE/clusters/${CID}/config" -d '{
+  "vars": {"control_plane_endpoint":"192.168.26.30:6443","vip_interface":"ens18","dns_upstream":"192.168.26.1",
+           "cilium_kube_proxy_replacement":true,"cilium_routing_mode":"native","cilium_auto_direct_node_routes":true,
+           "registry":{"url":"192.168.26.3/rtkk","host":"192.168.26.3","username":"admin","password":"<SECRET>"}},
+  "hosts": {"cp-1":"192.168.26.31","wk-1":"192.168.26.40"},
+  "roles": {"kube_control_plane":["cp-1"],"kube_node":["wk-1"],"etcd":["cp-1"]},
+  "role_vars": {"kube_node":{"kubelet_kube_reserved_memory":"1Gi","kubelet_eviction_hard_memory_available":"1Gi"}}
 }'
 
-# 3. 探活、9 模板语法预检与异步编排执行
-curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d '{}' "$BASE/inventory/probe"
-curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d '{"templates":["all"]}' "$BASE/templates/render"
+# 4. 预览模板、触发部署或滚动加固、轮询结构化日志、读取 12 项健康巡检与导出 0600 kubeconfig
+curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d '{"templates":["all"]}' "$BASE/clusters/${CID}/templates/render"
 JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"playbook":"deploy","tags":[]}' "$BASE/operations/run" | jq -r '.job_id')"
-
-# 4. 结构化 JSON 日志轮询与单命令导出 0600 kubeconfig
+  -d '{"playbook":"harden","tags":["ntp","baseline","etcd","cni"]}' "$BASE/clusters/${CID}/operations/run" | jq -r '.job_id')"
 curl -fsS -H "$AUTH" "$BASE/jobs/${JOB_ID}/logs?tail=30"
-umask 0077 && curl -fsS -H "$AUTH" "$BASE/backups/kubeconfig" > ~/.kube/config
+curl -fsS -H "$AUTH" "$BASE/clusters/${CID}/inspections/latest"
+umask 0077 && curl -fsS -H "$AUTH" "$BASE/clusters/${CID}/backups/kubeconfig" > ~/.kube/config
 ```

@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, Plus, RefreshCw, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Download, KeyRound, Plus, RefreshCw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "../components/primitives/Button";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
@@ -7,12 +7,14 @@ import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { Switch } from "../components/primitives/Switch";
 import { useToast } from "../components/primitives/Toast";
+import { useActiveCluster } from "../hooks/useActiveCluster";
 import { ApiClientError } from "../lib/api/client";
 import {
   fetchBackupsList,
   fetchCertificates,
   generateCertificate,
   triggerBackupsArchiveDownload,
+  triggerKubeconfigDownload,
   verifyCertificate,
   type BackupItem,
   type CertificateItem,
@@ -33,6 +35,7 @@ function stripCertNameFromPath(relPath: string): string {
 
 export function PkiPage() {
   const { pushToast } = useToast();
+  const { activeClusterId, setCreateModalOpen } = useActiveCluster();
   const [certs, setCerts] = useState<CertificateItem[]>([]);
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -53,10 +56,20 @@ export function PkiPage() {
   } | null>(null);
 
   const loadAll = useCallback(async () => {
+    if (!activeClusterId) {
+      setCerts([]);
+      setBackups([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const [certRes, bakRes] = await Promise.all([fetchCertificates(), fetchBackupsList()]);
+      const [certRes, bakRes] = await Promise.all([
+        fetchCertificates(activeClusterId),
+        fetchBackupsList(activeClusterId),
+      ]);
       setCerts(certRes.items);
       setBackups(bakRes.items);
     } catch (err) {
@@ -64,7 +77,7 @@ export function PkiPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeClusterId]);
 
   useEffect(() => {
     void loadAll();
@@ -85,6 +98,9 @@ export function PkiPage() {
   }, [certs]);
 
   const handleGenerate = async () => {
+    if (!activeClusterId) {
+      return;
+    }
     const trimmedName = certName.trim();
     const trimmedCn = certCn.trim();
     if (!trimmedName || !trimmedCn) {
@@ -97,7 +113,7 @@ export function PkiPage() {
         .split(/[\n,]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await generateCertificate({
+      const res = await generateCertificate(activeClusterId, {
         name: trimmedName,
         cn: trimmedCn,
         is_ca: isCa,
@@ -119,6 +135,9 @@ export function PkiPage() {
   };
 
   const handleVerify = async (item: CertificateItem) => {
+    if (!activeClusterId) {
+      return;
+    }
     const keyGuess = item.has_matching_key
       ? item.rel_path.replace(/\.(crt|pem)$/i, ".key")
       : null;
@@ -126,7 +145,7 @@ export function PkiPage() {
       (c) => c.is_ca && c.cn === item.issuer && c.rel_path !== item.rel_path,
     );
     try {
-      const res = await verifyCertificate({
+      const res = await verifyCertificate(activeClusterId, {
         cert_rel_path: item.rel_path,
         key_rel_path: keyGuess,
         ca_rel_path: matchingCa ? matchingCa.rel_path : null,
@@ -137,27 +156,42 @@ export function PkiPage() {
     }
   };
 
+  if (!activeClusterId) {
+    return (
+      <div className="max-w-6xl">
+        <StateView
+          loading={false}
+          error={null}
+          empty
+          emptyTitle="暂无集群"
+          emptyActionLabel="新建集群"
+          onEmptyAction={() => setCreateModalOpen(true)}
+        >
+          {null}
+        </StateView>
+      </div>
+    );
+  }
+
   const certColumns: DataTableColumn<CertificateItem>[] = [
     {
       key: "path",
-      header: "证书路径",
+      header: "逻辑路径",
       render: (c) => <span className="font-mono-code font-medium text-xs">{c.rel_path}</span>,
     },
     {
       key: "cn",
-      header: "通用名 (CN)",
+      header: "CN",
       render: (c) => <span className="font-mono-code text-xs">{c.cn}</span>,
     },
     {
       key: "type",
-      header: "角色",
-      render: (c) => (
-        <span className="park-badge">{c.is_ca ? "根 CA" : "叶证书"}</span>
-      ),
+      header: "类型",
+      render: (c) => <span className="park-badge">{c.is_ca ? "根 CA" : "叶证书"}</span>,
     },
     {
       key: "sans",
-      header: "SAN 扩展",
+      header: "SAN",
       render: (c) => (
         <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
           {c.sans.length > 0 ? c.sans.join(", ") : "—"}
@@ -169,7 +203,17 @@ export function PkiPage() {
       header: "到期 / 剩余天数",
       tabularNums: true,
       render: (c) => (
-        <span className="font-mono-code text-xs">
+        <span
+          className="font-mono-code text-xs tabular-nums"
+          style={{
+            color:
+              c.days_remaining <= 7
+                ? "var(--danger)"
+                : c.days_remaining <= 30
+                  ? "var(--warning)"
+                  : "var(--text)",
+          }}
+        >
           {c.not_after.slice(0, 10)} · {c.days_remaining} 天
         </span>
       ),
@@ -178,9 +222,7 @@ export function PkiPage() {
       key: "key",
       header: "私钥状态",
       render: (c) => (
-        <span className="park-badge">
-          {c.has_matching_key ? "0600 已匹配" : "仅公钥"}
-        </span>
+        <span className="park-badge">{c.has_matching_key ? "密文托管" : "仅公钥"}</span>
       ),
     },
     {
@@ -194,7 +236,7 @@ export function PkiPage() {
           icon={<CheckCircle2 size={13} />}
           onClick={() => void handleVerify(c)}
         >
-          校验
+          校验链
         </Button>
       ),
     },
@@ -202,20 +244,41 @@ export function PkiPage() {
 
   const backupColumns: DataTableColumn<BackupItem>[] = [
     {
+      key: "node",
+      header: "节点",
+      tabularNums: true,
+      render: (b) => <span className="font-mono-code text-xs">{b.node_ip || "—"}</span>,
+    },
+    {
+      key: "category",
+      header: "分类",
+      render: (b) => <span className="park-badge font-mono-code">{b.category}</span>,
+    },
+    {
       key: "path",
-      header: "归档相对路径",
+      header: "逻辑路径",
       render: (b) => <span className="font-mono-code text-xs">{b.rel_path}</span>,
     },
     {
+      key: "sha256",
+      header: "摘要",
+      tabularNums: true,
+      render: (b) => (
+        <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
+          {b.sha256.slice(0, 12)}
+        </span>
+      ),
+    },
+    {
       key: "size",
-      header: "文件体积",
+      header: "体积",
       align: "right",
       tabularNums: true,
       render: (b) => <span className="font-mono-code text-xs">{formatBytes(b.size_bytes)}</span>,
     },
     {
       key: "mtime",
-      header: "修改时间",
+      header: "收集时间",
       align: "right",
       tabularNums: true,
       render: (b) => (
@@ -226,12 +289,14 @@ export function PkiPage() {
     },
   ];
 
+  const hasKubeconfig = backups.some((b) => b.category === "kubeconfig");
+
   return (
     <div className="space-y-5 max-w-6xl">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="park-badge tabular-nums">证书 {certs.length}</span>
-          <span className="park-badge tabular-nums">备份 {backups.length}</span>
+          <span className="park-badge tabular-nums">加密备份 {backups.length}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -247,9 +312,18 @@ export function PkiPage() {
             size="sm"
             icon={<Download size={13} />}
             disabled={backups.length === 0}
-            onClick={triggerBackupsArchiveDownload}
+            onClick={() => triggerBackupsArchiveDownload(activeClusterId)}
           >
-            导出备份
+            下载归档
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<KeyRound size={13} />}
+            disabled={!hasKubeconfig}
+            onClick={() => triggerKubeconfigDownload(activeClusterId)}
+          >
+            导出凭据
           </Button>
           <Button
             variant="secondary"
@@ -267,13 +341,13 @@ export function PkiPage() {
           <section className="space-y-2.5">
             <h2 className="text-sm font-semibold m-0 inline-flex items-center gap-1.5">
               <ShieldCheck size={15} />
-              <span>X.509 证书清单（公开元数据）</span>
+              <span>X.509 证书</span>
             </h2>
             <DataTable
               rows={certs}
               getRowKey={(c) => c.rel_path}
               columns={certColumns}
-              emptyText="暂无证书文件"
+              emptyText="暂无证书记录"
               emptyAction={
                 <Button variant="primary" size="sm" onClick={() => setGenOpen(true)}>
                   签发证书
@@ -283,12 +357,12 @@ export function PkiPage() {
           </section>
 
           <section className="space-y-2.5">
-            <h2 className="text-sm font-semibold m-0">集群回收备份（rtkk_bak/）</h2>
+            <h2 className="text-sm font-semibold m-0">加密备份快照</h2>
             <DataTable
               rows={backups}
               getRowKey={(b) => b.rel_path}
               columns={backupColumns}
-              emptyText="暂无备份文件"
+              emptyText="暂无备份快照"
             />
           </section>
         </div>
@@ -312,7 +386,7 @@ export function PkiPage() {
         <div className="space-y-3.5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block mb-1 text-xs font-medium">证书文件名</label>
+              <label className="block mb-1 text-xs font-medium">证书名称</label>
               <input
                 type="text"
                 name="name"
@@ -338,8 +412,8 @@ export function PkiPage() {
           <Switch
             checked={isCa}
             onChange={setIsCa}
-            label="作为根证书机构 (CA)"
-            description="开启 BasicConstraints CA:TRUE，可用于签发下级叶证书"
+            label="根证书 (CA)"
+            description="CA:TRUE"
           />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -360,7 +434,7 @@ export function PkiPage() {
           </div>
 
           <div>
-            <label className="block mb-1 text-xs font-medium">SAN 列表（IP 或域名，逗号或换行分隔）</label>
+            <label className="block mb-1 text-xs font-medium">SAN 列表</label>
             <textarea
               rows={3}
               name="sans"
@@ -380,7 +454,7 @@ export function PkiPage() {
             setVerifyReport(null);
           }
         }}
-        title="证书链核验结果"
+        title="证书链核验"
         footer={
           <Button variant="primary" size="sm" onClick={() => setVerifyReport(null)}>
             关闭
@@ -397,7 +471,7 @@ export function PkiPage() {
                   borderColor: verifyReport.result.valid ? "var(--success)" : "var(--danger)",
                 }}
               >
-                {verifyReport.result.valid ? "核验通过" : "核验失败"}
+                {verifyReport.result.valid ? "通过" : "失败"}
               </span>
             </div>
             <pre className="m-0 p-3 park-panel font-mono-code whitespace-pre-wrap break-words">

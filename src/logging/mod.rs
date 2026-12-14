@@ -1,20 +1,15 @@
-//! Structured file logging, task-scoped [`EventSink`] routing, and interactive `TTY` progress tracking.
+//! Structured file/stderr logging and task-scoped [`EventSink`] routing.
 
 use std::future::Future;
-use std::io::IsTerminal as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use tracing_appender::non_blocking;
 use tracing_subscriber::{Registry, prelude::*};
 
 /// Structured execution event definitions and pluggable sinks.
 pub mod events;
-pub(crate) mod progress;
 
 pub use events::{CompositeSink, EventSink, ExecutionEvent, MemoryCaptureSink, NoopSink};
-use progress::{ProgressTracker, TaskProgress, TaskStatus};
 
 tokio::task_local! {
     static SCOPED_EVENT_SINK: Arc<dyn EventSink>;
@@ -22,9 +17,6 @@ tokio::task_local! {
 
 static ACTIVE_WRITER: Mutex<Option<non_blocking::NonBlocking>> = Mutex::new(None);
 static WORKER_GUARD: Mutex<Option<non_blocking::WorkerGuard>> = Mutex::new(None);
-static PROGRESS_TRACKER: OnceLock<Arc<Mutex<ProgressTracker>>> = OnceLock::new();
-static PROGRESS_LOOP_STARTED: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_LOGGER: AtomicBool = AtomicBool::new(false);
 
 /// Executes `fut` with `sink` bound as the task-local [`EventSink`].
 ///
@@ -90,12 +82,11 @@ impl std::io::Write for DynamicLogWriter {
     }
 }
 
-/// Central logger coordinating file append output, task-local [`EventSink`] dispatch, and `TTY` progress bars.
+/// Central logger coordinating file/stderr tracing output and task-local [`EventSink`] dispatch.
 pub struct Logger;
 
 impl Logger {
-    /// Initializes non-blocking file logging to `file_path` (defaulting to `"deploy.log"`)
-    /// and starts interactive `TTY` progress rendering when standard output is a terminal.
+    /// Initializes non-blocking file logging to `file_path` (defaulting to `"deploy.log"`).
     ///
     /// Safe to call multiple times: subsequent calls rotate the active log file writer
     /// without failing if the global `tracing` subscriber is already installed.
@@ -117,7 +108,6 @@ impl Logger {
             .open(path)
             .map_err(|e| format!("failed to open log file {}: {e}", path.display()))?;
 
-        SHUTDOWN_LOGGER.store(false, Ordering::Relaxed);
         let (non_blocking_writer, guard) = non_blocking(file);
         if let Ok(mut active) = ACTIVE_WRITER.lock() {
             *active = Some(non_blocking_writer);
@@ -132,15 +122,20 @@ impl Logger {
             .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
         let subscriber = Registry::default().with(file_layer);
         let _ = tracing::subscriber::set_global_default(subscriber);
-
-        if std::io::stdout().is_terminal() && tokio::runtime::Handle::try_current().is_ok() {
-            init_progress();
-        }
         Ok(())
     }
 
-    /// Routes `msg` to the active task-local [`EventSink`] when bound; otherwise writes to
-    /// the CLI console and global log file.
+    /// Initializes structured stderr tracing when no explicit `--log-file` is configured.
+    pub fn init_stderr() {
+        let stderr_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
+        let subscriber = Registry::default().with(stderr_layer);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    }
+
+    /// Routes `msg` to the active task-local [`EventSink`] when bound; otherwise logs via `tracing`.
     pub fn log(msg: &str) {
         let cleaned = crate::utils::clean_ansi_escapes(msg);
         let trimmed = cleaned.trim();
@@ -153,12 +148,6 @@ impl Logger {
             }
             return;
         }
-        let locked = PROGRESS_TRACKER.get().and_then(|arc| arc.lock().ok());
-        if let Some(mut tracker) = locked {
-            tracker.log_message(msg);
-        } else {
-            print_direct(msg);
-        }
         let trimmed_end = cleaned.trim_end();
         if !trimmed_end.is_empty() {
             tracing::info!("{trimmed_end}");
@@ -166,53 +155,8 @@ impl Logger {
     }
 }
 
-fn print_direct(msg: &str) {
-    if std::io::stdout().is_terminal() {
-        print!("{msg}");
-    } else {
-        print!("{}", crate::utils::clean_ansi_escapes(msg));
-    }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-}
-
-fn init_progress() {
-    let tracker_arc =
-        Arc::clone(PROGRESS_TRACKER.get_or_init(|| Arc::new(Mutex::new(ProgressTracker::new()))));
-    if PROGRESS_LOOP_STARTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(80));
-        let mut tick_count = 0_u64;
-        loop {
-            if SHUTDOWN_LOGGER.load(Ordering::Relaxed) {
-                PROGRESS_LOOP_STARTED.store(false, Ordering::Relaxed);
-                break;
-            }
-            interval.tick().await;
-            tick_count = tick_count.wrapping_add(1);
-            let Ok(mut tracker_guard) = tracker_arc.lock() else {
-                PROGRESS_LOOP_STARTED.store(false, Ordering::Relaxed);
-                break;
-            };
-            let spinner_idx = usize::try_from(tick_count % 10).unwrap_or(0);
-            for t in &mut tracker_guard.tasks {
-                if let TaskStatus::Running {
-                    spinner_idx: ref mut s,
-                    ..
-                } = t.status
-                {
-                    *s = spinner_idx;
-                }
-            }
-            tracker_guard.draw_active();
-        }
-    });
-}
-
-/// Stops the background progress spinner task and flushes all buffered log records to disk.
+/// Flushes all buffered log records to disk.
 pub fn shutdown_logging() {
-    SHUTDOWN_LOGGER.store(true, Ordering::Relaxed);
     if let Ok(mut active) = ACTIVE_WRITER.lock() {
         drop(active.take());
     }
@@ -221,99 +165,42 @@ pub fn shutdown_logging() {
     }
 }
 
-/// Registers a newly started task on `host` in the active [`EventSink`] or interactive `TTY` tracker.
+/// Records the start of a task on `host` in the active [`EventSink`] or tracing log.
 pub fn start_task(host: &str, task_name: &str) {
-    if current_event_sink().is_some() {
-        return;
-    }
-    let Some(tracker_arc) = PROGRESS_TRACKER.get() else {
-        return;
-    };
-    if let Ok(mut tracker) = tracker_arc.lock() {
-        tracker
-            .tasks
-            .retain(|t| !(t.host == host && t.task_name == task_name));
-        tracker.tasks.push(TaskProgress {
-            host: host.to_string(),
-            task_name: task_name.to_string(),
-            status: TaskStatus::Running {
-                percent: None,
-                text: String::new(),
-                spinner_idx: 0,
-            },
-            finished_printed: false,
-        });
+    if !emit_event(ExecutionEvent::TaskStarted {
+        play_name: String::new(),
+        task_name: task_name.to_string(),
+        host: host.to_string(),
+    }) {
+        tracing::info!(host, task = task_name, "task started");
     }
 }
 
 /// Updates explicit percentage completion and status `text` for a running task on `host`.
 pub fn update_task(host: &str, task_name: &str, percent: u32, text: &str) {
     let clamped = percent.min(100);
-    if emit_event(ExecutionEvent::TaskProgress {
+    let _ = emit_event(ExecutionEvent::TaskProgress {
         task_name: task_name.to_string(),
         host: host.to_string(),
         percent: clamped,
         detail: text.to_string(),
-    }) {
-        return;
-    }
-    let Some(tracker_arc) = PROGRESS_TRACKER.get() else {
-        return;
-    };
-    if let Ok(mut tracker) = tracker_arc.lock() {
-        let found = tracker
-            .tasks
-            .iter_mut()
-            .find(|t| t.host == host && t.task_name == task_name && !t.finished_printed);
-        if let Some(t) = found {
-            let spinner_idx = match t.status {
-                TaskStatus::Running { spinner_idx, .. } => spinner_idx,
-                TaskStatus::Success | TaskStatus::Failed(_) => 0,
-            };
-            t.status = TaskStatus::Running {
-                percent: Some(clamped),
-                text: text.to_string(),
-                spinner_idx,
-            };
-        }
-    }
+    });
 }
 
 /// Marks a running task on `host` as completed successfully.
 pub fn finish_task_success(host: &str, task_name: &str) {
-    if current_event_sink().is_some() {
-        return;
-    }
-    let Some(tracker_arc) = PROGRESS_TRACKER.get() else {
-        return;
-    };
-    if let Ok(mut tracker) = tracker_arc.lock() {
-        let found = tracker
-            .tasks
-            .iter_mut()
-            .find(|t| t.host == host && t.task_name == task_name && !t.finished_printed);
-        if let Some(t) = found {
-            t.status = TaskStatus::Success;
-        }
+    if current_event_sink().is_none() {
+        tracing::info!(host, task = task_name, "task succeeded");
     }
 }
 
 /// Marks a running task on `host` as failed with error summary `err`.
 pub fn finish_task_failed(host: &str, task_name: &str, err: &str) {
-    if current_event_sink().is_some() {
-        return;
-    }
-    let Some(tracker_arc) = PROGRESS_TRACKER.get() else {
-        return;
-    };
-    if let Ok(mut tracker) = tracker_arc.lock() {
-        let found = tracker
-            .tasks
-            .iter_mut()
-            .find(|t| t.host == host && t.task_name == task_name && !t.finished_printed);
-        if let Some(t) = found {
-            t.status = TaskStatus::Failed(err.to_string());
-        }
+    if !emit_event(ExecutionEvent::LogLine {
+        level: "error".to_string(),
+        message: format!("[{host}] {task_name}: {err}"),
+    }) {
+        tracing::warn!(host, task = task_name, error = err, "task failed");
     }
 }
 

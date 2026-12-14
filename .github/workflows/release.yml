@@ -158,7 +158,7 @@ jobs:
 
           ready=0
           for _ in $(seq 1 30); do
-            if docker exec "$CID" /usr/local/bin/rtkk healthcheck --url http://127.0.0.1:19912/api/v1/health >/dev/null 2>&1; then
+            if docker exec "$CID" /usr/local/bin/rtkk --healthcheck http://127.0.0.1:19912/api/v1/health >/dev/null 2>&1; then
               ready=1
               break
             fi
@@ -261,7 +261,7 @@ jobs:
           body: |
             Linux `x86_64` binary (`debian:13`) and container release (`debian:13-slim`, `:19912`).
 
-            ### CLI Binary
+            ### Daemon Binary
 
             Install latest:
 

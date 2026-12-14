@@ -1,60 +1,82 @@
 # A4 · Daemon HTTP / SSE 路由契约索引表
 
-本文档维护 `rtkk serve` 全部 `/api/v1/*` 路由的权威注册表。[scripts/check_routes.py](../../scripts/check_routes.py) 在 G1 门禁阶段对「第 1 节 · 已挂载路由表」与 `src/daemon/routes/**/*.rs` 源码实际注册路由执行**双向集合等价校验**：任何源码已挂载但未登记、或已登记但源码缺失的路由均直接阻断门禁。
+本文档维护 `rtkk` 纯 Daemon 全部 `/api/v1/*` 路由的权威注册表。[scripts/check_routes.py](../../scripts/check_routes.py) 在 G1 门禁阶段对「第 1 节 · 已挂载路由表」与 `src/daemon/routes/**/*.rs` 源码实际注册路由执行**双向集合等价校验**：任何源码已挂载但未登记、或已登记但源码缺失的路由均直接阻断门禁。
 
 ---
 
-## 1. 已挂载路由表（Mounted Routes · 共 39 条 · `check_routes.py` 双向强校验）
+## 1. 已挂载路由表（Mounted Routes · 共 61 条 · `check_routes.py` 双向强校验）
 
 <!-- MOUNTED_ROUTES_START -->
-| 方法 | 路由路径 | 鉴权级别 | 互斥级别 | 处理模块 | 所属步骤 | 接口摘要 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | `public` | `readonly` | `routes/health.rs` | Step 02 | 探活端点，返回 `{status: "ok", version, uptime_secs}` |
-| `POST` | `/api/v1/auth/login` | `public` | `readonly` | `routes/auth.rs` | Step 02 | 校验管理令牌并签发 `HttpOnly; SameSite=Strict` 会话 Cookie |
-| `POST` | `/api/v1/auth/logout` | `authenticated` | `readonly` | `routes/auth.rs` | Step 02 | 销毁当前内存会话并清除客户端 Cookie |
-| `GET` | `/api/v1/auth/me` | `authenticated` | `readonly` | `routes/auth.rs` | Step 02 | 返回当前认证状态、工作区绝对路径与服务端版本 |
-| `GET` | `/api/v1/system/overview` | `authenticated` | `readonly` | `routes/health.rs` | Step 02 | 返回工作区初始化状态、`configured` 就绪态、离线包统计、最近任务与活跃锁状态 |
-| `GET` | `/api/v1/jobs` | `authenticated` | `readonly` | `routes/jobs.rs` | Step 02 | 分页查询运行中与历史异步任务列表 `{items, next_cursor}` |
-| `GET` | `/api/v1/jobs/{id}` | `authenticated` | `readonly` | `routes/jobs.rs` | Step 02 | 获取单个任务元数据、起止时间戳、终态与节点汇总 |
-| `POST` | `/api/v1/jobs/{id}/cancel` | `authenticated` | `readonly` | `routes/jobs.rs` | Step 02 | 触发任务级取消句柄协作中止执行 |
-| `GET` | `/api/v1/jobs/{id}/events` | `authenticated` | `readonly` | `routes/jobs.rs` | Step 02 | SSE 事件流：先回放落盘 JSONL 历史帧，再无缝尾随实时事件 |
-| `GET` | `/api/v1/jobs/{id}/logs` | `authenticated` | `readonly` | `routes/jobs.rs` | Step 08 | 非流式结构化 JSON 日志与失败任务摘要查询（`after_seq`/`limit`/`tail`/`failed_only`） |
-| `GET` | `/api/v1/inventory` | `authenticated` | `readonly` | `routes/inventory.rs` | Step 04 | 读取 `configured` 状态、`********` 脱敏后的结构化配置、拓扑组与脱敏 YAML 原文 |
-| `PUT` | `/api/v1/inventory` | `authenticated` | `mutating` | `routes/inventory.rs` | Step 04 | 支持 JSON 或 `application/x-yaml` 原文件直传，无损保留密文、留存 `.bak` 并原子写回 |
-| `PATCH` | `/api/v1/inventory` | `authenticated` | `mutating` | `routes/inventory.rs` | Step 08 | 按 RFC 7396 JSON Merge Patch 深度增量合并集群拓扑与变量并原子落盘 |
-| `DELETE` | `/api/v1/inventory` | `authenticated` | `mutating` | `routes/inventory.rs` | Step 08 | 留存 `.bak` 后将 `configs/inventory.yaml` 原子重置为内嵌干净空态骨架 |
-| `PUT` | `/api/v1/inventory/ssh-key` | `authenticated` | `mutating` | `routes/inventory.rs` | Step 08 | 接收 PEM 私钥以 `0600` 托管至 `pki/ssh/id_ssh` 并写入 `ansible_ssh_private_key_file` |
-| `POST` | `/api/v1/inventory/validate` | `authenticated` | `readonly` | `routes/inventory.rs` | Step 04 | 只读校验候选 Inventory 并返回动态派生集群变量（不写盘） |
-| `POST` | `/api/v1/inventory/probe` | `authenticated` | `readonly` | `routes/inventory.rs` | Step 04 | 并发只读探测指定主机 SSH/`sudo`/`su`、Debian 13 版本、架构与网卡 |
-| `POST` | `/api/v1/templates/render` | `authenticated` | `readonly` | `routes/templates.rs` | Step 04 | 针对选定节点实时渲染 8 个 `.gtmpl` 模板及 `images.yaml`（共 9 项）并校验语法 |
-| `GET` | `/api/v1/artifacts/status` | `authenticated` | `readonly` | `routes/artifacts.rs` | Step 05 | 盘点二进制、归档、Debian 13 依赖包及镜像 `.tar` 的落盘与校验态 |
-| `POST` | `/api/v1/artifacts/download` | `authenticated` | `mutating` | `routes/artifacts.rs` | Step 05 | 异步触发 `download.yaml` 指定范围预下载任务，返回 `{job_id}` |
-| `POST` | `/api/v1/registry/ping` | `authenticated` | `readonly` | `routes/artifacts.rs` | Step 05 | 在线探测私库 HTTPS/HTTP 协议、Basic/Bearer 令牌交换与 Harbor 可达性 |
-| `POST` | `/api/v1/registry/pull` | `authenticated` | `mutating` | `routes/artifacts.rs` | Step 05 | 异步批量或按子集拉取上游 OCI 镜像至本地 `.tar`，返回 `{job_id}` |
-| `POST` | `/api/v1/registry/push` | `authenticated` | `mutating` | `routes/artifacts.rs` | Step 05 | 异步校验本地 `.tar`、自动建 Harbor 项目并推送私库，返回 `{job_id}` |
-| `GET` | `/api/v1/harbor/projects` | `authenticated` | `readonly` | `routes/harbor.rs` | Step 05 | 列出 Harbor 项目并与当前透明映射表及兜底项目执行对账 |
-| `POST` | `/api/v1/harbor/projects/sync` | `authenticated` | `mutating` | `routes/harbor.rs` | Step 05 | 幂等创建所有缺失的 Harbor 透明映射源站项目与兜底项目 |
-| `GET` | `/api/v1/harbor/projects/{project}/repositories` | `authenticated` | `readonly` | `routes/harbor.rs` | Step 05 | 查询指定 Harbor 项目下的仓库列表（支持关键词过滤） |
-| `GET` | `/api/v1/harbor/projects/{project}/artifacts` | `authenticated` | `readonly` | `routes/harbor.rs` | Step 05 | 查询指定 Harbor 项目与仓库下的 Artifact / Tag 元数据列表 |
-| `DELETE` | `/api/v1/harbor/projects/{project}/artifacts` | `authenticated` | `mutating` | `routes/harbor.rs` | Step 05 | 删除指定 Harbor 仓库下的目标 Artifact / Tag |
-| `POST` | `/api/v1/harbor/mirror/plan` | `authenticated` | `readonly` | `routes/harbor.rs` | Step 05 | 批量解析原始镜像地址，预览透明目标 Harbor 路径并检测是否已存在 |
-| `POST` | `/api/v1/harbor/mirror/import` | `authenticated` | `mutating` | `routes/harbor.rs` | Step 05 | 异步批量拉取上游镜像并导入 Harbor 透明映射目录，返回 `{job_id}` |
-| `POST` | `/api/v1/operations/prep-hosts` | `authenticated` | `mutating` | `routes/operations.rs` | Step 06 | 异步执行集群 `prep hosts` 主机名采集与 `/etc/hosts` 同步 |
-| `POST` | `/api/v1/operations/run` | `authenticated` | `dynamic` | `routes/operations.rs` | Step 06 | 异步执行内置 Playbook（仅 `tags: ["check"]` 为只读，其余加排他写锁） |
-| `GET` | `/api/v1/playbooks/{name}/outline` | `authenticated` | `readonly` | `routes/operations.rs` | Step 06 | 解析并返回 `deploy`/`cleanup`/`download` 的 Play、Task 与可选 Tags 树 |
-| `GET` | `/api/v1/pki/certificates` | `authenticated` | `readonly` | `routes/pki.rs` | Step 06 | 扫描 `pki/` 下公开证书 X.509 元数据（CN、SAN、到期日，绝不含私钥） |
-| `POST` | `/api/v1/pki/generate` | `authenticated` | `mutating` | `routes/pki.rs` | Step 06 | 在线签发 99y/1y 根 CA 或含 IP/DNS SAN 的叶证书落盘至 `pki/custom/` |
-| `POST` | `/api/v1/pki/verify` | `authenticated` | `readonly` | `routes/pki.rs` | Step 06 | 校验工作区路径内证书、私钥配对关系与根 CA 签名链 |
-| `GET` | `/api/v1/backups` | `authenticated` | `readonly` | `routes/pki.rs` | Step 06 | 列出 `rtkk_bak/` 下已回收的节点状态、`admin.conf` 与 PKI 备份文件清单 |
-| `GET` | `/api/v1/backups/archive` | `authenticated` | `readonly` | `routes/pki.rs` | Step 06 | 将 `rtkk_bak/` 流式压缩为 `.tar.gz` 下载并写入审计日志 |
-| `GET` | `/api/v1/backups/kubeconfig` | `authenticated` | `readonly` | `routes/pki.rs` | Step 08 | 直接导出已回收的首控节点 `admin.conf`（`application/x-yaml`） |
+| 方法 | 路由路径 | 鉴权级别 | 并发锁策略 | 处理模块 | 接口摘要 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/health` | `public` | 无锁 | `routes/health.rs` | 探活端点，返回 `{status: "ok", version, uptime_secs}` |
+| `POST` | `/api/v1/auth/login` | `public` | 无锁 | `routes/auth.rs` | 校验管理令牌并签发 `HttpOnly; SameSite=Strict` 会话 Cookie |
+| `POST` | `/api/v1/auth/logout` | `authenticated` | 无锁 | `routes/auth.rs` | 销毁当前内存会话并清除客户端 Cookie |
+| `GET` | `/api/v1/auth/me` | `authenticated` | 无锁 | `routes/auth.rs` | 返回认证状态、`<data_dir>` 绝对路径、监听地址与服务端版本 |
+| `GET` | `/api/v1/system/overview` | `authenticated` | 无锁 | `routes/health.rs` | 返回多集群总数、各健康态计数、活跃集群/全局任务数与共享 `downloads/` 缓存摘要 |
+| `GET` | `/api/v1/playbooks` | `authenticated` | 无锁 | `routes/operations.rs` | 列出 `builtin_assets` 中 6 份官方只读剧本及适用作用域与 SHA256 |
+| `GET` | `/api/v1/playbooks/{name}/outline` | `authenticated` | 无锁 | `routes/operations.rs` | 从 `builtin_assets` 静态编译指定剧本，返回 Play 列表、Task 树与可用 `tags` |
+| `GET` | `/api/v1/artifacts/status` | `authenticated` | 无锁 | `routes/artifacts.rs` | 盘点 `<data_dir>/downloads/{bin,tar,images}` 缓存文件、体积与镜像归档完整性 |
+| `POST` | `/api/v1/artifacts/download` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 异步执行全局 `download` 剧本预拉取离线二进制/Chart/镜像，返回 `{job_id}` |
+| `POST` | `/api/v1/artifacts/upload` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 流式接收二进制/归档/镜像 `.tar`（上限 `4 GiB`），实时计算 SHA256 并原子 `rename` 就位 |
+| `GET` | `/api/v1/jobs` | `authenticated` | 无锁 | `routes/jobs.rs` | 支持 `?scope=&cluster_id=&status=&cursor=` 分页检索 SQLite `jobs` |
+| `GET` | `/api/v1/jobs/{id}` | `authenticated` | 无锁 | `routes/jobs.rs` | 返回单个任务元数据与 `host_stats` |
+| `GET` | `/api/v1/jobs/{id}/events` | `authenticated` | 无锁 | `routes/jobs.rs` | SSE 事件流：先按 `seq ASC` 回放 SQLite `job_events`，再无缝衔接实时广播 |
+| `GET` | `/api/v1/jobs/{id}/logs` | `authenticated` | 无锁 | `routes/jobs.rs` | 非流式 JSON 增量日志与失败任务提取（`after_seq`/`limit`/`tail`/`failed_only`） |
+| `POST` | `/api/v1/jobs/{id}/cancel` | `authenticated` | 无锁 | `routes/jobs.rs` | 触发协作式 `JobCancelHandle` 取消运行中任务 |
+| `GET` | `/api/v1/clusters` | `authenticated` | 无锁 | `routes/clusters.rs` | 列出全部托管集群元数据与最新巡检健康分 |
+| `POST` | `/api/v1/clusters` | `authenticated` | 无锁 | `routes/clusters.rs` | 创建空白/预设集群或以 `application/x-yaml` 一键导入 `v0.0.7` `inventory.yaml` |
+| `GET` | `/api/v1/clusters/{cid}` | `authenticated` | 无锁 | `routes/clusters.rs` | 获取单个集群元数据与健康状态 |
+| `PATCH` | `/api/v1/clusters/{cid}` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 更新集群名称与描述 |
+| `DELETE` | `/api/v1/clusters/{cid}` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 抢占空闲集群锁后级联删除集群及其 12 表关联数据（有活跃任务返回 `409`） |
+| `POST` | `/api/v1/clusters/{cid}/clone` | `authenticated` | 无锁 | `routes/clusters.rs` | 克隆集群最新配置与清单（默认 `copy_secrets: false`，绝不复制证书与备份） |
+| `GET` | `/api/v1/clusters/{cid}/config` | `authenticated` | 无锁 | `routes/clusters.rs` | 返回脱敏结构化配置、派生变量与 12 位 SHA256 `secret_fingerprints` |
+| `PUT` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 全量替换集群配置并递增修订号，自动拆分敏感凭据加密入 `cluster_secrets` |
+| `PATCH` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 按 RFC 7396 Merge Patch 增量合并配置并递增修订号 |
+| `DELETE` | `/api/v1/clusters/{cid}/config` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 将集群配置重置为干净空态骨架（生成新修订） |
+| `GET` | `/api/v1/clusters/{cid}/config/export` | `authenticated` | 无锁 | `routes/clusters.rs` | 导出纯净脱敏 `.yaml` / `.json`（不含明文或绑定 `master.key` 的密文） |
+| `GET` | `/api/v1/clusters/{cid}/config/revisions` | `authenticated` | 无锁 | `routes/clusters.rs` | 分页列出集群历史配置修订快照 |
+| `POST` | `/api/v1/clusters/{cid}/config/rollback` | `authenticated` | `ClusterLock(cid)` | `routes/clusters.rs` | 生成 `source = 'rollback'` 新修订恢复历史拓扑，保留当前有效 `cluster_secrets` |
+| `POST` | `/api/v1/clusters/{cid}/config/validate` | `authenticated` | 无锁 | `routes/clusters.rs` | 只读校验候选集群配置并返回派生变量与告警 |
+| `POST` | `/api/v1/clusters/{cid}/config/probe` | `authenticated` | 无锁 | `routes/clusters.rs` | 并发只读探测集群主机 SSH/`sudo`/`su`、Debian 13 版本、架构与网卡 |
+| `PUT` | `/api/v1/clusters/{cid}/secrets/ssh-key` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 加密托管集群 SSH 私钥 PEM 与可选 `passphrase` 入 SQLite |
+| `DELETE` | `/api/v1/clusters/{cid}/secrets/ssh-key` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 清除集群托管的 SSH 私钥与口令 |
+| `PUT` | `/api/v1/clusters/{cid}/secrets/registry-ca` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 加密托管集群私有镜像仓库自签 CA 证书 PEM |
+| `DELETE` | `/api/v1/clusters/{cid}/secrets/registry-ca` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 清除集群托管的私库 CA 证书 |
+| `GET` | `/api/v1/clusters/{cid}/manifests` | `authenticated` | 无锁 | `routes/cluster_assets.rs` | 按 `apply_order ASC` 列出集群自定义 K8s 清单 |
+| `PUT` | `/api/v1/clusters/{cid}/manifests/{name}` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 在线创建或更新集群自定义清单（含 `enabled`/`apply_order`/`is_template`） |
+| `DELETE` | `/api/v1/clusters/{cid}/manifests/{name}` | `authenticated` | `ClusterLock(cid)` | `routes/cluster_assets.rs` | 删除集群指定自定义清单 |
+| `POST` | `/api/v1/clusters/{cid}/templates/render` | `authenticated` | 无锁 | `routes/templates.rs` | 针对集群节点实时渲染 8 份内置 `.gtmpl`、`specs/images.yaml` 与已启用自定义清单 |
+| `POST` | `/api/v1/clusters/{cid}/registry/ping` | `authenticated` | 无锁 | `routes/artifacts.rs` | 注入集群内存 CA 与凭据在线探测私库 `/v2/` 与 Harbor 可达性 |
+| `POST` | `/api/v1/clusters/{cid}/registry/pull` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 异步按集群镜像清单拉取上游 OCI 镜像至共享 `downloads/images/` |
+| `POST` | `/api/v1/clusters/{cid}/registry/push` | `authenticated` | `ClusterLock` + `GlobalArtifacts::Read` | `routes/artifacts.rs` | 异步校验本地 `.tar`、建项并推送至集群私有镜像仓库 |
+| `GET` | `/api/v1/clusters/{cid}/harbor/projects` | `authenticated` | 无锁 | `routes/harbor.rs` | 列出集群私库 Harbor 项目并与透明映射规则对账 |
+| `POST` | `/api/v1/clusters/{cid}/harbor/projects/sync` | `authenticated` | 无锁 | `routes/harbor.rs` | 幂等创建缺失的 Harbor 透明映射源站项目与兜底项目 |
+| `GET` | `/api/v1/clusters/{cid}/harbor/projects/{project}/repositories` | `authenticated` | 无锁 | `routes/harbor.rs` | 查询指定 Harbor 项目下的仓库列表 |
+| `GET` | `/api/v1/clusters/{cid}/harbor/projects/{project}/artifacts` | `authenticated` | 无锁 | `routes/harbor.rs` | 查询指定 Harbor 仓库下的 Artifact / Tag 列表 |
+| `DELETE` | `/api/v1/clusters/{cid}/harbor/projects/{project}/artifacts` | `authenticated` | 无锁 | `routes/harbor.rs` | 删除指定 Harbor 仓库下的目标 Artifact / Tag |
+| `POST` | `/api/v1/clusters/{cid}/harbor/mirror/plan` | `authenticated` | 无锁 | `routes/harbor.rs` | 批量解析原始镜像地址并预览 Harbor 透明目标路径 |
+| `POST` | `/api/v1/clusters/{cid}/harbor/mirror/import` | `authenticated` | `GlobalArtifacts::Write` | `routes/harbor.rs` | 异步拉取上游镜像并导入集群 Harbor 透明映射目录 |
+| `POST` | `/api/v1/clusters/{cid}/operations/run` | `authenticated` | 动态分作用域锁 | `routes/operations.rs` | 异步执行集群官方剧本（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`） |
+| `POST` | `/api/v1/clusters/{cid}/operations/prep-hosts` | `authenticated` | `ClusterLock(cid)` | `routes/operations.rs` | 异步执行集群主机名采集与 `/etc/hosts` 同步 |
+| `GET` | `/api/v1/clusters/{cid}/jobs` | `authenticated` | 无锁 | `routes/jobs.rs` | 分页检索指定集群的历史与运行中任务 |
+| `POST` | `/api/v1/clusters/{cid}/inspections/run` | `authenticated` | 避让 `ClusterLock(cid)` | `routes/inspections.rs` | 立即执行 12 项只读健康探针并落库评分与去重 `harden_tags`（写锁忙返 `409`） |
+| `GET` | `/api/v1/clusters/{cid}/inspections/latest` | `authenticated` | 无锁 | `routes/inspections.rs` | 查询集群最新一次 12 项巡检报告 |
+| `GET` | `/api/v1/clusters/{cid}/inspections` | `authenticated` | 无锁 | `routes/inspections.rs` | 分页查询集群历史巡检报告 |
+| `PATCH` | `/api/v1/clusters/{cid}/monitoring` | `authenticated` | 无锁 | `routes/inspections.rs` | 开关定时巡检与调整周期（强制 `monitor_interval_s >= 300`） |
+| `GET` | `/api/v1/clusters/{cid}/pki/certificates` | `authenticated` | 无锁 | `routes/pki.rs` | 读取 SQLite `certificates` 公开元数据（严禁查询私钥密文列） |
+| `POST` | `/api/v1/clusters/{cid}/pki/generate` | `authenticated` | `ClusterLock(cid)` | `routes/pki.rs` | 内存签发 ECDSA P-256 CA 或叶证书并加密私钥存入 SQLite |
+| `POST` | `/api/v1/clusters/{cid}/pki/verify` | `authenticated` | 无锁 | `routes/pki.rs` | 内存校验 SQLite 中证书、私钥匹配与 CA 签名链 |
+| `GET` | `/api/v1/clusters/{cid}/backups` | `authenticated` | 无锁 | `routes/pki.rs` | 列出集群加密灾备快照清单（仅元数据） |
+| `GET` | `/api/v1/clusters/{cid}/backups/archive` | `authenticated` | 无锁 | `routes/pki.rs` | 审计日志落盘后在内存中解密并流式打包导出集群 `.tar.gz` 备份归档 |
+| `GET` | `/api/v1/clusters/{cid}/backups/kubeconfig` | `authenticated` | 无锁 | `routes/pki.rs` | 审计日志落盘后在内存中解密并导出首控节点 `admin.conf` |
 <!-- MOUNTED_ROUTES_END -->
 
 ---
 
-## 2. Stage B 待挂载路由预登记全表（Planned Routes · 剩余 0 条）
+## 2. 待挂载路由预登记全表（Planned Routes · 剩余 0 条）
 
 <!-- PLANNED_ROUTES_START -->
-| 方法 | 路由路径 | 鉴权级别 | 互斥级别 | 目标处理模块 | 交付步骤 | 接口摘要 |
+| 方法 | 路由路径 | 鉴权级别 | 并发锁策略 | 目标处理模块 | 交付步骤 | 接口摘要 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 <!-- PLANNED_ROUTES_END -->

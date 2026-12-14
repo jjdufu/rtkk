@@ -975,6 +975,7 @@ async fn ensure_harbor_mirror_projects_deduplicates_handles_201_409_and_warns_on
         harbor_project_public: false,
         scheme: Some("http".to_string()),
         ca_cert_file: None,
+        ca_cert_pem: None,
     };
 
     // 1) First run: 22 mirror mappings deduplicate to 17 unique Harbor projects (all 201 Created)

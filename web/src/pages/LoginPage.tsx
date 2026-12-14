@@ -105,7 +105,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
                 控制台认证
               </h1>
               <p className="text-xs m-0 mt-0.5 font-mono-code" style={{ color: "var(--text-muted)" }}>
-                .rtkk-daemon/admin.token
+                admin.token
               </p>
             </div>
           </div>

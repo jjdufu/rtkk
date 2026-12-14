@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage B · Step 07 Gate: Standalone Docker Compose (:19912) lifecycle & offline Park UI Playwright E2E (C28, C29).
+# Stage B · Step 07 Gate: Single-volume /data Docker Compose (:19912) lifecycle & offline multi-cluster Park UI E2E (C28, C29, C42).
 set -euo pipefail
 
 # shellcheck source=scripts/gate/lib.sh
@@ -32,13 +32,13 @@ python3 "${REPO_ROOT}/scripts/web-guard.py"
 )
 
 test_playwright_parkui_offline_e2e() {
-  local token_file="${GATE_WORK_DIR}/.rtkk-daemon/admin.token"
-  "$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon-e2e.log" serve \
+  local token_file="${GATE_WORK_DIR}/admin.token"
+  "$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon-e2e.log" \
     --listen "$GATE_BIND_ADDR" \
-    --work-dir "$GATE_WORK_DIR" \
+    --data-dir "$GATE_WORK_DIR" \
     --token-file "$token_file" &
   local pid=$!
-  gate_register_pid "$pid"
+  trap "kill -TERM ${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true" EXIT
   wait_daemon_ready "${GATE_BASE_URL}/api/v1/health" 20
 
   local admin_token
@@ -61,7 +61,6 @@ test_compose_lifecycle_19912() {
     return 1
   fi
 
-  # Copy compose stack into sandbox so runtime data/logs/backups never dirty working tree
   local compose_sb="${GATE_TMP_DIR}/compose-stack"
   cp -R "${REPO_ROOT}/deploy/compose" "$compose_sb"
 
@@ -88,30 +87,33 @@ EOF
   status_out="$(bash "${compose_sb}/scripts/status.sh")"
   assert_contains "$status_out" "${GATE_PORT}" "status.sh must report mapped host port"
 
-  assert_file_exists "${compose_sb}/data/configs/inventory.yaml"
-  if [[ "$(id -u)" -eq 0 ]]; then
-    assert_file_exists "${compose_sb}/data/.rtkk-daemon/admin.token"
-    assert_file_mode "${compose_sb}/data/.rtkk-daemon" "700"
-    assert_file_mode "${compose_sb}/data/.rtkk-daemon/admin.token" "600"
-    if [[ ! -d "${compose_sb}/data/pki" ]]; then
-      echo "Assertion failed: expected directory '${compose_sb}/data/pki' to exist" >&2
+  # Inspect /data security invariants inside the single-volume container
+  docker exec rtkk-daemon test -f /data/rtkk.db
+  docker exec rtkk-daemon test -f /data/master.key
+  docker exec rtkk-daemon test -f /data/admin.token
+  docker exec rtkk-daemon test -f /data/known_hosts
+  docker exec rtkk-daemon test -d /data/downloads
+
+  local data_mode db_mode key_mode token_mode
+  data_mode="$(docker exec rtkk-daemon stat -c '%a' /data)"
+  db_mode="$(docker exec rtkk-daemon stat -c '%a' /data/rtkk.db)"
+  key_mode="$(docker exec rtkk-daemon stat -c '%a' /data/master.key)"
+  token_mode="$(docker exec rtkk-daemon stat -c '%a' /data/admin.token)"
+  assert_eq "$data_mode" "700" "/data inside container must be mode 700"
+  assert_eq "$db_mode" "600" "/data/rtkk.db inside container must be mode 600"
+  assert_eq "$key_mode" "600" "/data/master.key inside container must be mode 600"
+  assert_eq "$token_mode" "600" "/data/admin.token inside container must be mode 600"
+
+  # Ensure zero legacy configs/pki/rtkk_bak directories exist inside /data
+  local legacy
+  for legacy in configs pki rtkk_bak; do
+    if docker exec rtkk-daemon test -e "/data/${legacy}"; then
+      echo "Forbidden legacy path /data/${legacy} found in container" >&2
       return 1
     fi
-    assert_file_mode "${compose_sb}/data/pki" "700"
-  else
-    docker exec rtkk-daemon test -f /data/.rtkk-daemon/admin.token
-    docker exec rtkk-daemon test -d /data/pki
-    local daemon_dir_mode token_file_mode pki_dir_mode
-    daemon_dir_mode="$(docker exec rtkk-daemon stat -c '%a' /data/.rtkk-daemon)"
-    token_file_mode="$(docker exec rtkk-daemon stat -c '%a' /data/.rtkk-daemon/admin.token)"
-    pki_dir_mode="$(docker exec rtkk-daemon stat -c '%a' /data/pki)"
-    assert_eq "$daemon_dir_mode" "700" "/data/.rtkk-daemon inside container must be mode 700"
-    assert_eq "$token_file_mode" "600" "/data/.rtkk-daemon/admin.token inside container must be mode 600"
-    assert_eq "$pki_dir_mode" "700" "/data/pki inside container must be mode 700"
-  fi
+  done
 
   bash "${compose_sb}/scripts/down.sh"
-  assert_file_exists "${compose_sb}/data/configs/inventory.yaml"
   bash "${compose_sb}/scripts/remove.sh"
   trap - EXIT
 }

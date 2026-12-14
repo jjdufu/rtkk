@@ -8,7 +8,7 @@
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 删除 | [src/cli.rs](../../src/cli.rs) / [src/logging/progress.rs](../../src/logging/progress.rs) | 移除全部运维 CLI 子命令实现与终端自适应进度条渲染器 |
+| `orchestrator` | 删除 | `src/cli.rs` / `src/logging/progress.rs` | 移除全部运维 CLI 子命令实现与终端自适应进度条渲染器 |
 | `orchestrator` | 新建 / 修改 | `src/args.rs` / [src/main.rs](../../src/main.rs) / [src/lib.rs](../../src/lib.rs) | 实现扁平化纯 Daemon 启动参数解析（`--listen`、`--data-dir`、`--token-file`、`--master-key-file`、`--healthcheck`、`-l/--log-file`、`--version`） |
 | `orchestrator` | 修改 | [Cargo.toml](../../Cargo.toml) / `Cargo.lock` / [docs/standards/A6-DEPENDENCY-BASELINE.md](../../docs/standards/A6-DEPENDENCY-BASELINE.md) | 移除不再使用的 `terminal_size` 依赖；更新测试目标列表（移除或迁移 `prep_and_cli_tests` 中的旧 CLI 子命令断言至纯 API/引擎测试） |
 | `orchestrator` | 修改 | [src/daemon/routes/mod.rs](../../src/daemon/routes/mod.rs) | 卸载旧单集群路由，统一挂载全局路由与 `/api/v1/clusters/{cid}/*` 路由树 |
@@ -16,7 +16,7 @@
 | `squad-daemon` | 新建 | `src/daemon/routes/clusters.rs` | 多集群生命周期 CRUD、克隆（`copy_secrets` 开关）、结构化/YAML/Merge-Patch 配置读写、脱敏导出、修订历史列表与保留当前有效凭据的回滚 |
 | `squad-daemon` | 新建 | `src/daemon/routes/cluster_assets.rs` | 集群托管凭据（`secrets/ssh-key` 支持 PEM + 可选 `passphrase`、`secrets/registry-ca`）与自定义清单（`manifests` 在线增删改排序） |
 | `squad-daemon` | 新建 | `src/daemon/routes/inspections.rs` | 按需触发巡检（`inspections/run`）、最新/分页历史报告查询与定时巡检策略开关（`PATCH .../monitoring`） |
-| `squad-daemon` | 删除 / 修改 | 删除 [src/daemon/routes/inventory.rs](../../src/daemon/routes/inventory.rs)；修改 `src/daemon/routes/{health,artifacts,jobs,templates,harbor,operations,pki}.rs` | 全局离线制品新增流式原子上传 `POST /api/v1/artifacts/upload`；模板预览、私库同步、Harbor 治理、剧本运行（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`）、PKI 与鉴权审计解密备份导出全部迁移至 `/api/v1/clusters/{cid}/*` |
+| `squad-daemon` | 删除 / 修改 | 删除 `src/daemon/routes/inventory.rs`；修改 `src/daemon/routes/{health,artifacts,jobs,templates,harbor,operations,pki}.rs` | 全局离线制品新增流式原子上传 `POST /api/v1/artifacts/upload`；模板预览、私库同步、Harbor 治理、剧本运行（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`）、PKI 与鉴权审计解密备份导出全部迁移至 `/api/v1/clusters/{cid}/*` |
 
 ---
 

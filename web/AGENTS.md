@@ -12,25 +12,31 @@
 
 ---
 
-## 2. TypeScript 严格模式与无障碍原语
+## 2. 多集群六大工作区信息架构
+
+1. **全局集群上下文与切换器**：`src/hooks/useActiveCluster.tsx` 持久化当前活跃 `cluster_id`；顶栏 `src/components/ClusterSwitcher.tsx` 基于 `@ark-ui/react` 提供多集群切换、`新建集群`、`导入配置`（`inventory.yaml`）、`克隆集群` 与 `删除集群`。
+2. **六大托管工作区路由**：
+   - `/overview`（`集群总览`）：多集群态势卡片、当前集群 12 项基础设施健康探针网格、定时巡检策略及 `优化加固` 标签联动；
+   - `/studio`（`集群配置`）：节点拓扑、基础参数、Master/Worker/etcd 角色分档（`role_vars`）、SSH 私钥与私库 CA 密文托管、自定义清单编辑器及双栏修订对比回滚；
+   - `/templates`（`模板预览`）：目标节点切换、内置 `.gtmpl` / `images.yaml` / 自定义清单实时渲染与 SHA256 摘要；
+   - `/artifacts`（`制品与私库`）：全局共享 `<data_dir>/downloads/` 读写锁状态、流式 `上传制品`、`拉取制品`、私库探测/同步与 Harbor 透明镜像治理；
+   - `/operations`（`部署与运维`）：`部署集群` / `优化加固` / `扩容节点` / `缩容节点` / `清理集群` 五大动作卡片、SSE 实时事件流、节点任务矩阵与失败任务 `stderr` 定位器；
+   - `/pki`（`证书与备份`）：SQLite 证书有效期倒计时、`签发证书` / `校验链`、加密快照清单与 `下载归档` / `导出凭据`。
+
+---
+
+## 3. TypeScript 严格模式与无障碍原语
 
 1. **零静态绕过**：`tsconfig.json` 开启 `strict: true` 与 `noUncheckedIndexedAccess: true`；严禁出现 `: any`、`as any`、`<any>`、`@ts-ignore`、`@ts-expect-error`、`eslint-disable`。
-2. **零原生阻塞控件**：严禁使用 `<select>`、`alert()`、`confirm()`、`prompt()`。下拉框、模态确认框、侧边抽屉、标签页、复选框（含过滤可见行 `indeterminate` 半选态）与开关统一基于 `@ark-ui/react` 封装，具备完整键盘焦点环与 `Tab` / `Arrow` / `Enter` / `Escape` 导航。
+2. **零原生阻塞控件**：严禁使用 `<select>`、`alert()`、`confirm()`、`prompt()`。下拉框、模态确认框、侧边抽屉、标签页、复选框与开关统一基于 `@ark-ui/react` 封装，具备完整键盘焦点环与 `Tab` / `Arrow` / `Enter` / `Escape` 导航。
 
 ---
 
-## 3. Park UI 双色 Token、响应式与四态覆盖
+## 4. Park UI 双色 Token、响应式与微文案
 
-1. **语义变量与对比度**：`src/styles/tokens.css` 必须包含 `[hidden] { display: none !important; }`、`:root`（Light）与 `[data-theme="dark"]`（Dark）语义变量表；Theme Editor 动态计算 `--accent-fg` 保证前景与背景对比度 `>= 4.5:1`。
-2. **等宽数字对齐**：所有 IP、端口、CIDR、字节体积、数量、耗时、时间戳与版本号统一应用 `.tabular-nums`（`font-variant-numeric: tabular-nums`）。
-3. **页面四态与视口弹性**：所有业务页面覆盖骨架加载态、空状态、错误 `重试` 态与正常数据态；`< 768px` 窄屏视口侧栏转为模态抽屉，零横向滚动溢出。
-
----
-
-## 4. 产品级极简微文案
-
-1. **控件文案**：按钮、导航项与标签页仅用 2–4 字动词或领域名词（如 `登录`、`刷新`、`校验`、`保存`、`探测私库`、`部署集群`、`清理集群`、`签发证书`、`导出备份`），严禁出现 `点击`、`点此`、`选择`、`Click to`、`Press to` 等操作修饰词。
-2. **表单与弹窗**：输入框标签仅写字段名，占位符仅给字面格式示例（如 `10.0.0.10/rtkk`）；高危确认框在正文陈述后果并要求输入确认词 `CLEANUP`，底部按钮使用 `取消` / `确认清理`。
+1. **语义变量与对比度**：`src/styles/tokens.css` 必须包含 `[hidden] { display: none !important; }`、`:root`（Light）与 `[data-theme="dark"]`（Dark）语义变量表；前景与背景对比度 `>= 4.5:1`。
+2. **等宽数字对齐与窄屏零溢出**：所有 IP、端口、CIDR、字节体积、数量、耗时、时间戳、倒计时与 SHA256 摘要统一应用 `.tabular-nums`；所有页面覆盖加载、空态、错误 `重试` 与正常四态，`< 768px` 视口零横向滚动溢出。
+3. **产品级极简微文案**：按钮、导航项与标签页仅用 2–4 字简练动词或领域名词；占位符仅给字面格式示例；高危操作模态框在正文陈述后果并保持按钮简短（`取消` / `删除` / `缩容` / `清理集群`）。
 
 ---
 

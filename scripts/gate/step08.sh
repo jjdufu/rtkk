@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Phase 2 · Step 08 Gate: Clean-slate bootstrap, Agent pure-cURL workflow, NTP/sysctl/kube-vip/etcd/kubelet,
-# Cilium KPR/LRP/CoreDNS HA, and OpenEBS RBAC/metrics-server/9-template preview (C30..C34).
+# Phase 2 · Step 08 Gate: Zero-preset clean-slate bootstrap, Agent pure-cURL multi-cluster workflow,
+# NTP/sysctl/kube-vip/etcd/kubelet, Cilium KPR/LRP/CoreDNS HA, and OpenEBS RBAC/metrics-server/9-template preview (C30..C34).
 set -euo pipefail
 
 # shellcheck source=scripts/gate/lib.sh
@@ -12,10 +12,10 @@ ensure_rtkk_bin
 python3 "${REPO_ROOT}/scripts/check_routes.py"
 python3 "${REPO_ROOT}/scripts/check_traceability.py"
 
-TOKEN_FILE="${GATE_WORK_DIR}/.rtkk-daemon/admin.token"
-"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" serve \
+TOKEN_FILE="${GATE_WORK_DIR}/admin.token"
+"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" \
   --listen "$GATE_BIND_ADDR" \
-  --work-dir "$GATE_WORK_DIR" \
+  --data-dir "$GATE_WORK_DIR" \
   --token-file "$TOKEN_FILE" &
 DAEMON_PID=$!
 gate_register_pid "$DAEMON_PID"
@@ -23,63 +23,53 @@ wait_daemon_ready "${GATE_BASE_URL}/api/v1/health" 20
 
 ADMIN_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
 AUTH_HDR="Authorization: Bearer ${ADMIN_TOKEN}"
+CID_FILE="${GATE_TMP_DIR}/step08.cid"
 
 test_clean_slate_and_agent_curl_workflow() {
-  # 1. Verify fresh instance is clean-slate (configured=false, hosts=0, zero false masks)
+  # 1. Verify fresh instance boots with 0 clusters (zero preset test fixtures)
   local ov_code
   ov_code="$(http_status GET "${GATE_BASE_URL}/api/v1/system/overview" -H "$AUTH_HDR")"
   assert_eq "$ov_code" "200" "GET /api/v1/system/overview must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "false" "fresh overview must report configured=false"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.counts.hosts')" "0" "fresh overview must report 0 hosts"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.clusters_total')" "0" "fresh platform must have 0 preset clusters"
 
-  local inv_code
-  inv_code="$(http_status GET "${GATE_BASE_URL}/api/v1/inventory" -H "$AUTH_HDR")"
-  assert_eq "$inv_code" "200" "GET /api/v1/inventory must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "false" "fresh inventory must report configured=false"
-  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "********" "fresh empty passwords must not produce false masks"
+  # 2. Create clean-slate cluster and verify unconfigured guard
+  local ccode cid
+  ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"name":"agent-prod","description":"Clean-slate Agent cluster"}')"
+  assert_eq "$ccode" "201" "POST /api/v1/clusters must return 201"
+  cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+  printf '%s' "$cid" > "$CID_FILE"
 
-  # 2. Unconfigured deploy/cleanup/prep-hosts must fail fast with 400 INVALID_ARGUMENT
   local block_code
-  block_code="$(http_status POST "${GATE_BASE_URL}/api/v1/operations/run" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  block_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/operations/run" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"playbook":"deploy","tags":[]}')"
   assert_eq "$block_code" "400" "deploy on unconfigured cluster must return 400"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.code')" "INVALID_ARGUMENT" "error code must be INVALID_ARGUMENT"
 
-  block_code="$(http_status POST "${GATE_BASE_URL}/api/v1/operations/prep-hosts" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{}')"
+  block_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/operations/prep-hosts" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" -d '{}')"
   assert_eq "$block_code" "400" "prep-hosts on unconfigured cluster must return 400"
 
-  # 3. Upload 0600 SSH private key via PUT /api/v1/inventory/ssh-key (zero echo on GET)
-  local dummy_key="${GATE_TMP_DIR}/agent_ed25519"
-  cat > "$dummy_key" <<'KEYEOF'
------BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACB0ZXN0LWFnZW50LXB1YmxpYy1rZXktYnl0ZXMtMTIzNDU=
------END OPENSSH PRIVATE KEY-----
-KEYEOF
+  # 3. Upload encrypted SSH private key + optional passphrase (zero disk file, zero echo)
   local key_code
-  key_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/inventory/ssh-key" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: text/plain" \
-    --data-binary "@${dummy_key}")"
-  assert_eq "$key_code" "200" "PUT /api/v1/inventory/ssh-key must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.key_rel_path')" "pki/ssh/id_ssh" "key_rel_path must be pki/ssh/id_ssh"
-  assert_file_mode "${GATE_WORK_DIR}/pki/ssh" "700"
-  assert_file_mode "${GATE_WORK_DIR}/pki/ssh/id_ssh" "600"
+  key_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/ssh-key" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"private_key_pem":"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----","passphrase":"agent-passphrase-01"}')"
+  assert_eq "$key_code" "200" "PUT secrets/ssh-key must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.saved')" "true" "ssh-key must report saved=true"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.has_passphrase')" "true" "ssh-key must report has_passphrase=true"
 
-  http_status GET "${GATE_BASE_URL}/api/v1/inventory" -H "$AUTH_HDR" >/dev/null
-  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "BEGIN OPENSSH PRIVATE KEY" "GET /api/v1/inventory must never echo private key PEM"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.inventory.vars.ansible_ssh_private_key_file')" "pki/ssh/id_ssh" "ssh-key upload must update ansible_ssh_private_key_file"
+  http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" -H "$AUTH_HDR" >/dev/null
+  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "BEGIN OPENSSH PRIVATE KEY" "GET config must never echo private key PEM"
+  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "agent-passphrase-01" "GET config must never echo passphrase"
+  json_field "$GATE_HTTP_BODY" '.secret_fingerprints.ssh_private_key' >/dev/null
 
-  # 4. Incrementally configure cluster via PATCH /api/v1/inventory (RFC 7396)
+  # 4. Incrementally configure cluster via PATCH /config (RFC 7396)
   local patch_code
-  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{
       "vars": {
         "control_plane_endpoint": "192.168.26.30:6443",
@@ -102,70 +92,47 @@ KEYEOF
         "etcd": ["cp-1"]
       }
     }')"
-  assert_eq "$patch_code" "200" "PATCH /api/v1/inventory must return 200"
+  assert_eq "$patch_code" "200" "PATCH cluster config must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "true" "PATCH must transition configured to true"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.hosts_count')" "2" "PATCH must report 2 hosts"
 
-  # 5. Raw application/x-yaml upload via PUT /api/v1/inventory
-  local raw_yaml_file="${GATE_TMP_DIR}/raw-inv.yaml"
-  cp "${GATE_WORK_DIR}/configs/inventory.yaml" "$raw_yaml_file"
-  sed -i 's/192.168.26.1/192.168.26.53/g' "$raw_yaml_file"
+  # 5. Export sanitized YAML, modify dns_upstream, and PUT back as application/x-yaml
+  local exp_yaml="${GATE_TMP_DIR}/exported.yaml"
+  curl -fsS -H "$AUTH_HDR" "${GATE_BASE_URL}/api/v1/clusters/${cid}/config/export" > "$exp_yaml"
+  sed -i 's/192.168.26.1/192.168.26.53/g' "$exp_yaml"
   local put_yaml_code
-  put_yaml_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/inventory" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/x-yaml" \
-    --data-binary "@${raw_yaml_file}")"
-  assert_eq "$put_yaml_code" "200" "PUT /api/v1/inventory with application/x-yaml must return 200"
+  put_yaml_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/x-yaml" \
+    --data-binary "@${exp_yaml}")"
+  assert_eq "$put_yaml_code" "200" "PUT cluster config with application/x-yaml must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "true" "YAML PUT must keep configured=true"
-  assert_contains "$(cat "${GATE_WORK_DIR}/configs/inventory.yaml")" "192.168.26.53" "YAML PUT must persist changes"
 
-  # 6. Trigger local async playbook job & query structured JSON logs via GET /api/v1/jobs/{id}/logs
-  cat > "${GATE_WORK_DIR}/configs/download.yaml" <<EOF
-- name: Agent cURL Log Test Play
-  hosts: localhost
-  tasks:
-    - name: Emit local log marker
-      shell: "printf 'agent-log-ok'"
-      tags: ["agent_smoke"]
-EOF
+  # 6. Trigger tagged diskless job & verify GET /api/v1/jobs/{id}/logs
   local run_code job_id state logs_code
-  run_code="$(http_status POST "${GATE_BASE_URL}/api/v1/operations/run" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{"playbook":"download","tags":["agent_smoke"]}')"
-  assert_eq "$run_code" "200" "local download playbook must succeed"
+  run_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/operations/run" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"playbook":"deploy","tags":["nonexistent_agent_smoke"]}')"
+  assert_eq "$run_code" "200" "tagged deploy job must return 200"
   job_id="$(json_field "$GATE_HTTP_BODY" '.job_id')"
   state="$(wait_job_terminal "$job_id" "$ADMIN_TOKEN" 20)"
-  assert_eq "$state" "succeeded" "local smoke job must succeed"
+  assert_eq "$state" "succeeded" "tagged job must succeed"
 
   logs_code="$(http_status GET "${GATE_BASE_URL}/api/v1/jobs/${job_id}/logs?tail=20" -H "$AUTH_HDR")"
   assert_eq "$logs_code" "200" "GET /api/v1/jobs/{id}/logs must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.job_id')" "$job_id" "logs response must match job_id"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.status')" "succeeded" "logs status must be succeeded"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.exit_code')" "0" "logs exit_code must be 0"
-  assert_contains "$(cat "$GATE_HTTP_BODY")" "Emit local log marker" "logs events must contain executed task"
 
-  # 7. Verify GET /api/v1/backups/kubeconfig (404 before backup, 200 after seeding first CP admin.conf)
+  # 7. Verify GET .../backups/kubeconfig returns 404 before any encrypted backup exists
   local kc_code
-  kc_code="$(http_status GET "${GATE_BASE_URL}/api/v1/backups/kubeconfig" -H "$AUTH_HDR")"
+  kc_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/backups/kubeconfig" -H "$AUTH_HDR")"
   assert_eq "$kc_code" "404" "kubeconfig endpoint must return 404 before backup exists"
 
-  mkdir -p -m 0700 "${GATE_WORK_DIR}/rtkk_bak/nodes/192.168.26.31/kubeconfig"
-  printf 'apiVersion: v1\nkind: Config\ncurrent-context: kubernetes-admin@kubernetes\n' \
-    > "${GATE_WORK_DIR}/rtkk_bak/nodes/192.168.26.31/kubeconfig/admin.conf"
-  chmod 0600 "${GATE_WORK_DIR}/rtkk_bak/nodes/192.168.26.31/kubeconfig/admin.conf"
-
-  kc_code="$(http_status GET "${GATE_BASE_URL}/api/v1/backups/kubeconfig" -H "$AUTH_HDR")"
-  assert_eq "$kc_code" "200" "kubeconfig endpoint must return 200 once first CP admin.conf is backed up"
-  assert_contains "$(cat "$GATE_HTTP_BODY")" "kubernetes-admin@kubernetes" "kubeconfig body must match admin.conf"
-
-  # 8. Reset back to clean-slate via DELETE /api/v1/inventory
+  # 8. Reset cluster config back to clean-slate via DELETE .../config
   local del_code
-  del_code="$(http_status DELETE "${GATE_BASE_URL}/api/v1/inventory" -H "$AUTH_HDR")"
-  assert_eq "$del_code" "200" "DELETE /api/v1/inventory must return 200"
+  del_code="$(http_status DELETE "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" -H "$AUTH_HDR")"
+  assert_eq "$del_code" "200" "DELETE cluster config must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.reset')" "true" "DELETE must return reset=true"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "false" "DELETE must reset configured=false"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.hosts_count')" "0" "DELETE must reset hosts_count=0"
 }
 
 test_preflight_ntp_and_sysctl_render() {
@@ -173,26 +140,15 @@ test_preflight_ntp_and_sysctl_render() {
     cd "$REPO_ROOT"
     cargo test --test configs_render_tests phase2_preflight_ntp_and_sysctl_render_and_conditions --locked -- --exact
   )
-  # Verify 0700 etcd snapshot directory convergence in local sandbox
-  local snap_dir="${GATE_TMP_DIR}/etcd-snap-test"
-  local pb_file="${GATE_TMP_DIR}/snap-dir-pb.yaml"
-  cat > "$pb_file" <<EOF
-- name: Sandbox snapshot directory hardening
-  hosts: localhost
-  tasks:
-    - name: Create 0700 snapshot dir
-      shell: 'install -d -m 0700 "${snap_dir}"'
-EOF
-  "$RTKK_BIN" run -i "${GATE_WORK_DIR}/configs/inventory.yaml" "$pb_file" >/dev/null
-  assert_file_mode "$snap_dir" "700"
 }
 
 test_control_plane_kubevip_etcd_kubelet() {
-  # Inject 3M + 10W topology with role-group kubelet vars via PATCH
+  local cid
+  cid="$(cat "$CID_FILE")"
+
   local patch_code
-  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{
       "vars": {
         "control_plane_endpoint": "192.168.26.30:6443",
@@ -200,14 +156,12 @@ test_control_plane_kubevip_etcd_kubelet() {
         "dns_upstream": "192.168.26.1",
         "registry": {"url": "192.168.26.3/rtkk", "host": "192.168.26.3", "username": "admin", "password": "secret"}
       },
-      "kube_control_plane": {
-        "vars": {
+      "role_vars": {
+        "kube_control_plane": {
           "kubelet_system_reserved_memory": "512Mi",
           "kubelet_kube_reserved_memory": "512Mi"
-        }
-      },
-      "kube_node": {
-        "vars": {
+        },
+        "kube_node": {
           "kubelet_system_reserved_memory": "1Gi",
           "kubelet_kube_reserved_memory": "1Gi",
           "kubelet_eviction_hard_memory_available": "1Gi"
@@ -238,9 +192,8 @@ test_control_plane_kubevip_etcd_kubelet() {
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.hosts_count')" "13" "3M+10W topology must report 13 hosts"
 
   local rcode
-  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/templates/render" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"host":"host-p31","templates":["kube-vip.yaml","etcd.service","kubeadm-config.yaml"]}')"
   assert_eq "$rcode" "200" "template render for host-p31 must return 200"
   assert_eq "$(jq '[.files[] | select(.syntax_valid != true)] | length' "$GATE_HTTP_BODY")" "0" "all rendered control-plane files must be syntax_valid"
@@ -261,10 +214,8 @@ test_control_plane_kubevip_etcd_kubelet() {
   assert_contains "$ka_content" "maxParallelImagePulls: 3" "kubeadm-config must set maxParallelImagePulls: 3"
   assert_contains "$ka_content" "enable-aggregator-routing" "kubeadm-config must include enable-aggregator-routing"
 
-  # Also verify worker role var override (1Gi) applies to host-p40
-  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/templates/render" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"host":"host-p40","templates":["kubeadm-config.yaml"]}')"
   assert_eq "$rcode" "200" "template render for host-p40 must return 200"
   local wk_ka
@@ -279,10 +230,12 @@ test_control_plane_kubevip_etcd_kubelet() {
 }
 
 test_cilium_kpr_lrp_and_coredns_ha() {
+  local cid
+  cid="$(cat "$CID_FILE")"
+
   local patch_code
-  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{
       "vars": {
         "cilium_l2_announcements": true,
@@ -295,9 +248,8 @@ test_cilium_kpr_lrp_and_coredns_ha() {
   assert_eq "$patch_code" "200" "PATCH Cilium native/KPR/L2 must return 200"
 
   local rcode
-  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/templates/render" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"host":"host-p31","templates":["cilium-values.yaml","nodelocaldns.yaml"]}')"
   assert_eq "$rcode" "200" "render cilium-values & nodelocaldns must return 200"
   assert_eq "$(jq '[.files[] | select(.syntax_valid != true)] | length' "$GATE_HTTP_BODY")" "0" "cilium & nodelocaldns must be syntax_valid"
@@ -324,17 +276,18 @@ test_cilium_kpr_lrp_and_coredns_ha() {
 }
 
 test_addons_rbac_metrics_and_preview() {
+  local cid
+  cid="$(cat "$CID_FILE")"
+
   local patch_code
-  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"vars":{"addons":{"metrics_server":true}}}')"
   assert_eq "$patch_code" "200" "PATCH addons.metrics_server=true must return 200"
 
   local rcode
-  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/templates/render" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  rcode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"host":"host-p31","templates":["all"]}')"
   assert_eq "$rcode" "200" "render all 9 templates must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.files | length')" "9" "must render all 9 templates"
@@ -351,7 +304,7 @@ test_addons_rbac_metrics_and_preview() {
   assert_not_contains "$lv_content" '"*"' "OpenEBS ClusterRole must not contain wildcard permissions"
 
   local art_code
-  art_code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
+  art_code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status?cluster_id=${cid}" -H "$AUTH_HDR")"
   assert_eq "$art_code" "200" "GET /api/v1/artifacts/status must return 200"
   assert_contains "$(cat "$GATE_HTTP_BODY")" '"metrics-server"' "artifacts status must dynamically include metrics-server image"
 

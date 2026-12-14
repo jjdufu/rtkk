@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-contained Docker Compose lifecycle helper library for rtkk (:19912, uid=10001).
+# Self-contained Docker Compose lifecycle helper library for rtkk (:19912, uid=10001, single /data volume).
 set -euo pipefail
 
 COMPOSE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -7,8 +7,6 @@ readonly COMPOSE_ROOT
 readonly ENV_FILE="${COMPOSE_ROOT}/config/.env"
 readonly COMPOSE_FILE="${COMPOSE_ROOT}/config/compose.yml"
 readonly DATA_DIR="${COMPOSE_ROOT}/data"
-readonly LOGS_DIR="${COMPOSE_ROOT}/logs"
-readonly BACKUPS_DIR="${COMPOSE_ROOT}/backups"
 readonly CONTAINER_NAME="rtkk-daemon"
 
 log_info() {
@@ -39,32 +37,27 @@ assert_safe_runtime_dirs() {
     exit 1
   fi
 
-  local dir base parent_dir parent_real
-  for dir in "$DATA_DIR" "$LOGS_DIR" "$BACKUPS_DIR"; do
-    if [[ -L "$dir" ]]; then
-      log_err "refusing symlink runtime directory: ${dir}"
+  if [[ -L "$DATA_DIR" ]]; then
+    log_err "refusing symlink runtime directory: ${DATA_DIR}"
+    exit 1
+  fi
+  local base parent_dir parent_real
+  base="$(basename "$DATA_DIR")"
+  if [[ "$base" != "data" ]]; then
+    log_err "unexpected runtime directory basename '${base}' (${DATA_DIR})"
+    exit 1
+  fi
+  parent_dir="$(dirname "$DATA_DIR")"
+  if [[ -d "$parent_dir" ]]; then
+    parent_real="$(cd "$parent_dir" && pwd -P)"
+    if [[ "$parent_real" != "$COMPOSE_ROOT" ]]; then
+      log_err "runtime directory parent '${parent_real}' does not match COMPOSE_ROOT '${COMPOSE_ROOT}'"
       exit 1
     fi
-    base="$(basename "$dir")"
-    case "$base" in
-      data|logs|backups) ;;
-      *)
-        log_err "unexpected runtime directory basename '${base}' (${dir})"
-        exit 1
-        ;;
-    esac
-    parent_dir="$(dirname "$dir")"
-    if [[ -d "$parent_dir" ]]; then
-      parent_real="$(cd "$parent_dir" && pwd -P)"
-      if [[ "$parent_real" != "$COMPOSE_ROOT" ]]; then
-        log_err "runtime directory parent '${parent_real}' does not match COMPOSE_ROOT '${COMPOSE_ROOT}'"
-        exit 1
-      fi
-    fi
-  done
+  fi
 
-  if [[ -L "${DATA_DIR}/.rtkk-daemon" || -L "${DATA_DIR}/pki" ]]; then
-    log_err "refusing symlink inside sensitive runtime directory under ${DATA_DIR}"
+  if [[ -L "${DATA_DIR}/rtkk.db" || -L "${DATA_DIR}/master.key" || -L "${DATA_DIR}/admin.token" ]]; then
+    log_err "refusing symlink inside sensitive runtime files under ${DATA_DIR}"
     exit 1
   fi
 }
@@ -163,14 +156,13 @@ compose_cmd() {
 svc_prepare_env() {
   assert_safe_runtime_dirs
   load_compose_env
-  mkdir -p -- "$DATA_DIR" "$LOGS_DIR" "$BACKUPS_DIR"
+  mkdir -p -- "$DATA_DIR"
   assert_safe_runtime_dirs
 
   local image_ref="dex2all/rtkk:${RTKK_VERSION}"
   if [[ "$(id -u)" -eq 0 ]]; then
-    mkdir -p -- "${DATA_DIR}/.rtkk-daemon" "${DATA_DIR}/pki"
-    chmod 0700 "${DATA_DIR}/.rtkk-daemon" "${DATA_DIR}/pki"
-    chown -RP 10001:10001 "$DATA_DIR" "$LOGS_DIR" "$BACKUPS_DIR"
+    chmod 0700 "$DATA_DIR"
+    chown -RP 10001:10001 "$DATA_DIR"
   elif command -v docker >/dev/null 2>&1; then
     if ! docker image inspect "$image_ref" >/dev/null 2>&1; then
       log_info "pulling ${image_ref} before initializing bind-mount ownership"
@@ -179,15 +171,13 @@ svc_prepare_env() {
     if docker image inspect "$image_ref" >/dev/null 2>&1; then
       docker run --rm --user 0:0 --entrypoint /bin/sh \
         -v "${DATA_DIR}:/mnt/data" \
-        -v "${LOGS_DIR}:/mnt/logs" \
-        -v "${BACKUPS_DIR}:/mnt/backups" \
         "$image_ref" \
-        -c 'test ! -L /mnt/data/.rtkk-daemon && test ! -L /mnt/data/pki && mkdir -p /mnt/data/.rtkk-daemon /mnt/data/pki && chmod 0700 /mnt/data/.rtkk-daemon /mnt/data/pki && chown -RP 10001:10001 /mnt/data /mnt/logs /mnt/backups'
+        -c 'test ! -L /mnt/data/rtkk.db && test ! -L /mnt/data/master.key && chmod 0700 /mnt/data && chown -RP 10001:10001 /mnt/data'
     else
-      mkdir -p -m 0700 -- "${DATA_DIR}/.rtkk-daemon" "${DATA_DIR}/pki"
+      chmod 0700 "$DATA_DIR"
     fi
   else
-    mkdir -p -m 0700 -- "${DATA_DIR}/.rtkk-daemon" "${DATA_DIR}/pki"
+    chmod 0700 "$DATA_DIR"
   fi
 }
 
@@ -204,7 +194,7 @@ svc_wait_healthy() {
       return 1
     fi
 
-    if [[ "$state" == "running" ]] && docker exec "$CONTAINER_NAME" /usr/local/bin/rtkk healthcheck --url http://127.0.0.1:19912/api/v1/health >/dev/null 2>&1; then
+    if [[ "$state" == "running" ]] && docker exec "$CONTAINER_NAME" /usr/local/bin/rtkk --healthcheck http://127.0.0.1:19912/api/v1/health >/dev/null 2>&1; then
       log_info "${CONTAINER_NAME} healthy on 127.0.0.1:${RTKK_PORT}"
       return 0
     fi
@@ -252,19 +242,16 @@ svc_remove() {
   compose_cmd down -v --remove-orphans
 
   local image_ref="dex2all/rtkk:${RTKK_VERSION}"
-  if [[ "$(id -u)" -ne 0 ]] && ([[ -d "$DATA_DIR" ]] || [[ -d "$LOGS_DIR" ]] || [[ -d "$BACKUPS_DIR" ]]); then
-    mkdir -p -- "$DATA_DIR" "$LOGS_DIR" "$BACKUPS_DIR"
+  if [[ "$(id -u)" -ne 0 ]] && [[ -d "$DATA_DIR" ]]; then
     assert_safe_runtime_dirs
     if docker image inspect "$image_ref" >/dev/null 2>&1; then
       docker run --rm --user 0:0 --entrypoint /bin/sh \
         -v "${DATA_DIR}:/mnt/data" \
-        -v "${LOGS_DIR}:/mnt/logs" \
-        -v "${BACKUPS_DIR}:/mnt/backups" \
         "$image_ref" \
-        -c 'find -P /mnt/data /mnt/logs /mnt/backups -mindepth 1 -delete'
+        -c 'find -P /mnt/data -mindepth 1 -delete'
     fi
   fi
 
-  rm -rf -- "$DATA_DIR" "$LOGS_DIR" "$BACKUPS_DIR"
-  log_info "removed compose stack and runtime directories (data, logs, backups)"
+  rm -rf -- "$DATA_DIR"
+  log_info "removed compose stack and runtime directory (data)"
 }

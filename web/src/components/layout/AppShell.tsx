@@ -10,7 +10,7 @@ import { TopBar } from "./TopBar";
 export interface AppShellProps {
   currentPath: string;
   authInfo: AuthMeResponse | null;
-  activeJobId: string | null;
+  activeJobsCount: number;
   onNavigate: (path: string) => void;
   onLogout: () => void;
   children: ReactNode;
@@ -19,7 +19,7 @@ export interface AppShellProps {
 export function AppShell({
   currentPath,
   authInfo,
-  activeJobId,
+  activeJobsCount,
   onNavigate,
   onLogout,
   children,
@@ -64,7 +64,7 @@ export function AppShell({
       <div className="flex-1 min-w-0 flex flex-col">
         <TopBar
           pageTitle={activeRoute.label}
-          activeJobId={activeJobId}
+          activeJobsCount={activeJobsCount}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenThemeEditor={() => setThemeOpen(true)}
           onOpenCommandPalette={() => setPaletteOpen(true)}

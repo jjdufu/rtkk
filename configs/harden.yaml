@@ -1,0 +1,456 @@
+- name: Stage 0 - Etcd Quorum Check, Pre-Harden 0600 Snapshot and Leader Detection
+  hosts: etcd
+  tasks:
+    - name: Verify full Etcd cluster endpoint health before hardening
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      run_once: true
+      changed_when: "false"
+      tags: ["always", "etcd"]
+    - name: Take pre-harden 0600 Etcd snapshot in restricted 0700 directory
+      shell: |
+        set -eu
+        umask 0077
+        dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"
+        install -d -m 0700 "$dir"
+        ts="$(date +%Y%m%d-%H%M%S)"
+        tmp="$dir/pre-harden-${ts}.db.tmp"
+        dst="$dir/pre-harden-${ts}.db"
+        etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem snapshot save "$tmp"
+        chmod 0600 "$tmp"
+        mv -f "$tmp" "$dst"
+      run_once: true
+      tags: ["always", "etcd"]
+    - name: Detect current Etcd leader IP for Follower-first rolling update
+      shell: |
+        set -eu
+        etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint status -w fields | awk '
+          /"Endpoint"/ { ep=$3; gsub(/"/, "", ep) }
+          /"IsLeader"/ && /true/ {
+            sub(/^https?:\/\//, "", ep)
+            sub(/:[0-9]+$/, "", ep)
+            print ep
+            exit
+          }
+        '
+      run_once: true
+      register: etcd_leader_ip
+      set_global: true
+      changed_when: "false"
+      tags: ["always", "etcd"]
+
+- name: Stage 0b - Detect Current Control-Plane VIP Holder
+  hosts: kube_control_plane
+  tasks:
+    - name: Probe which control-plane node currently holds the cluster VIP
+      shell: |
+        set -eu
+        vip='{{ regexReplaceAll ":[0-9]+$" (default "" .control_plane_endpoint) "" }}'
+        if [ -n "$vip" ] && ip -o addr show | grep -Fq " ${vip}/"; then
+          printf '%s' '{{ .inventory_hostname }}'
+        fi
+      register: vip_probe_local
+      changed_when: "false"
+      tags: ["always", "kube-vip", "apiserver"]
+    - name: Broadcast VIP holder hostname globally
+      shell: |
+        {{- range $h := .groups.kube_control_plane -}}
+        {{- $hv := index $.hostvars $h -}}
+        {{- if and $hv $hv.vip_probe_local (not (empty $hv.vip_probe_local.stdout)) -}}
+        printf '%s' '{{ $hv.vip_probe_local.stdout }}'
+        {{- end -}}
+        {{- end -}}
+      run_once: true
+      register: vip_holder
+      set_global: true
+      changed_when: "false"
+      tags: ["always", "kube-vip", "apiserver"]
+
+- name: Stage 1a - Converge NTP Time Sync and Kernel Sysctl Baseline Across All Nodes
+  hosts: all
+  tasks:
+    - name: Converge chrony or systemd-timesyncd NTP configuration
+      shell: |
+        set -eu
+        ntp_servers='{{ default "ntp.aliyun.com" .ntp_servers }}'
+        if command -v chronyc >/dev/null 2>&1 || systemctl list-unit-files chrony.service >/dev/null 2>&1; then
+          mkdir -p /etc/chrony/conf.d
+          {
+            for srv in $ntp_servers; do
+              printf 'server %s iburst\n' "$srv"
+            done
+          } > /etc/chrony/conf.d/90-rtkk-ntp.conf
+          systemctl enable --now chrony
+          systemctl restart chrony
+        else
+          mkdir -p /etc/systemd/timesyncd.conf.d
+          printf '[Time]\nNTP=%s\n' "$ntp_servers" > /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf
+          systemctl enable --now systemd-timesyncd
+          systemctl restart systemd-timesyncd
+        fi
+        timedatectl show -p NTPSynchronized --value
+      tags: ["ntp"]
+    - name: Converge RTKK production kernel sysctl parameters
+      copy:
+        content: |
+          vm.dirty_ratio = 0
+          vm.dirty_background_ratio = 0
+          vm.dirty_bytes = {{ int (default "268435456" .sysctl_vm_dirty_bytes) }}
+          vm.dirty_background_bytes = {{ int (default "67108864" .sysctl_vm_dirty_background_bytes) }}
+          net.core.somaxconn = {{ int (default "32768" .sysctl_net_core_somaxconn) }}
+          net.ipv4.tcp_max_syn_backlog = {{ int (default "16384" .sysctl_tcp_max_syn_backlog) }}
+          net.netfilter.nf_conntrack_max = {{ int (default "524288" .sysctl_nf_conntrack_max) }}
+        dest: "/etc/sysctl.d/99-rtkk-hardening.conf"
+        mode: "0644"
+      register: rtkk_sysctl_file
+      tags: ["baseline"]
+    - name: Apply sysctl settings idempotently
+      shell: "sysctl --system"
+      when: 'and .rtkk_sysctl_file (eq (printf "%v" .rtkk_sysctl_file.changed) "true")'
+      tags: ["baseline"]
+
+- name: Stage 1b - Converge CoreDNS HA, OpenEBS RBAC and Metrics-Server
+  hosts: kube_control_plane
+  roles:
+    - role: addon-openebs
+      tags: ["openebs"]
+      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "openebs"))) "false")'
+    - role: addon-metrics-server
+      tags: ["metrics-server"]
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (printf "%v" (default false (index . "addons" "metrics_server"))) "true")'
+  tasks:
+    - name: Converge CoreDNS cross-node topologySpreadConstraints
+      shell: |
+        {{- $clusterLen := len .groups.k8s_cluster -}}
+        {{- $cfgRep := int (default "0" .coredns_replicas) -}}
+        {{- $autoRep := ternary 3 $clusterLen (ge $clusterLen 3) -}}
+        {{- $targetRep := ternary $cfgRep $autoRep (gt $cfgRep 0) -}}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]}}}}'
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["coredns"]
+    - name: Render CoreDNS PodDisruptionBudget
+      copy:
+        content: |
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          metadata:
+            name: coredns
+            namespace: kube-system
+          spec:
+            maxUnavailable: 1
+            selector:
+              matchLabels:
+                k8s-app: kube-dns
+        dest: "/etc/kubernetes/addons/coredns-pdb.yaml"
+        mode: "0644"
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["coredns"]
+    - name: Apply CoreDNS PodDisruptionBudget
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/coredns-pdb.yaml"
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      tags: ["coredns"]
+
+- name: Stage 2a-1 - Rolling Harden External Etcd Followers (serial 1)
+  hosts: etcd
+  serial: 1
+  tasks:
+    - name: Render Etcd systemd unit on Follower
+      template:
+        src: "templates/etcd.service.gtmpl"
+        dest: "/etc/systemd/system/etcd.service"
+        mode: "0644"
+      register: etcd_unit
+      when: 'ne .ip (default "" .global.etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Restart Etcd Follower only when unit changed
+      systemd:
+        name: etcd
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      when: 'and (ne .ip (default "" .global.etcd_leader_ip.stdout)) .etcd_unit (eq (printf "%v" .etcd_unit.changed) "true")'
+      tags: ["etcd"]
+    - name: Enforce full Etcd cluster health gate after Follower restart
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      retries: 30
+      delay: 2
+      changed_when: "false"
+      when: 'and (ne .ip (default "" .global.etcd_leader_ip.stdout)) .etcd_unit (eq (printf "%v" .etcd_unit.changed) "true")'
+      tags: ["etcd"]
+
+- name: Stage 2a-2 - Rolling Harden Former Etcd Leader (serial 1)
+  hosts: etcd
+  serial: 1
+  tasks:
+    - name: Render Etcd systemd unit on Former Leader
+      template:
+        src: "templates/etcd.service.gtmpl"
+        dest: "/etc/systemd/system/etcd.service"
+        mode: "0644"
+      register: etcd_unit_leader
+      when: 'eq .ip (default "" .global.etcd_leader_ip.stdout)'
+      tags: ["etcd"]
+    - name: Restart Former Etcd Leader only when unit changed
+      systemd:
+        name: etcd
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      when: 'and (eq .ip (default "" .global.etcd_leader_ip.stdout)) .etcd_unit_leader (eq (printf "%v" .etcd_unit_leader.changed) "true")'
+      tags: ["etcd"]
+    - name: Enforce full Etcd cluster health gate after Leader restart
+      shell: "etcdctl --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem --endpoints={{ .etcd_endpoints_str }} endpoint health"
+      retries: 30
+      delay: 2
+      changed_when: "false"
+      when: 'and (eq .ip (default "" .global.etcd_leader_ip.stdout)) .etcd_unit_leader (eq (printf "%v" .etcd_unit_leader.changed) "true")'
+      tags: ["etcd"]
+
+- name: Stage 2a-3 - Etcd Online Compact, Defrag and Periodic Snapshot Timer
+  hosts: etcd
+  serial: 1
+  tasks:
+    - name: Compact Etcd history at current revision once
+      shell: |
+        set -eu
+        rev="$(etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem endpoint status -w json | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | head -n1)"
+        if [ -n "$rev" ]; then
+          etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem compact "$rev" || true
+        fi
+      run_once: true
+      tags: ["etcd"]
+    - name: Defragment local Etcd member one node at a time
+      shell: "etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem defrag"
+      tags: ["etcd"]
+    - name: Deploy Etcd periodic snapshot systemd service with 0700 dir and UMask 0077
+      copy:
+        content: |
+          [Unit]
+          Description=RTKK periodic local etcd snapshot
+          After=etcd.service
+
+          [Service]
+          Type=oneshot
+          UMask=0077
+          Environment=ETCDCTL_API=3
+          ExecStart=/bin/sh -eu -c 'dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"; install -d -m 0700 "$dir"; ts="$(date +%%Y%%m%%d-%%H%%M%%S)"; tmp="$dir/etcd-$ts.db.tmp"; dst="$dir/etcd-$ts.db"; /usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem snapshot save "$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$dst"; find "$dir" -maxdepth 1 -type f -name "etcd-*.db" -mtime +{{ int (default "7" .etcd_snapshot_retention_days) }} -delete'
+        dest: "/etc/systemd/system/rtkk-etcd-snapshot.service"
+        mode: "0644"
+      tags: ["etcd"]
+    - name: Deploy Etcd periodic snapshot systemd timer
+      copy:
+        content: |
+          [Unit]
+          Description=RTKK periodic local etcd snapshot timer
+
+          [Timer]
+          OnActiveSec=15m
+          OnUnitActiveSec={{ default "6h" .etcd_snapshot_interval }}
+          RandomizedDelaySec=5m
+          Unit=rtkk-etcd-snapshot.service
+
+          [Install]
+          WantedBy=timers.target
+        dest: "/etc/systemd/system/rtkk-etcd-snapshot.timer"
+        mode: "0644"
+      tags: ["etcd"]
+    - name: Enable and start Etcd periodic snapshot timer
+      systemd:
+        name: rtkk-etcd-snapshot.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      tags: ["etcd"]
+
+- name: Stage 2b-1 - Rolling Patch Non-VIP Control Plane Nodes (serial 1)
+  hosts: kube_control_plane
+  serial: 1
+  tasks:
+    - name: Render kube-vip static pod manifest on non-VIP control plane
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
+        dest: "/etc/kubernetes/manifests/kube-vip.yaml"
+        mode: "0600"
+      register: kubevip_nonvip
+      when: 'ne .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["kube-vip"]
+    - name: Ensure kube-apiserver enables aggregator routing on non-VIP control plane
+      shell: |
+        set -eu
+        manifest="/etc/kubernetes/manifests/kube-apiserver.yaml"
+        if [ -f "$manifest" ] && ! grep -Fq -- "--enable-aggregator-routing=true" "$manifest"; then
+          tmp="${manifest}.rtkk.tmp.$$"
+          awk '{print} /- --authorization-mode=/ {print "    - --enable-aggregator-routing=true"}' "$manifest" > "$tmp"
+          chmod 0600 "$tmp"
+          mv -f "$tmp" "$manifest"
+          printf 'patched'
+        fi
+      register: apiserver_nonvip
+      changed_when: 'eq .stdout "patched"'
+      when: 'ne .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["apiserver"]
+    - name: Wait for local kube-apiserver /readyz gate on non-VIP node
+      shell: 'test "$(curl -kfsS https://127.0.0.1:6443/readyz)" = "ok"'
+      retries: 30
+      delay: 2
+      changed_when: "false"
+      when: 'ne .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["kube-vip", "apiserver"]
+
+- name: Stage 2b-2 - Rolling Patch VIP Holder Control Plane Node (serial 1)
+  hosts: kube_control_plane
+  serial: 1
+  tasks:
+    - name: Render kube-vip static pod manifest on VIP holder
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
+        dest: "/etc/kubernetes/manifests/kube-vip.yaml"
+        mode: "0600"
+      register: kubevip_vip
+      when: 'eq .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["kube-vip"]
+    - name: Ensure kube-apiserver enables aggregator routing on VIP holder
+      shell: |
+        set -eu
+        manifest="/etc/kubernetes/manifests/kube-apiserver.yaml"
+        if [ -f "$manifest" ] && ! grep -Fq -- "--enable-aggregator-routing=true" "$manifest"; then
+          tmp="${manifest}.rtkk.tmp.$$"
+          awk '{print} /- --authorization-mode=/ {print "    - --enable-aggregator-routing=true"}' "$manifest" > "$tmp"
+          chmod 0600 "$tmp"
+          mv -f "$tmp" "$manifest"
+          printf 'patched'
+        fi
+      register: apiserver_vip
+      changed_when: 'eq .stdout "patched"'
+      when: 'eq .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["apiserver"]
+    - name: Wait for local kube-apiserver /readyz gate on VIP holder
+      shell: 'test "$(curl -kfsS https://127.0.0.1:6443/readyz)" = "ok"'
+      retries: 30
+      delay: 2
+      changed_when: "false"
+      when: 'eq .inventory_hostname (default "" .global.vip_holder.stdout)'
+      tags: ["kube-vip", "apiserver"]
+
+- name: Stage 3a - Converge Cilium KPR/LRP and NodeLocalDNS
+  hosts: kube_control_plane
+  roles:
+    - role: cni-cilium
+      tags: ["cni"]
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+    - role: addon-nodelocaldns
+      tags: ["nodelocaldns"]
+      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false")'
+  tasks:
+    - name: Rollout restart Cilium DaemonSet and Operator to apply converged values
+      shell: |
+        set -eu
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout restart ds/cilium deploy/cilium-operator
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium --timeout=180s
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator --timeout=180s
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      tags: ["cni"]
+
+- name: Stage 3b - Clean Residual kube-proxy Rules, NodeLocalDNS Dummy Links and VXLAN Interfaces
+  hosts: k8s_cluster
+  tasks:
+    - name: Clean residual kube-proxy iptables chains when KPR is enabled
+      shell: |
+        set -eu
+        if iptables -t nat -S KUBE-SERVICES >/dev/null 2>&1; then
+          img="{{ .registry.url }}/kube-proxy:{{ .kube_version }}"
+          if ! ctr -n k8s.io images ls -q | grep -qx "$img"; then
+            ctr -n k8s.io images pull --hosts-dir /etc/containerd/certs.d "$img"
+          fi
+          ctr -n k8s.io run --rm --net-host --privileged "$img" rtkk-kube-proxy-cleanup kube-proxy --cleanup
+          printf 'cleaned'
+        fi
+      changed_when: 'eq .stdout "cleaned"'
+      when: 'and (eq (default "cilium" .cni_plugin) "cilium") (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false")'
+      tags: ["cni"]
+    - name: Remove residual nodelocaldns dummy interface and VXLAN tunnel in native mode
+      shell: |
+        set -eu
+        changed=0
+        if ip link show nodelocaldns >/dev/null 2>&1; then
+          ip link delete nodelocaldns || true
+          changed=1
+        fi
+        if [ '{{ default "native" .cilium_routing_mode }}' = 'native' ] && ip link show cilium_vxlan >/dev/null 2>&1; then
+          ip link delete cilium_vxlan || true
+          changed=1
+        fi
+        if [ "$changed" -eq 1 ]; then printf 'cleaned'; fi
+      changed_when: 'eq .stdout "cleaned"'
+      tags: ["cni", "nodelocaldns"]
+
+- name: Stage 3c - Rolling Kubelet Drop-in Tuning with Transactional Block/Always Uncordon
+  hosts: k8s_cluster
+  serial: 1
+  tasks:
+    - name: Ensure kubelet drop-in directory exists
+      command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
+      tags: ["kubelet"]
+    - name: Converge kubelet systemd service with config-dir
+      copy:
+        content: |
+          [Unit]
+          Description=kubelet: The Kubernetes Node Agent
+          Documentation=https://kubernetes.io/docs/
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          ExecStart=/usr/local/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --container-runtime-endpoint=unix:///run/containerd/containerd.sock
+          Restart=always
+          StartLimitInterval=0
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: "/etc/systemd/system/kubelet.service"
+        mode: "0644"
+      register: kubelet_unit
+      tags: ["kubelet"]
+    - name: Converge role-tiered kubelet tuning drop-in
+      copy:
+        content: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          systemReserved:
+            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+            memory: "{{ default "512Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "2Gi" .kubelet_system_reserved_ephemeral_storage }}"
+          kubeReserved:
+            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+          evictionHard:
+            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
+        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
+        mode: "0644"
+      register: kubelet_dropin
+      tags: ["kubelet"]
+    - name: Transactionally cordon, restart kubelet, verify Ready, and always uncordon
+      when: 'or (and .kubelet_unit (eq (printf "%v" .kubelet_unit.changed) "true")) (and .kubelet_dropin (eq (printf "%v" .kubelet_dropin.changed) "true"))'
+      tags: ["kubelet"]
+      block:
+        - name: Cordon node before restarting kubelet
+          shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf cordon {{ .inventory_hostname }}"
+          delegate_to: "{{ .first_control_plane }}"
+        - name: Reload systemd and restart kubelet
+          shell: "systemctl daemon-reload && systemctl restart kubelet"
+        - name: Wait for node Ready condition to return True
+          shell: 'test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ .inventory_hostname }} -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" = "True"'
+          delegate_to: "{{ .first_control_plane }}"
+          retries: 30
+          delay: 2
+          changed_when: "false"
+      always:
+        - name: Always uncordon node to prevent SchedulingDisabled stranding
+          shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf uncordon {{ .inventory_hostname }}"
+          delegate_to: "{{ .first_control_plane }}"

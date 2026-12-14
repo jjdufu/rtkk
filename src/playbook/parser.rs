@@ -1,7 +1,9 @@
 //! Playbook `YAML` loader, role compiler, role variable propagator, and `.gtmpl` auto-registrar.
 
+use crate::db::AssetStore;
 use crate::playbook::{Play, Playbook};
 use crate::tasks::Task;
+use crate::template::TemplateRegistry;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -252,6 +254,146 @@ pub fn compile_playbook(playbook_path: &Path) -> Result<Playbook, String> {
     Ok(Playbook(raw_playbook))
 }
 
+async fn compile_single_role_from_store(
+    store: &dyn AssetStore,
+    role_val: &Value,
+) -> Result<Vec<Task>, String> {
+    let role_name = if let Some(s) = role_val.as_str() {
+        s.to_string()
+    } else if let Some(obj) = role_val.as_object() {
+        obj.get("role")
+            .and_then(Value::as_str)
+            .ok_or("role object missing 'role' name")?
+            .to_string()
+    } else {
+        return Err("invalid role specifier".to_string());
+    };
+    let tasks_key = format!("roles/{role_name}/tasks/main.yaml");
+    let tasks_asset = store
+        .get_builtin_asset(&tasks_key)
+        .await
+        .map_err(|e| format!("failed to load role asset '{tasks_key}': {e}"))?
+        .ok_or_else(|| format!("builtin role asset not found: '{tasks_key}'"))?;
+    let mut role_tasks: Vec<Task> = serde_yml::from_str(&tasks_asset.content)
+        .map_err(|e| format!("failed to parse role tasks for '{role_name}': {e}"))?;
+
+    let defaults_key = format!("roles/{role_name}/defaults/main.yaml");
+    let mut defaults = HashMap::new();
+    if let Some(def_asset) = store
+        .get_builtin_asset(&defaults_key)
+        .await
+        .map_err(|e| format!("failed to load role defaults '{defaults_key}': {e}"))?
+        && let Ok(Value::Object(obj)) = serde_yml::from_str::<Value>(&def_asset.content)
+    {
+        for (k, v) in obj {
+            defaults.insert(k, v);
+        }
+    }
+
+    let mut role_params = HashMap::new();
+    let mut role_when: Option<Value> = None;
+    let mut role_tags: Option<Vec<String>> = None;
+    if let Some(obj) = role_val.as_object() {
+        for (k, v) in obj {
+            match k.as_str() {
+                "role" => {}
+                "when" => role_when = Some(v.clone()),
+                "tags" => role_tags = extract_role_tags(v),
+                _ => {
+                    role_params.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    propagate_role_vars_recursive(
+        &mut role_tasks,
+        &defaults,
+        &role_params,
+        role_tags.as_deref(),
+    );
+    if let Some(when_cond) = role_when {
+        let wrapper = Task {
+            name: Some(format!("Role: {role_name}")),
+            when: Some(when_cond),
+            tags: role_tags,
+            block: Some(role_tasks),
+            role_defaults: if defaults.is_empty() {
+                None
+            } else {
+                Some(defaults)
+            },
+            role_params: if role_params.is_empty() {
+                None
+            } else {
+                Some(role_params)
+            },
+            ..Task::default()
+        };
+        Ok(vec![wrapper])
+    } else {
+        Ok(role_tasks)
+    }
+}
+
+/// Compiles an official read-only playbook directly from [`AssetStore`] into a [`Playbook`]
+/// and an isolated per-run [`TemplateRegistry`] containing all built-in `.gtmpl` templates.
+///
+/// # Errors
+///
+/// Returns an error if the playbook or any referenced role/template asset is missing or invalid.
+pub async fn compile_playbook_from_store(
+    store: &dyn AssetStore,
+    playbook_name: &str,
+) -> Result<(Playbook, TemplateRegistry), String> {
+    let normalized = playbook_name
+        .trim()
+        .strip_prefix("playbooks/")
+        .unwrap_or_else(|| playbook_name.trim())
+        .strip_suffix(".yaml")
+        .unwrap_or_else(|| {
+            playbook_name
+                .trim()
+                .strip_prefix("playbooks/")
+                .unwrap_or_else(|| playbook_name.trim())
+        });
+    let asset_key = format!("playbooks/{normalized}.yaml");
+    let asset = store
+        .get_builtin_asset(&asset_key)
+        .await
+        .map_err(|e| format!("failed to load playbook asset '{asset_key}': {e}"))?
+        .ok_or_else(|| format!("builtin playbook not found: '{normalized}'"))?;
+
+    let mut raw_playbook: Vec<Play> = serde_yml::from_str(&asset.content)
+        .map_err(|e| format!("failed to parse playbook: {e}"))?;
+    let empty_map = HashMap::new();
+    for play in &mut raw_playbook {
+        let mut role_tasks = Vec::new();
+        if let Some(ref roles_list) = play.roles {
+            for role_val in roles_list {
+                let compiled_role = compile_single_role_from_store(store, role_val).await?;
+                role_tasks.extend(compiled_role);
+            }
+        }
+        let mut regular_tasks = play.tasks.clone().unwrap_or_default();
+        propagate_role_vars_recursive(&mut regular_tasks, &empty_map, &empty_map, None);
+        let mut all_tasks = role_tasks;
+        all_tasks.extend(regular_tasks);
+        play.tasks = Some(all_tasks);
+    }
+
+    let tpl_registry = TemplateRegistry::new();
+    let templates = store
+        .list_builtin_templates()
+        .await
+        .map_err(|e| format!("failed to list builtin templates: {e}"))?;
+    for tpl in templates {
+        tpl_registry.register(&tpl.logical_name, &tpl.content)?;
+        tpl_registry.register(&tpl.asset_path, &tpl.content)?;
+    }
+
+    Ok((Playbook(raw_playbook), tpl_registry))
+}
+
 /// Static task outline item returned by `GET /api/v1/playbooks/{name}/outline`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TaskOutline {
@@ -338,6 +480,39 @@ pub fn extract_playbook_outline(
     }
     Ok(PlaybookOutline {
         name: logical_name.to_string(),
+        all_tags: tag_set.into_iter().collect(),
+        plays,
+    })
+}
+
+/// Compiles an official playbook from [`AssetStore`] and extracts its static [`PlaybookOutline`].
+///
+/// # Errors
+///
+/// Returns an error if the playbook is missing or fails to compile.
+pub async fn extract_playbook_outline_from_store(
+    store: &dyn AssetStore,
+    playbook_name: &str,
+) -> Result<PlaybookOutline, String> {
+    let (pb, _reg) = compile_playbook_from_store(store, playbook_name).await?;
+    let mut tag_set = std::collections::BTreeSet::new();
+    let mut plays = Vec::with_capacity(pb.0.len());
+    for play in &pb.0 {
+        let mut task_outlines = Vec::new();
+        if let Some(ref tasks) = play.tasks {
+            collect_task_outlines(tasks, &mut task_outlines, &mut tag_set);
+        }
+        plays.push(PlayOutline {
+            name: play
+                .name
+                .clone()
+                .unwrap_or_else(|| "unnamed play".to_string()),
+            hosts: play.hosts.clone(),
+            tasks: task_outlines,
+        });
+    }
+    Ok(PlaybookOutline {
+        name: playbook_name.to_string(),
         all_tags: tag_set.into_iter().collect(),
         plays,
     })

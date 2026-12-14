@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage B · Step 05 Gate: Offline artifact inventory alignment & mock OCI/Harbor sync via Daemon API (C24, C25).
+# Stage B · Step 05 Gate: Global shared downloads alignment & cluster-scoped mock OCI/Harbor sync (C24, C25).
 set -euo pipefail
 
 # shellcheck source=scripts/gate/lib.sh
@@ -10,10 +10,10 @@ ensure_rtkk_bin
 
 python3 "${REPO_ROOT}/scripts/check_routes.py"
 
-TOKEN_FILE="${GATE_WORK_DIR}/.rtkk-daemon/admin.token"
-"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" serve \
+TOKEN_FILE="${GATE_WORK_DIR}/admin.token"
+"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" \
   --listen "$GATE_BIND_ADDR" \
-  --work-dir "$GATE_WORK_DIR" \
+  --data-dir "$GATE_WORK_DIR" \
   --token-file "$TOKEN_FILE" &
 DAEMON_PID=$!
 gate_register_pid "$DAEMON_PID"
@@ -26,7 +26,7 @@ test_artifacts_status_inventory_aligned() {
   local code
   code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
   assert_eq "$code" "200" "GET /api/v1/artifacts/status must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "0" "fresh workspace must report 0 ready binaries"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "0" "fresh data_dir must report 0 ready binaries"
 
   local bin_total img_total
   bin_total="$(json_field "$GATE_HTTP_BODY" '.summary.binaries_total')"
@@ -36,14 +36,23 @@ test_artifacts_status_inventory_aligned() {
     return 1
   fi
 
-  # Seed one binary artifact and confirm status reflects ready=1 with exact byte size
-  mkdir -p "${GATE_WORK_DIR}/downloads/bin"
-  printf 'rtkk-dummy-kubectl-binary' > "${GATE_WORK_DIR}/downloads/bin/kubectl"
-  chmod 0755 "${GATE_WORK_DIR}/downloads/bin/kubectl"
+  # Upload one binary via streaming POST /api/v1/artifacts/upload and confirm ready=1
+  local tmp_bin="${GATE_TMP_DIR}/dummy-kubectl"
+  printf 'rtkk-dummy-kubectl-binary' > "$tmp_bin"
+  local bin_sha
+  bin_sha="$(sha256_hex "$tmp_bin")"
+
+  local up_code
+  up_code="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=bin&filename=kubectl&sha256=${bin_sha}" \
+    -H "$AUTH_HDR" \
+    --data-binary "@${tmp_bin}")"
+  assert_eq "$up_code" "200" "POST /api/v1/artifacts/upload must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.uploaded')" "true" "upload response must report uploaded=true"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.sha256')" "$bin_sha" "upload response sha256 must match"
 
   code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
   assert_eq "$code" "200" "second GET /api/v1/artifacts/status must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "1" "seeded kubectl must increment binaries_ready to 1"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "1" "uploaded kubectl must increment binaries_ready to 1"
 }
 
 test_daemon_registry_ping_and_sync() {
@@ -60,7 +69,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT_FILE = sys.argv[1]
 
-# Minimal valid uncompressed layer tar + OCI config + Docker v2 manifest
 layer_buf = io.BytesIO()
 with tarfile.open(fileobj=layer_buf, mode="w") as tf:
     data = b"hello-from-rtkk-step05\n"
@@ -243,9 +251,15 @@ PYEOF
   local mock_port
   mock_port="$(cat "$mock_port_file")"
 
-  # Configure workspace inventory & single-item images.yaml pointing at local mock OCI/Harbor server via PATCH API
+  local ccode cid
+  ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"name":"step05-reg"}')"
+  assert_eq "$ccode" "201" "create cluster for step05 must return 201"
+  cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+
   local patch_code
-  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/inventory" \
+  patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
     -H "$AUTH_HDR" \
     -H "Content-Type: application/json" \
     -d "$(jq -nc --arg port "$mock_port" '{
@@ -257,67 +271,59 @@ PYEOF
           password: "change-me",
           scheme: "http",
           insecure: true
-        }
+        },
+        extra_images: [
+          {
+            name: "mock-pause",
+            source: ("127.0.0.1:" + $port + "/library/pause:3.10.2"),
+            target: ("127.0.0.1:" + $port + "/rtkk/mock-pause:3.10.2")
+          }
+        ]
       }
     }')")"
-  assert_eq "$patch_code" "200" "PATCH /api/v1/inventory for mock registry must return 200"
-
-  cat > "${GATE_WORK_DIR}/configs/images.yaml" <<EOF
-images:
-  - name: pause
-    source: "127.0.0.1:${mock_port}/library/pause:3.10.2"
-    target: "{{ .registry.url }}/pause:3.10.2"
-EOF
+  assert_eq "$patch_code" "200" "PATCH cluster config for mock registry must return 200"
 
   local ping_code
-  ping_code="$(http_status POST "${GATE_BASE_URL}/api/v1/registry/ping" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{}')"
-  assert_eq "$ping_code" "200" "POST /api/v1/registry/ping must return 200"
+  ping_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/registry/ping" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" -d '{}')"
+  assert_eq "$ping_code" "200" "POST registry/ping must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.reachable')" "true" "mock registry must report reachable=true"
 
   local pull_code pull_job pull_state
-  pull_code="$(http_status POST "${GATE_BASE_URL}/api/v1/registry/pull" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{"image_names":["pause"],"force":true,"insecure":true}')"
-  assert_eq "$pull_code" "200" "POST /api/v1/registry/pull must return 200"
+  pull_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/registry/pull" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"image_names":["mock-pause"],"force":true,"insecure":true}')"
+  assert_eq "$pull_code" "200" "POST registry/pull must return 200"
   pull_job="$(json_field "$GATE_HTTP_BODY" '.job_id')"
   pull_state="$(wait_job_terminal "$pull_job" "$ADMIN_TOKEN" 20)"
   assert_eq "$pull_state" "succeeded" "registry pull job must succeed"
-  assert_file_exists "${GATE_WORK_DIR}/downloads/images/pause.tar"
+  assert_file_exists "${GATE_WORK_DIR}/downloads/images/mock-pause.tar"
 
   local push_code push_job push_state
-  push_code="$(http_status POST "${GATE_BASE_URL}/api/v1/registry/push" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{"image_names":["pause"]}')"
-  assert_eq "$push_code" "200" "POST /api/v1/registry/push must return 200"
+  push_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/registry/push" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"image_names":["mock-pause"]}')"
+  assert_eq "$push_code" "200" "POST registry/push must return 200"
   push_job="$(json_field "$GATE_HTTP_BODY" '.job_id')"
   push_state="$(wait_job_terminal "$push_job" "$ADMIN_TOKEN" 20)"
   assert_eq "$push_state" "succeeded" "registry push job must succeed"
 
-  # Verify Harbor management & transparent mirror planning endpoints against the same mock Harbor
   local hp_code
-  hp_code="$(http_status GET "${GATE_BASE_URL}/api/v1/harbor/projects" -H "$AUTH_HDR")"
-  assert_eq "$hp_code" "200" "GET /api/v1/harbor/projects must return 200"
+  hp_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/harbor/projects" -H "$AUTH_HDR")"
+  assert_eq "$hp_code" "200" "GET harbor/projects must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.is_harbor')" "true" "mock server must report is_harbor=true"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.default_fallback_project')" "external" "default fallback project must be external"
 
   local sync_code
-  sync_code="$(http_status POST "${GATE_BASE_URL}/api/v1/harbor/projects/sync" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
-    -d '{}')"
-  assert_eq "$sync_code" "200" "POST /api/v1/harbor/projects/sync must return 200"
+  sync_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/harbor/projects/sync" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" -d '{}')"
+  assert_eq "$sync_code" "200" "POST harbor/projects/sync must return 200"
 
   local plan_code
-  plan_code="$(http_status POST "${GATE_BASE_URL}/api/v1/harbor/mirror/plan" \
-    -H "$AUTH_HDR" \
-    -H "Content-Type: application/json" \
+  plan_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/harbor/mirror/plan" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
     -d '{"images":["nginx:1.27","unlisted.vendor.io/team/app:v1"],"check_remote":true}')"
-  assert_eq "$plan_code" "200" "POST /api/v1/harbor/mirror/plan must return 200"
+  assert_eq "$plan_code" "200" "POST harbor/mirror/plan must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.plans[0].target_repository')" "dockerhub/library/nginx" "nginx short name must map to dockerhub/library/nginx"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.plans[1].target_repository')" "external/team/app" "unlisted host must fall back to external project"
 }

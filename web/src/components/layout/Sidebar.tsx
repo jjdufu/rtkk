@@ -1,5 +1,4 @@
 import {
-  Database,
   FileCode2,
   LayoutDashboard,
   LogOut,
@@ -15,10 +14,9 @@ import { Button } from "../primitives/Button";
 
 const ROUTE_ICONS: Record<Exclude<RouteKey, "login">, ReactNode> = {
   overview: <LayoutDashboard size={16} />,
-  inventory: <Server size={16} />,
+  studio: <Server size={16} />,
   templates: <FileCode2 size={16} />,
   artifacts: <Package size={16} />,
-  harbor: <Database size={16} />,
   operations: <Play size={16} />,
   pki: <ShieldCheck size={16} />,
 };
@@ -71,9 +69,10 @@ export function SidebarNav({ activePath, authInfo, onNavigate, onLogout }: Sideb
         <nav aria-label="主导航" className="p-2.5 space-y-1">
           {SIDEBAR_ROUTES.map((route) => {
             const active =
-              route.path === "/" ? activePath === "/" : activePath.startsWith(route.path);
-            const iconNode =
-              route.key !== "login" ? ROUTE_ICONS[route.key] : null;
+              route.path === "/overview"
+                ? activePath === "/" || activePath === "/overview"
+                : activePath.startsWith(route.path);
+            const iconNode = route.key !== "login" ? ROUTE_ICONS[route.key] : null;
             return (
               <button
                 key={route.key}
@@ -102,8 +101,8 @@ export function SidebarNav({ activePath, authInfo, onNavigate, onLogout }: Sideb
             <div className="tabular-nums font-mono-code truncate" title={authInfo.bind_addr}>
               {authInfo.bind_addr}
             </div>
-            <div className="font-mono-code truncate" title={authInfo.work_dir}>
-              {authInfo.work_dir}
+            <div className="font-mono-code truncate" title={authInfo.data_dir}>
+              {authInfo.data_dir}
             </div>
           </div>
         ) : null}

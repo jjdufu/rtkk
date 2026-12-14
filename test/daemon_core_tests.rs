@@ -2,8 +2,9 @@
 //! [`JobManager`] mutex (`409 CONFLICT_ACTIVE_JOB`), and gapless JSONL + live SSE event replay.
 
 use axum::response::IntoResponse as _;
-use rtkk::daemon::jobs::{JobConcurrencyClass, JobStatus};
+use rtkk::daemon::jobs::{JobConcurrencyClass, JobLockPlan, JobStatus, SpawnScopedJobSpec};
 use rtkk::daemon::{ServeOptions, build_app_router, initialize_daemon_state};
+use rtkk::db::models::{ClusterStatus, CreateClusterInput, JobScope};
 use rtkk::logging::{ExecutionEvent, emit_event};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,13 +39,23 @@ fn ensure(cond: bool, msg: &str) -> Result<(), String> {
     if cond { Ok(()) } else { Err(msg.to_string()) }
 }
 
+fn test_serve_opts(data_dir: &std::path::Path, token_file: PathBuf) -> ServeOptions {
+    ServeOptions {
+        listen: "127.0.0.1:0".to_string(),
+        data_dir: data_dir.to_path_buf(),
+        token_file: Some(token_file),
+        master_key_file: None,
+    }
+}
+
 #[tokio::test]
 async fn mutating_job_mutex_blocks_concurrent_writes() -> Result<(), String> {
     let dir = TempDaemonDir::new("mutex")?;
     let opts = ServeOptions {
         listen: "127.0.0.1:0".to_string(),
-        work_dir: dir.path.clone(),
-        token_file: Some(dir.path.join(".rtkk-daemon/admin.token")),
+        data_dir: dir.path.clone(),
+        token_file: Some(dir.path.join("admin.token")),
+        master_key_file: None,
     };
     let (state, _token_path, bootstrapped) =
         initialize_daemon_state(&opts).map_err(|e| e.to_string())?;
@@ -115,12 +126,8 @@ async fn mutating_job_mutex_blocks_concurrent_writes() -> Result<(), String> {
 #[tokio::test]
 async fn sse_replays_persisted_jsonl_and_tails_live_events() -> Result<(), String> {
     let dir = TempDaemonDir::new("sse")?;
-    let token_path = dir.path.join(".rtkk-daemon/admin.token");
-    let opts = ServeOptions {
-        listen: "127.0.0.1:0".to_string(),
-        work_dir: dir.path.clone(),
-        token_file: Some(token_path.clone()),
-    };
+    let token_path = dir.path.join("admin.token");
+    let opts = test_serve_opts(&dir.path, token_path.clone());
     let (state, _, _) = initialize_daemon_state(&opts).map_err(|e| e.to_string())?;
     let token = std::fs::read_to_string(&token_path)
         .map_err(|e| e.to_string())?
@@ -207,7 +214,6 @@ async fn sse_replays_persisted_jsonl_and_tails_live_events() -> Result<(), Strin
         "SSE stream must emit terminal job_state frame",
     )?;
 
-    // Also verify pure post-completion JSONL replay
     let post_body = client
         .get(&sse_url)
         .bearer_auth(&token)
@@ -221,7 +227,123 @@ async fn sse_replays_persisted_jsonl_and_tails_live_events() -> Result<(), Strin
         post_body.contains("Historical Play") && post_body.contains("Live Task"),
         "post-completion SSE replay must return all persisted events",
     )?;
-
     server_handle.abort();
+    Ok(())
+}
+
+async fn seed_two_clusters(state: &rtkk::daemon::state::DaemonState) -> Result<(), String> {
+    for (cid, name) in [("cls_a", "alpha"), ("cls_b", "beta")] {
+        state
+            .store()
+            .create_cluster(CreateClusterInput {
+                id: cid.to_owned(),
+                name: name.to_owned(),
+                description: String::new(),
+                status: ClusterStatus::Configured,
+                configured: true,
+                monitor_enabled: false,
+                monitor_interval_s: 300,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+async fn spawn_blocking_cluster_deploy(
+    state: &rtkk::daemon::state::DaemonState,
+    cid: &str,
+    mut gate_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<String, String> {
+    state
+        .jobs()
+        .spawn_scoped_job(
+            SpawnScopedJobSpec {
+                scope: JobScope::Cluster,
+                cluster_id: Some(cid.to_owned()),
+                kind: "deploy".to_owned(),
+                title: format!("deploy {cid}"),
+                concurrency_class: JobConcurrencyClass::Mutating,
+                lock_plan: JobLockPlan::ClusterExclusiveAndArtifactsRead(cid.to_owned()),
+                params_json: serde_json::json!({}),
+            },
+            move |_| async move {
+                let _ = gate_rx.wait_for(|&released| released).await;
+                Ok(())
+            },
+        )
+        .await
+        .map(|s| s.id)
+        .map_err(|_| format!("cluster {cid} deploy should succeed"))
+}
+
+#[tokio::test]
+async fn two_tier_scoped_locks_allow_parallel_clusters_and_guard_artifacts() -> Result<(), String> {
+    let dir = TempDaemonDir::new("two-tier")?;
+    let opts = ServeOptions {
+        listen: "127.0.0.1:0".to_string(),
+        data_dir: dir.path.clone(),
+        token_file: Some(dir.path.join("admin.token")),
+        master_key_file: None,
+    };
+    let (state, _, _) = initialize_daemon_state(&opts).map_err(|e| e.to_string())?;
+    seed_two_clusters(&state).await?;
+
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let job_a = spawn_blocking_cluster_deploy(&state, "cls_a", gate_rx.clone()).await?;
+    let job_b = spawn_blocking_cluster_deploy(&state, "cls_b", gate_rx).await?;
+
+    let Err(download_conflict) = state
+        .jobs()
+        .spawn_scoped_job(
+            SpawnScopedJobSpec {
+                scope: JobScope::Global,
+                cluster_id: None,
+                kind: "artifacts_download".to_owned(),
+                title: "download".to_owned(),
+                concurrency_class: JobConcurrencyClass::Mutating,
+                lock_plan: JobLockPlan::GlobalArtifactsExclusive,
+                params_json: serde_json::json!({}),
+            },
+            |_| async move { Ok(()) },
+        )
+        .await
+    else {
+        return Err("expected global artifacts download to be rejected during deploy".to_owned());
+    };
+    ensure(
+        download_conflict.into_response().status() == axum::http::StatusCode::CONFLICT,
+        "expected 409 CONFLICT on global artifacts write contention",
+    )?;
+
+    let Err(delete_conflict) = state.jobs().try_acquire_cluster_lock("cls_a", "delete") else {
+        return Err("expected cluster A delete guard to fail while job_a active".to_owned());
+    };
+    ensure(
+        delete_conflict.into_response().status() == axum::http::StatusCode::CONFLICT,
+        "expected 409 CONFLICT on busy cluster delete guard",
+    )?;
+
+    let _ = gate_tx.send(true);
+    for _ in 0..50 {
+        let da = state.jobs().get_job(&job_a);
+        let db = state.jobs().get_job(&job_b);
+        if da.is_some_and(|d| d.summary.status == JobStatus::Succeeded)
+            && db.is_some_and(|d| d.summary.status == JobStatus::Succeeded)
+            && state.jobs().artifacts_lock_snapshot().active_readers == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _write_guard = state
+        .jobs()
+        .try_acquire_artifacts_write("post-deploy-upload")
+        .map_err(|_| "artifacts write lock should be free after deployments finish".to_owned())?;
+    let _cls_guard = state
+        .jobs()
+        .try_acquire_cluster_lock("cls_a", "post-deploy-delete")
+        .map_err(|_| "cluster A lock should be free after deployment finishes".to_owned())?;
     Ok(())
 }

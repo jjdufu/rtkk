@@ -1,0 +1,307 @@
+//! Static verification, `always uncordon` fault injection, and Worker-only scale guards (Stage 3.3).
+
+use rtkk::connector::{ConnectorType, TargetConfig};
+use rtkk::db::assets::BUILTIN_ASSETS;
+use rtkk::db::{DataDirLayout, SqliteStore};
+use rtkk::inventory::{
+    FlatInventory, load_inventory_from_yaml_str, validate_scale_add_topology,
+    validate_scale_remove_targets,
+};
+use rtkk::playbook::{ExecutionEngine, Play, Playbook, compile_playbook_from_store};
+use rtkk::tasks::Task;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let rand_id: u64 = rand::random();
+        let path = std::env::temp_dir().join(format!("rtkk-harden-{tag}-{nanos}-{rand_id:016x}"));
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn collect_shell_commands(tasks: &[Task], out: &mut Vec<String>) {
+    for t in tasks {
+        if let Some(s) = t.shell.as_ref().and_then(serde_json::Value::as_str) {
+            out.push(s.to_owned());
+        }
+        if let Some(ref b) = t.block {
+            collect_shell_commands(b, out);
+        }
+        if let Some(ref r) = t.rescue {
+            collect_shell_commands(r, out);
+        }
+        if let Some(ref a) = t.always {
+            collect_shell_commands(a, out);
+        }
+    }
+}
+
+#[tokio::test]
+async fn harden_and_scale_playbooks_compile_and_enforce_safety_invariants() -> Result<(), String> {
+    if BUILTIN_ASSETS.len() != 28 {
+        return Err(format!(
+            "expected 28 built-in assets in Stage 3.3, got {}",
+            BUILTIN_ASSETS.len()
+        ));
+    }
+
+    let dir = TempDir::new("compile")?;
+    let store = SqliteStore::open(DataDirLayout::new(dir.path().join("data")))
+        .map_err(|e| e.to_string())?;
+
+    let (harden_pb, _) = compile_playbook_from_store(&store, "harden").await?;
+    let (scale_add_pb, _) = compile_playbook_from_store(&store, "scale-add").await?;
+    let (scale_rem_pb, _) = compile_playbook_from_store(&store, "scale-remove").await?;
+
+    let serial_etcd_plays = harden_pb
+        .0
+        .iter()
+        .filter(|p| p.hosts == "etcd" && p.serial == Some(json!(1)))
+        .count();
+    if serial_etcd_plays < 3 {
+        return Err(format!(
+            "expected at least 3 serial:1 etcd plays (Followers, Leader, Defrag), got {serial_etcd_plays}"
+        ));
+    }
+
+    let serial_cp_plays = harden_pb
+        .0
+        .iter()
+        .filter(|p| p.hosts == "kube_control_plane" && p.serial == Some(json!(1)))
+        .count();
+    if serial_cp_plays < 2 {
+        return Err(format!(
+            "expected 2 serial:1 control plane plays (non-VIP -> VIP), got {serial_cp_plays}"
+        ));
+    }
+
+    let has_always_uncordon = harden_pb.0.iter().any(|p| {
+        p.tasks.as_ref().is_some_and(|tasks| {
+            tasks.iter().any(|t| {
+                t.block.is_some()
+                    && t.always.as_ref().is_some_and(|alw| {
+                        alw.iter().any(|at| {
+                            at.shell
+                                .as_ref()
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|cmd| cmd.contains("uncordon"))
+                        })
+                    })
+            })
+        })
+    });
+    if !has_always_uncordon {
+        return Err("harden.yaml must guard kubelet restart with block/always uncordon".to_owned());
+    }
+
+    for (name, pb) in [
+        ("harden", &harden_pb),
+        ("scale-add", &scale_add_pb),
+        ("scale-remove", &scale_rem_pb),
+    ] {
+        let mut cmds = Vec::new();
+        for p in &pb.0 {
+            if let Some(ref tasks) = p.tasks {
+                collect_shell_commands(tasks, &mut cmds);
+            }
+        }
+        for cmd in cmds {
+            if cmd.contains("kubectl ") && !cmd.contains("--kubeconfig=/etc/kubernetes/admin.conf")
+            {
+                return Err(format!(
+                    "{name}.yaml contains bare kubectl without --kubeconfig: {cmd}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_restart_failure_still_executes_always_uncordon_and_halts_rollout()
+-> Result<(), String> {
+    let dir = TempDir::new("always-uncordon")?;
+    let log_file = dir.path().join("actions.log");
+    let log_str = log_file.to_string_lossy().into_owned();
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "k8s_cluster".to_owned(),
+        vec!["node-1".to_owned(), "node-2".to_owned()],
+    );
+    let mut host_vars = HashMap::new();
+    let mut target_configs = HashMap::new();
+    for host in ["node-1", "node-2"] {
+        let mut vars = HashMap::new();
+        vars.insert("inventory_hostname".to_owned(), json!(host));
+        vars.insert("log_file".to_owned(), json!(log_str));
+        host_vars.insert(host.to_owned(), vars);
+        target_configs.insert(
+            host.to_owned(),
+            TargetConfig {
+                host: "127.0.0.1".to_owned(),
+                connector_type: Some(ConnectorType::Local),
+                ssh: None,
+                privilege: None,
+            },
+        );
+    }
+
+    let play = Play {
+        name: Some("Simulated Kubelet Rollout".to_owned()),
+        hosts: "k8s_cluster".to_owned(),
+        serial: Some(json!(1)),
+        tasks: Some(vec![Task {
+            name: Some("Cordon, fail restart, always uncordon".to_owned()),
+            block: Some(vec![
+                Task {
+                    name: Some("cordon".to_owned()),
+                    shell: Some(json!(
+                        "echo cordon:{{ .inventory_hostname }} >> {{ .log_file }}"
+                    )),
+                    ..Task::default()
+                },
+                Task {
+                    name: Some("restart kubelet fails".to_owned()),
+                    shell: Some(json!(
+                        "echo restart-fail:{{ .inventory_hostname }} >> {{ .log_file }} && exit 1"
+                    )),
+                    ..Task::default()
+                },
+            ]),
+            always: Some(vec![Task {
+                name: Some("always uncordon".to_owned()),
+                shell: Some(json!(
+                    "echo uncordon:{{ .inventory_hostname }} >> {{ .log_file }}"
+                )),
+                ..Task::default()
+            }]),
+            ..Task::default()
+        }]),
+        ..Play::default()
+    };
+
+    let engine = Arc::new(ExecutionEngine::new(
+        FlatInventory { groups, host_vars },
+        target_configs,
+        2,
+        None,
+    ));
+    let res = engine.run_playbook(&Playbook(vec![play])).await;
+    if res.is_ok() {
+        return Err("expected rollout to fail when kubelet restart exits non-zero".to_owned());
+    }
+
+    let recorded = std::fs::read_to_string(&log_file).map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = recorded.lines().collect();
+    if lines != vec!["cordon:node-1", "restart-fail:node-1", "uncordon:node-1"] {
+        return Err(format!(
+            "expected node-1 always uncordon and halt before node-2, got: {lines:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn scale_guards_reject_control_plane_and_etcd_mutations() -> Result<(), String> {
+    let base_yaml = r"
+vars:
+  ansible_user: debian
+hosts:
+  cp-1: 10.0.0.11
+  cp-2: 10.0.0.12
+  cp-3: 10.0.0.13
+  wk-1: 10.0.0.21
+roles:
+  kube_control_plane: [cp-1, cp-2, cp-3]
+  etcd: [cp-1, cp-2, cp-3]
+  kube_node: [wk-1]
+";
+    let base = load_inventory_from_yaml_str(base_yaml, &[], None).map_err(|e| e.to_string())?;
+
+    // Valid scale-add: adding wk-2 only to kube_node
+    let valid_add_yaml = r"
+vars:
+  ansible_user: debian
+hosts:
+  cp-1: 10.0.0.11
+  cp-2: 10.0.0.12
+  cp-3: 10.0.0.13
+  wk-1: 10.0.0.21
+  wk-2: 10.0.0.22
+roles:
+  kube_control_plane: [cp-1, cp-2, cp-3]
+  etcd: [cp-1, cp-2, cp-3]
+  kube_node: [wk-1, wk-2]
+";
+    let valid_add =
+        load_inventory_from_yaml_str(valid_add_yaml, &[], None).map_err(|e| e.to_string())?;
+    let added =
+        validate_scale_add_topology(&base.flat, &valid_add.flat).map_err(|e| e.to_string())?;
+    if added != vec!["wk-2".to_owned()] {
+        return Err(format!("expected added=[wk-2], got {added:?}"));
+    }
+
+    // Invalid scale-add: trying to add 4th etcd member
+    let bad_etcd_yaml = r"
+vars:
+  ansible_user: debian
+hosts:
+  cp-1: 10.0.0.11
+  cp-2: 10.0.0.12
+  cp-3: 10.0.0.13
+  wk-1: 10.0.0.21
+  etcd-4: 10.0.0.14
+roles:
+  kube_control_plane: [cp-1, cp-2, cp-3]
+  etcd: [cp-1, cp-2, cp-3, etcd-4]
+  kube_node: [wk-1]
+";
+    let bad_etcd =
+        load_inventory_from_yaml_str(bad_etcd_yaml, &[], None).map_err(|e| e.to_string())?;
+    if validate_scale_add_topology(&base.flat, &bad_etcd.flat).is_ok() {
+        return Err("expected scale-add to reject adding a 4th etcd member".to_owned());
+    }
+
+    // Invalid scale-remove: attempting to remove control-plane node cp-1
+    if validate_scale_remove_targets(&base.flat, &["cp-1".to_owned()]).is_ok() {
+        return Err("expected scale-remove to reject removing kube_control_plane host".to_owned());
+    }
+
+    // Invalid scale-remove: attempting to remove the last remaining schedulable node
+    if validate_scale_remove_targets(&base.flat, &["wk-1".to_owned()]).is_ok() {
+        return Err("expected scale-remove to reject removing the last kube_node".to_owned());
+    }
+
+    // Valid scale-remove: removing wk-2 when wk-1 remains
+    let removed = validate_scale_remove_targets(&valid_add.flat, &["wk-2".to_owned()])
+        .map_err(|e| e.to_string())?;
+    if removed != vec!["wk-2".to_owned()] {
+        return Err(format!("expected removed=[wk-2], got {removed:?}"));
+    }
+    Ok(())
+}

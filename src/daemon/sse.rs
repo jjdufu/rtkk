@@ -1,13 +1,13 @@
-//! Server-Sent Events (`SSE`) historical JSONL replay and gapless live event stream builder.
+//! Server-Sent Events (`SSE`) `SQLite` historical replay and gapless live event stream builder.
 
 use crate::daemon::jobs::{JobDetail, LiveJobFrame, SequencedExecutionEvent};
+use crate::db::SqliteStore;
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
-use std::io::{BufRead as _, BufReader};
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
@@ -17,33 +17,39 @@ fn format_sse_frame(id: u64, event_type: &str, json_payload: &str) -> Bytes {
     ))
 }
 
-fn replay_persisted_events(
-    jsonl_path: &PathBuf,
+async fn replay_persisted_events(
+    store: &SqliteStore,
+    job_id: &str,
     after_seq: u64,
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) -> Option<u64> {
+    let _ = store.flush_job_events().await;
     let mut high_water = after_seq;
-    let Ok(file) = std::fs::File::open(jsonl_path) else {
-        return Some(high_water);
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<SequencedExecutionEvent>(trimmed) else {
-            continue;
+    loop {
+        let cursor = i64::try_from(high_water).unwrap_or(i64::MAX);
+        let Ok(rows) = store.list_job_events(job_id, cursor, 500, false).await else {
+            return Some(high_water);
         };
-        if parsed.seq <= high_water {
-            continue;
+        if rows.is_empty() {
+            break;
         }
-        high_water = parsed.seq;
-        if tx
-            .blocking_send(Ok(format_sse_frame(parsed.seq, "execution", trimmed)))
-            .is_err()
-        {
-            return None;
+        for row in rows {
+            let Ok(parsed) = serde_json::from_value::<SequencedExecutionEvent>(row.payload_json)
+            else {
+                continue;
+            };
+            if parsed.seq <= high_water {
+                continue;
+            }
+            high_water = parsed.seq;
+            if let Ok(json_str) = serde_json::to_string(&parsed)
+                && tx
+                    .send(Ok(format_sse_frame(parsed.seq, "execution", &json_str)))
+                    .await
+                    .is_err()
+            {
+                return None;
+            }
         }
     }
     Some(high_water)
@@ -51,20 +57,14 @@ fn replay_persisted_events(
 
 async fn pump_live_sse(
     detail: JobDetail,
-    jsonl_path: PathBuf,
+    store: Arc<SqliteStore>,
     mut rx: broadcast::Receiver<LiveJobFrame>,
     after_seq: u64,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
-    let replayed = tokio::task::spawn_blocking({
-        let tx_clone = tx.clone();
-        move || replay_persisted_events(&jsonl_path, after_seq, &tx_clone)
-    })
-    .await
-    .ok()
-    .flatten();
-
-    let Some(mut high_water) = replayed else {
+    let Some(mut high_water) =
+        replay_persisted_events(&store, &detail.summary.id, after_seq, &tx).await
+    else {
         return;
     };
 
@@ -117,7 +117,13 @@ async fn pump_live_sse(
                         let _ = tx.send(Ok(format_sse_frame(final_seq, "job_state", &payload))).await;
                         return;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(new_hw) = replay_persisted_events(&store, &detail.summary.id, high_water, &tx).await {
+                            high_water = new_hw;
+                        } else {
+                            return;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
@@ -125,16 +131,16 @@ async fn pump_live_sse(
     }
 }
 
-/// Builds an HTTP `200 text/event-stream` response replaying JSONL history then tailing live frames.
+/// Builds an HTTP `200 text/event-stream` response replaying `SQLite` history then tailing live frames.
 #[must_use]
 pub fn build_job_sse_response(
     detail: JobDetail,
-    jsonl_path: PathBuf,
+    store: Arc<SqliteStore>,
     rx: broadcast::Receiver<LiveJobFrame>,
     after_seq: u64,
 ) -> Response {
     let (tx, mut mpsc_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(256);
-    tokio::spawn(pump_live_sse(detail, jsonl_path, rx, after_seq, tx));
+    tokio::spawn(pump_live_sse(detail, store, rx, after_seq, tx));
 
     let byte_stream = futures_util::stream::poll_fn(move |cx| mpsc_rx.poll_recv(cx));
     let mut response = Response::new(Body::from_stream(byte_stream));

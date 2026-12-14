@@ -13,7 +13,7 @@ is_path_allowed_for_role() {
       case "$rel_path" in
         IRON_RULES.md|AGENTS.md|GEMINI.md|CLAUDE.md|.gitignore|README.md|OPERATION_GUIDE.md|\
         Cargo.toml|Cargo.lock|rust-toolchain.toml|build.rs|\
-        src/lib.rs|src/main.rs|src/cli.rs|src/error.rs|\
+        src/lib.rs|src/main.rs|src/args.rs|src/error.rs|\
         src/daemon/mod.rs|src/daemon/state.rs|src/daemon/routes/mod.rs|\
         web/package.json|web/package-lock.json|web/tsconfig.json|web/vite.config.ts|\
         web/src/App.tsx|web/src/lib/api/enums.ts|web/src/modules/registry.ts|\
@@ -29,8 +29,8 @@ is_path_allowed_for_role() {
     squad-engine)
       case "$rel_path" in
         src/cert.rs|src/prep.rs|src/utils.rs|src/workspace.rs|\
-        src/connector/*|src/inventory/*|src/logging/*|src/playbook/*|\
-        src/registry/*|src/tasks/*|src/template/*|src/workspace/*)
+        src/connector/*|src/db/*|src/inventory/*|src/logging/*|src/monitor/*|\
+        src/playbook/*|src/registry/*|src/tasks/*|src/template/*|src/workspace/*)
           return 0
           ;;
         *)
@@ -88,14 +88,17 @@ is_path_allowed_for_role() {
 run_self_test() {
   local cases_ok=(
     "orchestrator:Cargo.toml"
+    "orchestrator:src/args.rs"
     "orchestrator:src/daemon/routes/mod.rs"
     "orchestrator:docs/API_CONTRACT.md"
     "orchestrator:web/src/App.tsx"
     "squad-engine:src/workspace.rs"
+    "squad-engine:src/db/mod.rs"
+    "squad-engine:src/monitor/probes.rs"
     "squad-engine:src/logging/events.rs"
     "squad-engine:src/template/mod.rs"
     "squad-daemon:src/daemon/auth.rs"
-    "squad-daemon:src/daemon/routes/inventory.rs"
+    "squad-daemon:src/daemon/routes/clusters.rs"
     "squad-web:web/AGENTS.md"
     "squad-web:web/src/pages/OverviewPage.tsx"
     "squad-ops-qa:configs/deploy.yaml"
@@ -105,9 +108,11 @@ run_self_test() {
 
   local cases_deny=(
     "squad-engine:Cargo.toml"
-    "squad-engine:src/cli.rs"
+    "squad-engine:src/args.rs"
     "squad-daemon:src/daemon/routes/mod.rs"
     "squad-daemon:src/daemon/mod.rs"
+    "squad-daemon:src/db/mod.rs"
+    "squad-daemon:src/monitor/mod.rs"
     "squad-web:web/src/App.tsx"
     "squad-web:web/src/lib/api/enums.ts"
     "squad-web:web/package.json"

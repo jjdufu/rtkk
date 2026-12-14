@@ -1,4 +1,11 @@
-import { apiRequest } from "./client";
+import { apiRequest, apiRequestRaw } from "./client";
+import type { ArtifactUploadCategory } from "./enums";
+
+export interface ArtifactsLockSnapshot {
+  writing: boolean;
+  writer_holder: string | null;
+  active_readers: number;
+}
 
 export interface ArtifactsSummary {
   binaries_ready: number;
@@ -11,16 +18,7 @@ export interface ArtifactsSummary {
   total_bytes: number;
 }
 
-export interface BinaryArtifactItem {
-  name: string;
-  version: string;
-  rel_path: string;
-  exists: boolean;
-  size_bytes: number;
-  modified_ms: number | null;
-}
-
-export interface ArchiveArtifactItem {
+export interface FileArtifactItem {
   name: string;
   version: string;
   rel_path: string;
@@ -42,15 +40,25 @@ export interface ImageArtifactItem {
 }
 
 export interface ArtifactsStatusResponse {
+  lock: ArtifactsLockSnapshot;
   summary: ArtifactsSummary;
-  binaries: BinaryArtifactItem[];
-  archives: ArchiveArtifactItem[];
+  binaries: FileArtifactItem[];
+  archives: FileArtifactItem[];
   images: ImageArtifactItem[];
 }
 
 export interface AsyncJobSpawnResponse {
   job_id: string;
   status: string;
+}
+
+export interface ArtifactUploadResponse {
+  uploaded: boolean;
+  category: string;
+  filename: string;
+  rel_path: string;
+  size_bytes: number;
+  sha256: string;
 }
 
 export interface RegistryPingResponse {
@@ -64,41 +72,85 @@ export interface RegistryPingResponse {
   detail?: string;
 }
 
-export function fetchArtifactsStatus(signal?: AbortSignal): Promise<ArtifactsStatusResponse> {
-  return apiRequest<ArtifactsStatusResponse>("/api/v1/artifacts/status", { signal });
+export function fetchArtifactsStatus(
+  clusterId?: string,
+  signal?: AbortSignal,
+): Promise<ArtifactsStatusResponse> {
+  const qs = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : "";
+  return apiRequest<ArtifactsStatusResponse>(`/api/v1/artifacts/status${qs}`, { signal });
 }
 
-export function startArtifactsDownload(scopes: string[], force: boolean): Promise<AsyncJobSpawnResponse> {
-  return apiRequest<AsyncJobSpawnResponse>("/api/v1/artifacts/download", {
-    method: "POST",
-    body: { scopes, force },
-  });
-}
-
-export function pingRegistry(registryOverride: Record<string, unknown> | null = null): Promise<RegistryPingResponse> {
-  return apiRequest<RegistryPingResponse>("/api/v1/registry/ping", {
-    method: "POST",
-    body: { registry_override: registryOverride },
-  });
-}
-
-export function startRegistryPull(params: {
-  image_names: string[];
+export function startArtifactsDownload(params: {
+  cluster_id?: string;
+  scopes: string[];
   force: boolean;
-  insecure: boolean;
 }): Promise<AsyncJobSpawnResponse> {
-  return apiRequest<AsyncJobSpawnResponse>("/api/v1/registry/pull", {
+  return apiRequest<AsyncJobSpawnResponse>("/api/v1/artifacts/download", {
     method: "POST",
     body: params,
   });
 }
 
+export function uploadArtifactFile(params: {
+  category: ArtifactUploadCategory;
+  filename: string;
+  file: File;
+  sha256?: string;
+}): Promise<ArtifactUploadResponse> {
+  const qs = new URLSearchParams({
+    category: params.category,
+    filename: params.filename,
+  });
+  if (params.sha256?.trim()) {
+    qs.set("sha256", params.sha256.trim());
+  }
+  return apiRequestRaw<ArtifactUploadResponse>(`/api/v1/artifacts/upload?${qs.toString()}`, {
+    method: "POST",
+    body: params.file,
+    contentType: "application/octet-stream",
+  });
+}
+
+export function pingRegistry(
+  cid: string,
+  registryOverride: Record<string, unknown> | null = null,
+): Promise<RegistryPingResponse> {
+  return apiRequest<RegistryPingResponse>(
+    `/api/v1/clusters/${encodeURIComponent(cid)}/registry/ping`,
+    {
+      method: "POST",
+      body: { registry_override: registryOverride },
+    },
+  );
+}
+
+export function startRegistryPull(
+  cid: string,
+  params: {
+    image_names: string[];
+    force: boolean;
+    insecure: boolean;
+  },
+): Promise<AsyncJobSpawnResponse> {
+  return apiRequest<AsyncJobSpawnResponse>(
+    `/api/v1/clusters/${encodeURIComponent(cid)}/registry/pull`,
+    {
+      method: "POST",
+      body: params,
+    },
+  );
+}
+
 export function startRegistryPush(
+  cid: string,
   imageNames: string[],
   retag = true,
 ): Promise<AsyncJobSpawnResponse> {
-  return apiRequest<AsyncJobSpawnResponse>("/api/v1/registry/push", {
-    method: "POST",
-    body: { image_names: imageNames, retag },
-  });
+  return apiRequest<AsyncJobSpawnResponse>(
+    `/api/v1/clusters/${encodeURIComponent(cid)}/registry/push`,
+    {
+      method: "POST",
+      body: { image_names: imageNames, retag },
+    },
+  );
 }

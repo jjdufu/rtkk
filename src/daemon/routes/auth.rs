@@ -39,8 +39,8 @@ pub struct MeResponse {
     pub authenticated: bool,
     /// Running `rtkk` binary version.
     pub version: &'static str,
-    /// Canonicalized or configured workspace root path.
-    pub work_dir: String,
+    /// Canonicalized or configured `<data_dir>` path.
+    pub data_dir: String,
     /// Configured daemon listen address.
     pub bind_addr: String,
 }
@@ -101,16 +101,16 @@ pub async fn post_logout(auth: RequireAuth, State(state): State<DaemonState>) ->
     res
 }
 
-/// Returns current session status and workspace metadata (`GET /api/v1/auth/me`).
+/// Returns current session status and `<data_dir>` metadata (`GET /api/v1/auth/me`).
 pub async fn get_me(_auth: RequireAuth, State(state): State<DaemonState>) -> Json<MeResponse> {
-    let work_dir = std::fs::canonicalize(state.workspace().root())
-        .unwrap_or_else(|_| state.workspace().root().to_path_buf())
+    let data_dir = std::fs::canonicalize(state.data_dir())
+        .unwrap_or_else(|_| state.data_dir().to_path_buf())
         .to_string_lossy()
         .into_owned();
     Json(MeResponse {
         authenticated: true,
         version: env!("CARGO_PKG_VERSION"),
-        work_dir,
+        data_dir,
         bind_addr: state.bind_addr().to_string(),
     })
 }

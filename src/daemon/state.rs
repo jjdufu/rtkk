@@ -2,13 +2,15 @@
 
 use crate::daemon::auth::AuthManager;
 use crate::daemon::jobs::JobManager;
-use crate::workspace::Workspace;
+use crate::db::SqliteStore;
+use crate::monitor::MonitorEngine;
 use axum::Json;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,37 +52,46 @@ pub struct DaemonState {
 
 #[derive(Debug)]
 struct DaemonStateInner {
-    workspace: Workspace,
+    store: Arc<SqliteStore>,
     bind_addr: String,
     started_at: Instant,
     auth: Arc<AuthManager>,
     jobs: Arc<JobManager>,
+    monitor: Arc<MonitorEngine>,
 }
 
 impl DaemonState {
     /// Creates a new [`DaemonState`] from initialized subsystems.
     #[must_use]
     pub fn new(
-        workspace: Workspace,
+        store: Arc<SqliteStore>,
         bind_addr: String,
         auth: Arc<AuthManager>,
         jobs: Arc<JobManager>,
+        monitor: Arc<MonitorEngine>,
     ) -> Self {
         Self {
             inner: Arc::new(DaemonStateInner {
-                workspace,
+                store,
                 bind_addr,
                 started_at: Instant::now(),
                 auth,
                 jobs,
+                monitor,
             }),
         }
     }
 
-    /// Returns the active [`Workspace`].
+    /// Returns the `<data_dir>` root path managed by the embedded [`SqliteStore`].
     #[must_use]
-    pub fn workspace(&self) -> &Workspace {
-        &self.inner.workspace
+    pub fn data_dir(&self) -> &Path {
+        self.inner.store.layout().root()
+    }
+
+    /// Returns the embedded [`SqliteStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.inner.store
     }
 
     /// Returns the configured listen address string.
@@ -105,6 +116,12 @@ impl DaemonState {
     #[must_use]
     pub fn jobs(&self) -> &Arc<JobManager> {
         &self.inner.jobs
+    }
+
+    /// Returns the [`MonitorEngine`].
+    #[must_use]
+    pub fn monitor(&self) -> &Arc<MonitorEngine> {
+        &self.inner.monitor
     }
 }
 
@@ -154,6 +171,16 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "NOT_FOUND",
+            message: msg.into(),
+        }
+    }
+
+    /// Constructs a `409 CONFLICT` error for resource uniqueness or state conflicts.
+    #[must_use]
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "CONFLICT",
             message: msg.into(),
         }
     }

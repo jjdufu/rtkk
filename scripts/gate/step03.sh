@@ -22,16 +22,15 @@ python3 "${REPO_ROOT}/scripts/web-guard.py"
 
 assert_file_exists "${REPO_ROOT}/web/dist/index.html"
 
-# Rebuild rtkk so build.rs embeds the freshly compiled web/dist/ assets
 (
   cd "$REPO_ROOT"
   cargo build --locked
 )
 
-TOKEN_FILE="${GATE_WORK_DIR}/.rtkk-daemon/admin.token"
-"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" serve \
+TOKEN_FILE="${GATE_WORK_DIR}/admin.token"
+"$RTKK_BIN" -l "${GATE_TMP_DIR}/daemon.log" \
   --listen "$GATE_BIND_ADDR" \
-  --work-dir "$GATE_WORK_DIR" \
+  --data-dir "$GATE_WORK_DIR" \
   --token-file "$TOKEN_FILE" &
 DAEMON_PID=$!
 gate_register_pid "$DAEMON_PID"
@@ -56,11 +55,12 @@ test_spa_embedded_index() {
   fi
   printf '%s' "$asset_path" > "$ASSET_PATH_FILE"
 
-  # Deep SPA client route must also return index.html (200)
-  local deep_code
-  deep_code="$(http_status GET "${GATE_BASE_URL}/inventory")"
-  assert_eq "$deep_code" "200" "SPA client route /inventory must fallback to index.html"
-  assert_contains "$(cat "$GATE_HTTP_BODY")" "<div id=\"root\">" "SPA fallback must return index.html"
+  local deep_route deep_code
+  for deep_route in "/overview" "/studio" "/templates" "/artifacts" "/operations" "/pki"; do
+    deep_code="$(http_status GET "${GATE_BASE_URL}${deep_route}")"
+    assert_eq "$deep_code" "200" "SPA client route ${deep_route} must fallback to index.html"
+    assert_contains "$(cat "$GATE_HTTP_BODY")" "<div id=\"root\">" "SPA fallback must return index.html"
+  done
 }
 
 test_spa_gzip_etag() {

@@ -1,21 +1,42 @@
 - name: Ensure addons directory exists for custom manifests
   command: "mkdir -p /etc/kubernetes/addons"
-- name: Render custom .gtmpl addon or CNI templates
+- name: Render custom .gtmpl addon or CNI templates (disk compatibility)
   template:
     src: "{{ .item }}"
     dest: '/etc/kubernetes/addons/custom-{{ trimSuffix ".gtmpl" (regexReplaceAll "^.*/" .item "") }}'
     mode: "0644"
   with_items: "{{ .custom_manifests }}"
-  when: 'regexMatch "\\.gtmpl$" .item'
-- name: Upload static custom .yaml addon or CNI manifests
+  when: 'and (not (empty .custom_manifests)) (regexMatch "\\.gtmpl$" .item)'
+- name: Upload static custom .yaml addon or CNI manifests (disk compatibility)
   copy:
     src: "{{ .item }}"
     dest: '/etc/kubernetes/addons/custom-{{ regexReplaceAll "^.*/" .item "" }}'
     mode: "0644"
   with_items: "{{ .custom_manifests }}"
-  when: 'not (regexMatch "\\.gtmpl$" .item)'
-- name: Apply custom manifests in configured order
+  when: 'and (not (empty .custom_manifests)) (not (regexMatch "\\.gtmpl$" .item))'
+- name: Apply disk custom manifests in configured order
   shell: 'kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/custom-{{ trimSuffix ".gtmpl" (regexReplaceAll "^.*/" .item "") }}'
   with_items: "{{ .custom_manifests }}"
+  when: 'not (empty .custom_manifests)'
+  retries: 18
+  delay: 5
+- name: Render managed cluster template manifests
+  template:
+    src: "{{ .item.uri }}"
+    dest: '/etc/kubernetes/addons/managed-{{ trimSuffix ".gtmpl" .item.name }}'
+    mode: "0644"
+  with_items: "{{ .cluster_manifests }}"
+  when: 'and (not (empty .cluster_manifests)) (eq .item.is_template true)'
+- name: Upload managed cluster static manifests
+  copy:
+    src: "{{ .item.uri }}"
+    dest: '/etc/kubernetes/addons/managed-{{ .item.name }}'
+    mode: "0644"
+  with_items: "{{ .cluster_manifests }}"
+  when: 'and (not (empty .cluster_manifests)) (ne .item.is_template true)'
+- name: Apply managed cluster manifests in configured order
+  shell: 'kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/managed-{{ trimSuffix ".gtmpl" .item.name }}'
+  with_items: "{{ .cluster_manifests }}"
+  when: 'not (empty .cluster_manifests)'
   retries: 18
   delay: 5

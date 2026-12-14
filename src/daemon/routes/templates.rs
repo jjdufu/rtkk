@@ -1,14 +1,17 @@
-//! Live `.gtmpl` & `images.yaml` rendering preview endpoint (`POST /api/v1/templates/render`).
+//! Live cluster `.gtmpl`, `specs/images.yaml`, and custom `cluster_manifests` rendering preview
+//! (`POST /api/v1/clusters/{cid}/templates/render`).
 
 use crate::daemon::auth::RequireAuth;
+use crate::daemon::routes::clusters::ensure_cluster_exists;
 use crate::daemon::state::{ApiError, DaemonState};
-use crate::inventory::{Inventory, resolve_inventory};
+use crate::db::AssetStore as _;
+use crate::inventory::load_inventory_from_cluster_store;
 use crate::template::{TemplateRegistry, json_to_gtmpl};
-use crate::workspace::Workspace;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 const PREVIEW_TEMPLATES: &[(&str, &str, &str)] = &[
     (
@@ -43,44 +46,59 @@ const PREVIEW_TEMPLATES: &[(&str, &str, &str)] = &[
         "templates/metrics-server.yaml.gtmpl",
         "yaml",
     ),
-    ("images.yaml", "images.yaml", "yaml"),
+    ("images.yaml", "specs/images.yaml", "yaml"),
 ];
 
-/// Request body for `POST /api/v1/templates/render`.
+/// Request body for `POST /api/v1/clusters/{cid}/templates/render`.
 #[derive(Debug, Default, Deserialize)]
 pub struct RenderTemplatesRequest {
-    /// Target hostname from inventory (empty selects first control-plane or first host).
+    /// Target hostname from cluster inventory (empty selects first control-plane or first host).
     #[serde(default)]
     pub host: String,
-    /// Subset of template names or `["all"]` (empty or `"all"` renders all 9 templates).
+    /// Subset of template names or `["all"]` (empty or `"all"` renders all built-ins + enabled manifests).
     #[serde(default)]
     pub templates: Vec<String>,
 }
 
-/// Single rendered configuration preview file with syntax validation status.
+/// Single rendered configuration preview file with syntax validation status and `SHA-256` digest.
 #[derive(Debug, Serialize)]
 pub struct RenderedTemplateFile {
     /// Logical output filename (e.g. `"containerd-config.toml"`).
     pub name: String,
-    /// Source relative path inside `configs/`.
+    /// Source asset path (`templates/*.gtmpl`, `specs/images.yaml`, or `manifest://<name>`).
     pub source_template: String,
     /// Format kind (`"yaml"`, `"toml"`, or `"systemd"`).
     pub format: String,
     /// Rendered plain-text configuration content.
     pub content: String,
+    /// Lowercase hex `SHA-256` digest of rendered content.
+    pub sha256: String,
     /// Whether post-render syntax validation passed.
     pub syntax_valid: bool,
     /// Optional syntax validation diagnostic.
     pub validation_error: Option<String>,
 }
 
-/// Response returned by `POST /api/v1/templates/render`.
+/// Response returned by `POST /api/v1/clusters/{cid}/templates/render`.
 #[derive(Debug, Serialize)]
 pub struct RenderTemplatesResponse {
+    /// Owning cluster ID.
+    pub cluster_id: String,
     /// Resolved target hostname used as template variable context.
     pub host: String,
     /// Rendered files in deterministic order.
     pub files: Vec<RenderedTemplateFile>,
+}
+
+fn sha256_hex_str(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    out
 }
 
 fn validate_multi_doc_yaml(rendered: &str) -> Result<(), String> {
@@ -109,26 +127,26 @@ fn validate_multi_doc_yaml(rendered: &str) -> Result<(), String> {
         }
     }
     if doc_count == 0 {
-        return Err("Rendered YAML contained zero non-empty documents".to_string());
+        return Err("Rendered YAML contained zero non-empty documents".to_owned());
     }
     Ok(())
 }
 
 fn validate_rendered_syntax(format_kind: &str, content: &str) -> Result<(), String> {
     if content.contains("{{") || content.contains("<no value>") {
-        return Err("Unresolved template token detected in rendered output".to_string());
+        return Err("Unresolved template token detected in rendered output".to_owned());
     }
     match format_kind {
         "yaml" => validate_multi_doc_yaml(content),
         "toml" => {
             if !content.lines().any(|l| l.contains('=')) {
-                return Err("Rendered TOML contains no key-value assignments".to_string());
+                return Err("Rendered TOML contains no key-value assignments".to_owned());
             }
             Ok(())
         }
         "systemd" => {
             if !content.contains("[Unit]") || !content.contains("[Service]") {
-                return Err("Rendered systemd unit missing [Unit] or [Service] section".to_string());
+                return Err("Rendered systemd unit missing [Unit] or [Service] section".to_owned());
             }
             Ok(())
         }
@@ -136,111 +154,137 @@ fn validate_rendered_syntax(format_kind: &str, content: &str) -> Result<(), Stri
     }
 }
 
-fn load_template_registry(ws: &Workspace) -> Result<TemplateRegistry, ApiError> {
-    let reg = TemplateRegistry::new();
-    let tmpl_dir = ws.configs_dir().join("templates");
-    if let Ok(entries) = std::fs::read_dir(&tmpl_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("gtmpl")
-                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
-            {
-                let text = std::fs::read_to_string(&p).map_err(|e| {
-                    ApiError::internal(format!("Failed to read template {}: {e}", p.display()))
-                })?;
-                reg.register(fname, &text).map_err(ApiError::internal)?;
-            }
-        }
+fn should_include(req: &RenderTemplatesRequest, logical: &str, source: &str) -> bool {
+    if req.templates.is_empty() || req.templates.iter().any(|t| t == "all") {
+        return true;
     }
-    Ok(reg)
+    req.templates
+        .iter()
+        .any(|t| t == logical || t == source || source.ends_with(t.as_str()))
 }
 
-fn render_preview_sync(
-    ws: &Workspace,
-    req: &RenderTemplatesRequest,
-) -> Result<RenderTemplatesResponse, ApiError> {
-    let inv_path = ws.inventory_path();
-    let inv_raw = std::fs::read_to_string(&inv_path)
-        .map_err(|e| ApiError::not_found(format!("Failed to read inventory.yaml: {e}")))?;
-    let inv: Inventory = serde_yml::from_str(&inv_raw)
-        .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory.yaml: {e}")))?;
-    let mut flat = resolve_inventory(&inv).map_err(ApiError::invalid_argument)?;
-    crate::playbook::inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
-    crate::playbook::inject_runtime_vars(&mut flat.host_vars, &inv_path.to_string_lossy());
+async fn build_builtin_registry(
+    store: &crate::db::SqliteStore,
+) -> Result<TemplateRegistry, ApiError> {
+    let builtin_templates = store
+        .list_builtin_templates()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to load built-in templates: {e}")))?;
+    let registry = TemplateRegistry::new();
+    for asset in &builtin_templates {
+        let short = asset
+            .asset_path
+            .strip_prefix("templates/")
+            .unwrap_or(&asset.asset_path);
+        registry
+            .register(short, &asset.content)
+            .map_err(ApiError::internal)?;
+    }
+    Ok(registry)
+}
+
+/// Renders built-in `.gtmpl` templates, `specs/images.yaml`, and enabled `cluster_manifests`
+/// for a selected cluster host (`POST /api/v1/clusters/{cid}/templates/render`).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] (`400`, `404`, `422`, or `500`) if the cluster/host is missing or rendering fails.
+pub async fn render_templates(
+    _auth: RequireAuth,
+    State(state): State<DaemonState>,
+    AxumPath(cid): AxumPath<String>,
+    Json(req): Json<RenderTemplatesRequest>,
+) -> Result<Json<RenderTemplatesResponse>, ApiError> {
+    let _ = ensure_cluster_exists(state.store(), &cid).await?;
+    let loaded = load_inventory_from_cluster_store(state.store(), &cid, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
 
     let selected_host = if req.host.trim().is_empty() {
-        flat.groups
+        loaded
+            .flat
+            .groups
             .get("kube_control_plane")
             .and_then(|v| v.first())
-            .or_else(|| flat.groups.get("all").and_then(|v| v.first()))
+            .or_else(|| loaded.flat.groups.get("all").and_then(|v| v.first()))
             .cloned()
-            .ok_or_else(|| ApiError::invalid_argument("Inventory contains zero hosts to render"))?
+            .ok_or_else(|| ApiError::invalid_argument("Cluster inventory contains zero hosts"))?
     } else {
-        req.host.trim().to_string()
+        req.host.trim().to_owned()
     };
 
-    let host_vars_map = flat.host_vars.get(&selected_host).ok_or_else(|| {
-        ApiError::invalid_argument(format!("Host '{selected_host}' not found in inventory"))
+    let host_vars_map = loaded.flat.host_vars.get(&selected_host).ok_or_else(|| {
+        ApiError::invalid_argument(format!("Host '{selected_host}' not found in cluster"))
     })?;
     let host_vars_val =
         serde_json::to_value(host_vars_map).map_err(|e| ApiError::internal(e.to_string()))?;
     let gtmpl_ctx = json_to_gtmpl(&host_vars_val);
-    let registry = load_template_registry(ws)?;
+    let registry = build_builtin_registry(state.store()).await?;
 
-    let render_all = req.templates.is_empty() || req.templates.iter().any(|t| t == "all");
     let mut files = Vec::new();
-    for &(logical_name, rel_src, fmt_kind) in PREVIEW_TEMPLATES {
-        if !render_all
-            && !req
-                .templates
-                .iter()
-                .any(|t| t == logical_name || t == rel_src || rel_src.ends_with(t.as_str()))
-        {
+    for &(logical_name, asset_path, fmt_kind) in PREVIEW_TEMPLATES {
+        if !should_include(&req, logical_name, asset_path) {
             continue;
         }
-        let full_path = ws.configs_dir().join(rel_src);
-        let raw_tmpl = std::fs::read_to_string(&full_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "Missing template file {}: {e}",
-                full_path.display()
-            ))
-        })?;
+        let asset = state
+            .store()
+            .get_builtin_asset(asset_path)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Missing built-in asset '{asset_path}'")))?;
         let rendered = registry
-            .render(&raw_tmpl, &gtmpl_ctx)
+            .render(&asset.content, &gtmpl_ctx)
             .map_err(ApiError::template_render)?;
         let (syntax_valid, validation_error) = match validate_rendered_syntax(fmt_kind, &rendered) {
             Ok(()) => (true, None),
             Err(err) => (false, Some(err)),
         };
         files.push(RenderedTemplateFile {
-            name: logical_name.to_string(),
-            source_template: rel_src.to_string(),
-            format: fmt_kind.to_string(),
+            name: logical_name.to_owned(),
+            source_template: asset_path.to_owned(),
+            format: fmt_kind.to_owned(),
+            sha256: sha256_hex_str(&rendered),
             content: rendered,
             syntax_valid,
             validation_error,
         });
     }
 
-    Ok(RenderTemplatesResponse {
+    let manifests = state
+        .store()
+        .list_manifests(&cid, true)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to load cluster manifests: {e}")))?;
+    for manifest in manifests {
+        let source = format!("manifest://{}", manifest.name);
+        if !should_include(&req, &manifest.name, &source) {
+            continue;
+        }
+        let rendered = if manifest.is_template {
+            registry
+                .render(&manifest.content, &gtmpl_ctx)
+                .map_err(ApiError::template_render)?
+        } else {
+            manifest.content
+        };
+        let (syntax_valid, validation_error) = match validate_rendered_syntax("yaml", &rendered) {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+        files.push(RenderedTemplateFile {
+            name: manifest.name,
+            source_template: source,
+            format: "yaml".to_owned(),
+            sha256: sha256_hex_str(&rendered),
+            content: rendered,
+            syntax_valid,
+            validation_error,
+        });
+    }
+
+    Ok(Json(RenderTemplatesResponse {
+        cluster_id: cid,
         host: selected_host,
         files,
-    })
-}
-
-/// Renders `.gtmpl` templates and `images.yaml` for a selected target host (`POST /api/v1/templates/render`).
-///
-/// # Errors
-///
-/// Returns [`ApiError`] (`400`, `404`, `422`, or `500`) if the host is missing or rendering fails.
-pub async fn render_templates(
-    _auth: RequireAuth,
-    State(state): State<DaemonState>,
-    Json(req): Json<RenderTemplatesRequest>,
-) -> Result<Json<RenderTemplatesResponse>, ApiError> {
-    let ws = state.workspace().clone();
-    let res = tokio::task::spawn_blocking(move || render_preview_sync(&ws, &req))
-        .await
-        .map_err(|e| ApiError::internal(format!("Template render task join error: {e}")))??;
-    Ok(Json(res))
+    }))
 }

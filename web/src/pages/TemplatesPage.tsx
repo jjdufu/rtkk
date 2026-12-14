@@ -4,8 +4,9 @@ import { Button } from "../components/primitives/Button";
 import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { useToast } from "../components/primitives/Toast";
+import { useActiveCluster } from "../hooks/useActiveCluster";
 import { ApiClientError } from "../lib/api/client";
-import { fetchInventory } from "../lib/api/inventory";
+import { fetchClusterConfig } from "../lib/api/clusters";
 import { renderHostTemplates, type RenderedTemplateFile } from "../lib/api/templates";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
@@ -16,6 +17,7 @@ export interface TemplatesPageProps {
 
 export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
   const { pushToast } = useToast();
+  const { activeClusterId, setCreateModalOpen } = useActiveCluster();
   const [hosts, setHosts] = useState<SelectOption[]>([]);
   const [selectedHost, setSelectedHost] = useState("");
   const [files, setFiles] = useState<RenderedTemplateFile[]>([]);
@@ -24,14 +26,14 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const runRender = useCallback(async (host: string) => {
-    if (!host) {
+  const runRender = useCallback(async (cid: string, host: string) => {
+    if (!cid || !host) {
       return;
     }
     setRendering(true);
     setError(null);
     try {
-      const res = await renderHostTemplates(host, ["all"]);
+      const res = await renderHostTemplates(cid, host, ["all"]);
       setFiles(res.files);
       setActiveFileName((prev) => {
         if (prev && res.files.some((f) => f.name === prev)) {
@@ -47,11 +49,20 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
   }, []);
 
   const loadHostsAndRender = useCallback(async () => {
+    if (!activeClusterId) {
+      setHosts([]);
+      setSelectedHost("");
+      setFiles([]);
+      setActiveFileName("");
+      setLoadingHosts(false);
+      setError(null);
+      return;
+    }
     setLoadingHosts(true);
     setError(null);
     try {
-      const invRes = await fetchInventory();
-      const rawHosts = invRes.inventory["hosts"];
+      const cfg = await fetchClusterConfig(activeClusterId);
+      const rawHosts = cfg.inventory["hosts"];
       const entries: SelectOption[] = [];
       if (typeof rawHosts === "object" && rawHosts !== null && !Array.isArray(rawHosts)) {
         for (const [hostname, val] of Object.entries(rawHosts as Record<string, unknown>)) {
@@ -77,7 +88,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
       const initialHost = entries[0]?.value ?? "";
       setSelectedHost(initialHost);
       if (initialHost) {
-        await runRender(initialHost);
+        await runRender(activeClusterId, initialHost);
       } else {
         setFiles([]);
         setActiveFileName("");
@@ -87,7 +98,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
     } finally {
       setLoadingHosts(false);
     }
-  }, [runRender]);
+  }, [activeClusterId, runRender]);
 
   useEffect(() => {
     void loadHostsAndRender();
@@ -100,16 +111,32 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
 
   const handleHostChange = (nextHost: string) => {
     setSelectedHost(nextHost);
-    void runRender(nextHost);
+    if (activeClusterId) {
+      void runRender(activeClusterId, nextHost);
+    }
   };
 
-  const handleCopy = async () => {
-    if (!activeFile) {
-      return;
-    }
-    const ok = await copyTextToClipboard(activeFile.content);
+  const handleCopy = async (text: string) => {
+    const ok = await copyTextToClipboard(text);
     pushToast(ok ? "success" : "error", ok ? "已复制" : "复制失败");
   };
+
+  if (!activeClusterId) {
+    return (
+      <div className="max-w-6xl">
+        <StateView
+          loading={false}
+          error={null}
+          empty
+          emptyTitle="暂无集群"
+          emptyActionLabel="新建集群"
+          onEmptyAction={() => setCreateModalOpen(true)}
+        >
+          {null}
+        </StateView>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 max-w-6xl">
@@ -129,7 +156,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
             size="sm"
             icon={<Copy size={13} />}
             disabled={!activeFile}
-            onClick={() => void handleCopy()}
+            onClick={() => activeFile && void handleCopy(activeFile.content)}
           >
             复制
           </Button>
@@ -138,7 +165,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
             size="sm"
             icon={<RefreshCw size={13} />}
             disabled={!selectedHost || rendering}
-            onClick={() => void runRender(selectedHost)}
+            onClick={() => void runRender(activeClusterId, selectedHost)}
           >
             渲染
           </Button>
@@ -151,7 +178,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
         empty={hosts.length === 0}
         emptyTitle="暂无可渲染节点"
         emptyActionLabel="集群配置"
-        onEmptyAction={() => onNavigate("/inventory")}
+        onEmptyAction={() => onNavigate("/studio")}
         onRetry={() => void loadHostsAndRender()}
       >
         {files.length > 0 ? (
@@ -160,6 +187,7 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
               {files.map((file) => {
                 const selected = file.name === activeFile?.name;
                 const byteCount = new TextEncoder().encode(file.content).length;
+                const isCustom = file.source_template.startsWith("manifest://");
                 return (
                   <button
                     key={file.name}
@@ -174,12 +202,20 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
                     }}
                   >
                     <div className="min-w-0">
-                      <div className="font-mono-code text-xs font-semibold truncate">{file.name}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono-code text-xs font-semibold truncate">
+                          {file.name}
+                        </span>
+                        {isCustom ? (
+                          <span className="text-[10px] px-1 border rounded">自定义</span>
+                        ) : null}
+                      </div>
                       <div
-                        className="text-[11px] tabular-nums mt-0.5 truncate"
+                        className="text-[11px] tabular-nums font-mono-code mt-0.5 truncate"
                         style={{ color: selected ? "var(--accent-fg)" : "var(--text-muted)" }}
                       >
-                        {file.format.toUpperCase()} · {formatBytes(byteCount)}
+                        {file.format.toUpperCase()} · {formatBytes(byteCount)} ·{" "}
+                        {file.sha256.slice(0, 12)}
                       </div>
                     </div>
                     <span className="shrink-0 inline-flex items-center gap-1 text-[11px]">
@@ -200,23 +236,35 @@ export function TemplatesPage({ onNavigate }: TemplatesPageProps) {
               })}
             </div>
 
-            <div className="lg:col-span-8">
+            <div className="lg:col-span-8 min-w-0">
               {activeFile ? (
                 <div className="park-panel overflow-hidden">
                   <div
                     className="px-3.5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
                     style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-mono-code text-xs font-semibold truncate">
-                        {activeFile.name}
-                      </span>
-                      <span className="text-[11px] font-mono-code" style={{ color: "var(--text-muted)" }}>
-                        ({activeFile.source_template})
-                      </span>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono-code text-xs font-semibold truncate">
+                          {activeFile.name}
+                        </span>
+                        <span
+                          className="text-[11px] font-mono-code truncate"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          ({activeFile.source_template})
+                        </span>
+                      </div>
+                      <div
+                        className="text-[11px] font-mono-code tabular-nums truncate"
+                        style={{ color: "var(--text-muted)" }}
+                        title={activeFile.sha256}
+                      >
+                        SHA256 {activeFile.sha256}
+                      </div>
                     </div>
                     <span
-                      className="park-badge"
+                      className="park-badge shrink-0"
                       style={{
                         borderColor: activeFile.syntax_valid ? "var(--success)" : "var(--danger)",
                       }}
