@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/jjdufu/rtkk/compare/v1.1.0...v1.2.0) (2026-12-15)
+
+
+### Features
+
+* **cleanup:** zero-residue six-stage node cleanup, universal profile, and diskless PKI bridge ([9ec932f](https://github.com/jjdufu/rtkk/commit/9ec932f13a13c3f81a40daadfda431499b34beb9))
+* **platform:** consolidate cluster workspace UI, playbook updates, and Phase 4 plan ([db166df](https://github.com/jjdufu/rtkk/commit/db166df7f8490e5dac9c792d015f5ac801f4a0a7))
+
 ## [1.1.0](https://github.com/jjdufu/rtkk/compare/v1.0.0...v1.1.0) (2026-12-14)
 
 
