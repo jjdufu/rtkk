@@ -116,6 +116,11 @@ pub(crate) enum WriteCmd {
         input: CreateInspectionInput,
         reply: oneshot::Sender<Result<InspectionRecord, RtkkError>>,
     },
+    FinalizeClusterCleanup {
+        cluster_id: String,
+        wipe_backups: bool,
+        reply: oneshot::Sender<Result<(), RtkkError>>,
+    },
     WalCheckpointFull {
         reply: oneshot::Sender<Result<(), RtkkError>>,
     },
@@ -422,6 +427,17 @@ fn handle_runtime_cmd(conn: &mut Connection, cipher: &SecretCipher, cmd: WriteCm
         }
         WriteCmd::CreateInspection { input, reply } => {
             let _ = reply.send(exec_create_inspection(conn, &input));
+        }
+        WriteCmd::FinalizeClusterCleanup {
+            cluster_id,
+            wipe_backups,
+            reply,
+        } => {
+            let _ = reply.send(exec_finalize_cluster_cleanup(
+                conn,
+                &cluster_id,
+                wipe_backups,
+            ));
         }
         WriteCmd::WalCheckpointFull { reply } => {
             let res = conn
@@ -1230,12 +1246,14 @@ fn exec_create_inspection(
              last_inspected_ms = ?2, \
              status = CASE WHEN status = 'running' THEN status ELSE ?3 END, \
              updated_at_ms = ?2 \
-         WHERE id = ?4",
+         WHERE id = ?4 \
+           AND (?5 <> 'scheduled' OR monitor_enabled = 1)",
         params![
             input.score,
             now,
             next_cluster_status.as_str(),
             input.cluster_id,
+            input.trigger_source.as_str(),
         ],
     )
     .map_err(|e| RtkkError::Storage(format!("failed to update cluster health summary: {e}")))?;
@@ -1259,6 +1277,59 @@ fn exec_create_inspection(
         duration_ms: input.duration_ms,
         created_at_ms: now,
     })
+}
+
+fn exec_finalize_cluster_cleanup(
+    conn: &mut Connection,
+    cluster_id: &str,
+    wipe_backups: bool,
+) -> Result<(), RtkkError> {
+    let now = now_unix_ms()?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| RtkkError::Storage(format!("failed to begin cleanup finalize tx: {e}")))?;
+
+    let mut deleted_rows = tx
+        .execute(
+            "DELETE FROM certificates \
+             WHERE cluster_id = ?1 \
+               AND logical_path NOT GLOB 'custom/*'",
+            params![cluster_id],
+        )
+        .map_err(|e| {
+            RtkkError::Storage(format!("failed to purge orchestration certificates: {e}"))
+        })?;
+
+    if wipe_backups {
+        let backups_deleted = tx
+            .execute(
+                "DELETE FROM backups WHERE cluster_id = ?1",
+                params![cluster_id],
+            )
+            .map_err(|e| RtkkError::Storage(format!("failed to purge cluster backups: {e}")))?;
+        deleted_rows = deleted_rows.saturating_add(backups_deleted);
+    }
+
+    tx.execute(
+        "UPDATE clusters \
+         SET status = CASE WHEN configured = 1 THEN 'configured' ELSE 'draft' END, \
+             health_score = NULL, \
+             last_inspected_ms = NULL, \
+             monitor_enabled = 0, \
+             updated_at_ms = ?2 \
+         WHERE id = ?1",
+        params![cluster_id, now],
+    )
+    .map_err(|e| RtkkError::Storage(format!("failed to reset cluster runtime state: {e}")))?;
+
+    tx.commit()
+        .map_err(|e| RtkkError::Storage(format!("failed to commit cleanup finalize tx: {e}")))?;
+
+    if deleted_rows > 0 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+    }
+
+    Ok(())
 }
 
 fn read_retention_limit(tx: &Transaction<'_>, key: &str, default_val: i64) -> i64 {

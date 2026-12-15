@@ -2240,3 +2240,311 @@ fn kube_vip_interface_auto_detect_and_override() -> Result<(), String> {
     let rendered_sh = render_template_string(raw_sh, &json_to_gtmpl(&base_ctx))?;
     check_posix_sh_syntax("vip-interface-detect", &rendered_sh)
 }
+
+fn collect_shell_tasks_recursive<'a>(
+    tasks: &'a [rtkk::tasks::Task],
+    out: &mut Vec<(String, &'a str)>,
+) {
+    for t in tasks {
+        if let Some(sh) = t.shell.as_ref().and_then(Value::as_str) {
+            out.push((t.name.clone().unwrap_or_default(), sh));
+        }
+        if let Some(ref b) = t.block {
+            collect_shell_tasks_recursive(b, out);
+        }
+        if let Some(ref r) = t.rescue {
+            collect_shell_tasks_recursive(r, out);
+        }
+        if let Some(ref a) = t.always {
+            collect_shell_tasks_recursive(a, out);
+        }
+    }
+}
+
+fn assert_rendered_shells_valid(
+    label: &str,
+    pb: &rtkk::playbook::Playbook,
+    play_indices: Option<&[usize]>,
+    ctx: &Value,
+) -> Result<(), String> {
+    let gctx = json_to_gtmpl(ctx);
+    for (idx, play) in pb.0.iter().enumerate() {
+        if let Some(allowed) = play_indices
+            && !allowed.contains(&idx)
+        {
+            continue;
+        }
+        let Some(ref tasks) = play.tasks else {
+            continue;
+        };
+        let mut shells = Vec::new();
+        collect_shell_tasks_recursive(tasks, &mut shells);
+        for (tname, raw_sh) in shells {
+            let rendered = render_template_string(raw_sh, &gctx)
+                .map_err(|e| format!("{label} play#{idx} task '{tname}' render failed: {e}"))?;
+            check_posix_sh_syntax(&format!("{label}:{tname}"), &rendered)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_cleanup_yaml_structure_invariants(
+    cleanup_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    ensure(
+        cleanup_pb.0.len() == 2,
+        &format!("cleanup.yaml must have 2 plays, got {}", cleanup_pb.0.len()),
+    )?;
+    for play in &cleanup_pb.0 {
+        let Some(ref tasks) = play.tasks else {
+            continue;
+        };
+        for t in tasks {
+            ensure(
+                t.ignore_errors.is_none(),
+                &format!("cleanup.yaml task {:?} must not set ignore_errors", t.name),
+            )?;
+            ensure(
+                t.delegate_to.as_deref() != Some("localhost"),
+                &format!(
+                    "cleanup.yaml task {:?} must not delegate_to localhost",
+                    t.name
+                ),
+            )?;
+            if let Some(ref blk) = t.block {
+                for child in blk {
+                    ensure(
+                        child.ignore_errors.is_none(),
+                        &format!(
+                            "cleanup.yaml block child {:?} must not set ignore_errors",
+                            child.name
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+
+    let play1_tasks = cleanup_pb
+        .0
+        .first()
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("cleanup.yaml Play 1 missing tasks")?;
+    let play1_stage5 = play1_tasks
+        .iter()
+        .find(|t| {
+            t.tags
+                .as_ref()
+                .is_some_and(|ts| ts.iter().any(|x| x == "stage5"))
+        })
+        .ok_or("cleanup.yaml Play 1 missing stage5 task")?;
+    ensure(
+        play1_stage5.failed_when.is_some(),
+        "cleanup.yaml Play 1 Stage 5 must declare failed_when",
+    )?;
+
+    let play2 = cleanup_pb.0.get(1).ok_or("cleanup.yaml missing Play 2")?;
+    let play2_tasks = play2
+        .tasks
+        .as_ref()
+        .ok_or("cleanup.yaml Play 2 missing tasks")?;
+    let outer_block = play2_tasks
+        .first()
+        .ok_or("cleanup.yaml Play 2 missing outer block")?;
+    ensure(
+        play2_tasks.len() == 1 && outer_block.block.is_some() && outer_block.tags.is_none(),
+        "cleanup.yaml Play 2 must have a single untagged outer block task",
+    )?;
+    let play2_stage5 = outer_block
+        .block
+        .as_ref()
+        .and_then(|b| {
+            b.iter().find(|t| {
+                t.tags
+                    .as_ref()
+                    .is_some_and(|ts| ts.iter().any(|x| x == "stage5"))
+            })
+        })
+        .ok_or("cleanup.yaml Play 2 missing stage5 task")?;
+    ensure(
+        play2_stage5.failed_when.is_some(),
+        "cleanup.yaml Play 2 Stage 5 must declare failed_when",
+    )?;
+
+    let outline =
+        rtkk::playbook::extract_playbook_outline("cleanup", &configs_dir().join("cleanup.yaml"))?;
+    ensure(
+        !outline.all_tags.iter().any(|t| t == "cleanup"),
+        &format!(
+            "cleanup.yaml must not use global 'cleanup' tag: {:?}",
+            outline.all_tags
+        ),
+    )?;
+    for st in ["stage1", "stage2", "stage3", "stage4", "stage5", "stage6"] {
+        ensure(
+            outline.all_tags.iter().any(|t| t == st),
+            &format!("cleanup.yaml outline missing {st}: {:?}", outline.all_tags),
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_raw_playbook_safety_invariants() -> Result<(), String> {
+    for rel in ["cleanup.yaml", "deploy.yaml", "scale-remove.yaml"] {
+        let raw = read_config_file(rel)?;
+        let docs: Vec<serde_yml::Value> =
+            serde_yml::from_str(&raw).map_err(|e| format!("parse {rel} raw yaml: {e}"))?;
+        for play in &docs {
+            if let Some(map) = play.as_mapping() {
+                ensure(
+                    !map.contains_key("when"),
+                    &format!("{rel} must not contain top-level Play.when"),
+                )?;
+                ensure(
+                    map.get("hosts").and_then(serde_yml::Value::as_str) != Some("localhost"),
+                    &format!("{rel} must not contain hosts: localhost play"),
+                )?;
+            }
+        }
+        for forbidden in [
+            "nft flush ruleset",
+            "apt-get autoremove",
+            "wipefs",
+            "grep -E '^lxc'",
+        ] {
+            ensure(
+                !raw.contains(forbidden),
+                &format!("{rel} contains forbidden pattern '{forbidden}'"),
+            )?;
+        }
+        if rel == "deploy.yaml" {
+            let pb = compile_playbook(&configs_dir().join(rel))?;
+            for play in &pb.0 {
+                if let Some(ref tasks) = play.tasks {
+                    for t in tasks {
+                        if t.delegate_to.as_deref() == Some("localhost") {
+                            let is_delete = t
+                                .shell
+                                .as_ref()
+                                .or(t.command.as_ref())
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.contains("rm "));
+                            ensure(
+                                !is_delete,
+                                &format!(
+                                    "deploy.yaml must not delete files on localhost: {:?}",
+                                    t.name
+                                ),
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            ensure(
+                !raw.contains("delegate_to: localhost"),
+                &format!("{rel} must not contain delegate_to: localhost"),
+            )?;
+        }
+    }
+
+    let cilium_raw = read_config_file("roles/cni-cilium/tasks/main.yaml")?;
+    ensure(
+        cilium_raw.contains("logical_path: \"cilium/ca\"")
+            && cilium_raw.contains("root_logical_path: \"cilium/ca\""),
+        "cni-cilium must declare explicit cilium/ca logical paths",
+    )?;
+    for rel in ["deploy.yaml", "renew-certs.yaml"] {
+        let raw = read_config_file(rel)?;
+        ensure(
+            raw.contains("logical_path: \"etcd/apiserver-etcd-client\"")
+                && raw.contains("root_logical_path: \"etcd/ca\""),
+            &format!("{rel} must declare explicit etcd/apiserver-etcd-client logical paths"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn phase4_cleanup_and_converged_playbooks_pass_posix_sh_and_static_invariants() -> Result<(), String>
+{
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let mut rtkk_ctx = host_context_json(&flat, "c23-p61")?;
+    if let Some(obj) = rtkk_ctx.as_object_mut() {
+        obj.insert("cleanup_profile".to_owned(), json!("rtkk"));
+        obj.insert("wipe_backups".to_owned(), json!(false));
+        obj.insert("wipe_storage_data".to_owned(), json!(false));
+        obj.insert("purge_docker".to_owned(), json!(false));
+        obj.insert("reboot_after_cleanup".to_owned(), json!(false));
+        obj.insert("force_reinstall".to_owned(), json!(true));
+        obj.insert("item".to_owned(), json!("c23-p64"));
+        obj.insert("scale_remove_targets".to_owned(), json!(["c23-p64"]));
+        let mut hv = serde_json::Map::new();
+        for h in flat.host_vars.keys() {
+            hv.insert(
+                h.clone(),
+                json!({ "vip_probe_local": { "stdout": if h == "c23-p61" { "c23-p61" } else { "" } } }),
+            );
+        }
+        obj.insert("hostvars".to_owned(), Value::Object(hv));
+    }
+
+    let mut universal_ctx = rtkk_ctx.clone();
+    if let Some(obj) = universal_ctx.as_object_mut() {
+        obj.insert("cleanup_profile".to_owned(), json!("universal"));
+        obj.insert("wipe_backups".to_owned(), json!(true));
+        obj.insert("wipe_storage_data".to_owned(), json!(true));
+        obj.insert("purge_docker".to_owned(), json!(true));
+        obj.insert("reboot_after_cleanup".to_owned(), json!(true));
+        obj.insert(
+            "control_plane_endpoint".to_owned(),
+            json!("[fd00::30]:6443"),
+        );
+    }
+
+    let mut quote_ctx = rtkk_ctx.clone();
+    if let Some(obj) = quote_ctx.as_object_mut() {
+        obj.insert(
+            "control_plane_endpoint".to_owned(),
+            json!("api'quote.example.com:6443"),
+        );
+    }
+
+    let cleanup_pb = compile_playbook(&configs_dir().join("cleanup.yaml"))?;
+    let deploy_pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let scale_remove_pb = compile_playbook(&configs_dir().join("scale-remove.yaml"))?;
+    let harden_pb = compile_playbook(&configs_dir().join("harden.yaml"))?;
+    let renew_pb = compile_playbook(&configs_dir().join("renew-certs.yaml"))?;
+
+    for (ctx_name, ctx) in [
+        ("rtkk", &rtkk_ctx),
+        ("universal-v6", &universal_ctx),
+        ("quote-ep", &quote_ctx),
+    ] {
+        assert_rendered_shells_valid(&format!("cleanup-{ctx_name}"), &cleanup_pb, None, ctx)?;
+        assert_rendered_shells_valid(
+            &format!("deploy-p0-{ctx_name}"),
+            &deploy_pb,
+            Some(&[0, 1]),
+            ctx,
+        )?;
+        assert_rendered_shells_valid(
+            &format!("scale-remove-{ctx_name}"),
+            &scale_remove_pb,
+            Some(&[1]),
+            ctx,
+        )?;
+        assert_rendered_shells_valid(
+            &format!("harden-vip-{ctx_name}"),
+            &harden_pb,
+            Some(&[1]),
+            ctx,
+        )?;
+        assert_rendered_shells_valid(&format!("renew-vip-{ctx_name}"), &renew_pb, Some(&[1]), ctx)?;
+    }
+
+    assert_cleanup_yaml_structure_invariants(&cleanup_pb)?;
+    assert_raw_playbook_safety_invariants()?;
+    Ok(())
+}

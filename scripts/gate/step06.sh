@@ -166,8 +166,67 @@ test_backup_archive_stream() {
   )
 }
 
+test_cleanup_extra_vars_guard_and_state_reset() {
+  local cid
+  cid="$(cat "$CID_FILE")"
+
+  local outline_code plays_len
+  outline_code="$(http_status GET "${GATE_BASE_URL}/api/v1/playbooks/cleanup/outline" -H "$AUTH_HDR")"
+  assert_eq "$outline_code" "200" "GET /api/v1/playbooks/cleanup/outline must return 200"
+  plays_len="$(json_field "$GATE_HTTP_BODY" '.plays | length')"
+  assert_eq "$plays_len" "2" "cleanup.yaml outline must contain 2 plays"
+  local st
+  for st in stage1 stage2 stage3 stage4 stage5 stage6; do
+    assert_contains "$(cat "$GATE_HTTP_BODY")" "\"${st}\"" "cleanup.yaml outline must include tag ${st}"
+  done
+
+  local before_certs_code before_certs_count
+  before_certs_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/certificates" -H "$AUTH_HDR")"
+  assert_eq "$before_certs_code" "200" "GET pki/certificates before cleanup guard checks must return 200"
+  before_certs_count="$(json_field "$GATE_HTTP_BODY" '.items | length')"
+
+  local before_cls_code before_monitor
+  before_cls_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}" -H "$AUTH_HDR")"
+  assert_eq "$before_cls_code" "200" "GET cluster before cleanup guard checks must return 200"
+  before_monitor="$(json_field "$GATE_HTTP_BODY" '.monitor_enabled | tostring')"
+
+  local payload bad_code bad_err_code
+  for payload in \
+    '{"playbook":"cleanup","extra_vars":{"pki_dir":"/etc"}}' \
+    '{"playbook":"cleanup","extra_vars":{"wipe_backups":"yes"}}' \
+    '{"playbook":"cleanup","extra_vars":{"cleanup_profile":"rtkk","purge_docker":true}}' \
+    '{"playbook":"cleanup","tags":["nonexistent_noop_tag"]}' \
+    '{"playbook":"deploy","extra_vars":{"force_reinstall":"true"}}' \
+    '{"playbook":"deploy","tags":["check"],"extra_vars":{"force_reinstall":true}}'
+  do
+    bad_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/operations/run" \
+      -H "$AUTH_HDR" -H "Content-Type: application/json" \
+      -d "$payload")"
+    assert_eq "$bad_code" "400" "invalid operations/run payload must return 400: ${payload}"
+    bad_err_code="$(json_field "$GATE_HTTP_BODY" '.code')"
+    assert_eq "$bad_err_code" "INVALID_ARGUMENT" "invalid operations/run must return INVALID_ARGUMENT: ${payload}"
+  done
+
+  local after_certs_code after_certs_count after_cls_code after_monitor
+  after_certs_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/certificates" -H "$AUTH_HDR")"
+  assert_eq "$after_certs_code" "200" "GET pki/certificates after cleanup guard checks must return 200"
+  after_certs_count="$(json_field "$GATE_HTTP_BODY" '.items | length')"
+  assert_eq "$after_certs_count" "$before_certs_count" "rejected cleanup requests must not alter stored certificates"
+
+  after_cls_code="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${cid}" -H "$AUTH_HDR")"
+  assert_eq "$after_cls_code" "200" "GET cluster after cleanup guard checks must return 200"
+  after_monitor="$(json_field "$GATE_HTTP_BODY" '.monitor_enabled | tostring')"
+  assert_eq "$after_monitor" "$before_monitor" "rejected cleanup requests must not alter monitor_enabled"
+
+  (
+    cd "$REPO_ROOT"
+    cargo test --test daemon_core_tests cleanup_full_run_converges_sqlite_and_preserves_custom_certs --locked -- --exact
+  )
+}
+
 run_assertion "playbook-outline-and-tagged-run" test_playbook_outline_and_tagged_run
 run_assertion "pki-api-gen-inspect-verify" test_pki_api_gen_inspect_verify
 run_assertion "backup-archive-stream" test_backup_archive_stream
+run_assertion "cleanup-extra-vars-guard-and-state-reset" test_cleanup_extra_vars_guard_and_state_reset
 
 gate_pass "step06"

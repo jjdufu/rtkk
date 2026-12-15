@@ -1,4 +1,4 @@
-# A7 · 需求与能力追踪矩阵（`C01` ～ `C42`）
+# A7 · 需求与能力追踪矩阵（`C01` ～ `C45`）
 
 本文档建立 `rtkk` 从核心能力编号到源码模块、单元/集成测试及 `scripts/gate/stepNN.sh` 端到端断言的精确映射。[scripts/check_traceability.py](../../scripts/check_traceability.py) 在 G1 门禁阶段自动解析本表所有形如 ``stepNN `"assertion-name"` `` 的标记，并校验对应 `scripts/gate/stepNN.sh` 中存在同名 `run_assertion "assertion-name"` 调用。
 
@@ -71,3 +71,13 @@
 | `C40` | J 基础设施巡检 | 12 项只读基础设施探针、0..100 健康评分、去重 `harden_tags`、`>= 300s` 定时周期校验与写锁避让调度器 | 已交付（Step 09） | `src/monitor/`、`src/daemon/routes/inspections.rs` | step09 `"cluster-inspect-and-lock-avoidance"`；`test/monitor_tests.rs` |
 | `C41` | G 纯 Daemon 与迁移 | 彻底去 CLI 纯 Daemon 入口、`v0.0.7` `inventory.yaml` 一键 YAML 导入（自动拆分密文入库）、脱敏导出与纯 `curl` 多集群自动化闭环 | 已交付（Step 09） | `src/args.rs`、`src/daemon/routes/clusters.rs` | step09 `"v007-yaml-import-and-agent-curl"` |
 | `C42` | H 多集群 Park UI | 顶栏 `ClusterSwitcher` + 6 大零文件托管工作区（总览巡检/Studio 角色分档与凭据清单托管/预览/流式上传与私库/加固扩缩容/证书备份） | 已交付（Step 09） | `web/src/components/ClusterSwitcher.tsx`、`web/src/pages/` | step07 `"playwright-parkui-offline-e2e"` |
+
+---
+
+## 5. Phase 4（`v1.2`）节点零残留彻底还原与通用全栈深度清理（`C43` ～ `C45`）
+
+| 编号 | 领域 | 能力规格描述 | 状态 / 步骤 | 核心实现模块 | 绑定门禁脚本断言 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `C43` | G/C 契约、无盘桥接与状态收敛 | `k8s_cluster` 自动合成、`./pki/*` 无盘受控桥接与非 X.509 行过滤、`cleanup` 5 参数强类型白名单与标签约束、`force_reinstall` 组合校验、全量持锁状态复位（精确保留 `custom/*` 证书）与定时巡检防回写 | 已交付（Phase 4） | `src/inventory/resolver.rs`、`src/tasks/{fetch,copy,mod}.rs`、`src/db/{mod,writer}.rs`、`src/daemon/routes/{operations,pki}.rs` | step06 `"cleanup-extra-vars-guard-and-state-reset"`；`test/inventory_tests.rs`、`test/diskless_engine_tests.rs`、`test/db_store_tests.rs`、`test/daemon_core_tests.rs` |
+| `C44` | E 节点零残留编排 | 角色隔离两段式六阶段 `cleanup.yaml`（`rtkk`/`universal` 双档案、`argv[0]` 精确进程查杀、`/proc/mounts` 编码态排序逆序卸载、Linux 6.12 零 `bpftool` 强依赖 Cilium eBPF 释放、保 SSH/Docker 防火墙原子剥离、`safe_rm_dir`、`b64enc` 变量注入、`CLEAN` 失败门控与 `systemd-run` 延迟重启）及 `deploy.yaml`、`cni-cilium`、`renew-certs.yaml`、`harden.yaml`、`scale-remove.yaml` 收敛 | 已交付（Phase 4） | `configs/{cleanup,deploy,scale-remove,renew-certs,harden}.yaml`、`configs/roles/cni-cilium/tasks/main.yaml` | `test/harden_and_scale_tests.rs`、`test/configs_render_tests.rs` |
+| `C45` | H Park UI 深度清理工作台 | `ClusterDeployTab.tsx` 独立 `清理集群` 配置弹窗（`inventory.vars` 目录联动、`标准模式`/`通用模式`、4 项高危开关与五类托管备份提示、`下载归档`、`CLEANUP` 口令门禁、窄视口路径断行）及离线 E2E 验证 | 已交付（Phase 4） | `web/src/components/cluster/ClusterDeployTab.tsx`、`web/src/lib/api/operations.ts` | step07 `"playwright-parkui-offline-e2e"` |

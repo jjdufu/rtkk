@@ -4,7 +4,11 @@
 use axum::response::IntoResponse as _;
 use rtkk::daemon::jobs::{JobConcurrencyClass, JobLockPlan, JobStatus, SpawnScopedJobSpec};
 use rtkk::daemon::{ServeOptions, build_app_router, initialize_daemon_state};
-use rtkk::db::models::{ClusterStatus, CreateClusterInput, JobScope};
+use rtkk::db::AssetStore as _;
+use rtkk::db::models::{
+    BackupCategory, ClusterStatus, CreateClusterInput, CreateInspectionInput, CreateRevisionInput,
+    InspectionStatus, InspectionTrigger, JobScope, RevisionSource, UpsertCertificateInput,
+};
 use rtkk::logging::{ExecutionEvent, emit_event};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -345,5 +349,352 @@ async fn two_tier_scoped_locks_allow_parallel_clusters_and_guard_artifacts() -> 
         .jobs()
         .try_acquire_cluster_lock("cls_a", "post-deploy-delete")
         .map_err(|_| "cluster A lock should be free after deployment finishes".to_owned())?;
+    Ok(())
+}
+
+async fn seed_cleanup_daemon_certs_and_backup(
+    store: &rtkk::db::SqliteStore,
+    cid: &str,
+) -> Result<(), String> {
+    let ca_pair = rtkk::cert::generate_certificate_in_memory("test-ca", &[], true, 8760, None)
+        .map_err(|e| e.to_string())?;
+    for lpath in ["custom/registry-ca", "etcd/ca"] {
+        store
+            .upsert_certificate(UpsertCertificateInput {
+                cluster_id: Some(cid.to_owned()),
+                logical_path: lpath.to_owned(),
+                cn: ca_pair.metadata.cn.clone(),
+                issuer: ca_pair.metadata.issuer.clone(),
+                is_ca: true,
+                sans: vec![],
+                not_before_ms: ca_pair.metadata.not_before_ms,
+                not_after_ms: ca_pair.metadata.not_after_ms,
+                cert_pem: ca_pair.cert_pem.clone(),
+                key_pem: Some(ca_pair.key_pem.clone()),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    store
+        .upsert_certificate(UpsertCertificateInput {
+            cluster_id: Some(cid.to_owned()),
+            logical_path: "kubernetes/sa".to_owned(),
+            cn: "kubernetes/sa".to_owned(),
+            issuer: String::new(),
+            is_ca: false,
+            sans: vec![],
+            not_before_ms: 0,
+            not_after_ms: 0,
+            cert_pem: "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEsa\n-----END PUBLIC KEY-----\n"
+                .to_owned(),
+            key_pem: Some(
+                "-----BEGIN PRIVATE KEY-----\nSAKEY\n-----END PRIVATE KEY-----\n".to_owned(),
+            ),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .upsert_encrypted_backup(
+            cid,
+            "127.0.0.1",
+            BackupCategory::Kubeconfig,
+            "nodes/127.0.0.1/kubeconfig/admin.conf",
+            b"kubeconfig-data".to_vec(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .create_inspection(CreateInspectionInput {
+            cluster_id: cid.to_owned(),
+            trigger_source: InspectionTrigger::Manual,
+            status: InspectionStatus::Healthy,
+            score: 99,
+            summary_json: serde_json::json!({"ok": 12}),
+            findings_json: serde_json::json!([]),
+            duration_ms: 15,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn seed_cleanup_daemon_cluster(
+    state: &rtkk::daemon::state::DaemonState,
+    cid: &str,
+    force_reinstall_in_vars: bool,
+) -> Result<(), String> {
+    let store = state.store();
+    store
+        .create_cluster(CreateClusterInput {
+            id: cid.to_owned(),
+            name: format!("name-{cid}"),
+            description: String::new(),
+            status: ClusterStatus::Healthy,
+            configured: true,
+            monitor_enabled: true,
+            monitor_interval_s: 300,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut vars = serde_json::json!({
+        "control_plane_endpoint": "127.0.0.1:6443",
+        "vip_interface": "lo",
+        "registry": {"url": "127.0.0.1:5000/rtkk", "host": "127.0.0.1:5000"}
+    });
+    if force_reinstall_in_vars && let Some(obj) = vars.as_object_mut() {
+        obj.insert("force_reinstall".to_owned(), serde_json::json!(true));
+    }
+    store
+        .create_revision(CreateRevisionInput {
+            cluster_id: cid.to_owned(),
+            vars_json: vars,
+            hosts_json: serde_json::json!({
+                "cp-local": {"ip": "127.0.0.1", "ansible_connection": "local"}
+            }),
+            roles_json: serde_json::json!({
+                "kube_control_plane": ["cp-local"],
+                "kube_node": ["cp-local"],
+                "etcd": ["cp-local"]
+            }),
+            role_vars_json: serde_json::json!({}),
+            change_note: "seed".to_owned(),
+            source: RevisionSource::ApiPut,
+            configured: true,
+            status: Some(ClusterStatus::Healthy),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    seed_cleanup_daemon_certs_and_backup(store, cid).await
+}
+
+async fn assert_run_returns_400(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    cid: &str,
+    body: serde_json::Value,
+    label: &str,
+) -> Result<(), String> {
+    let resp = client
+        .post(format!("{base}/api/v1/clusters/{cid}/operations/run"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{label} send failed: {e}"))?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("{label} json parse failed: {e}"))?;
+    ensure(
+        status == reqwest::StatusCode::BAD_REQUEST
+            && payload.get("code").and_then(serde_json::Value::as_str) == Some("INVALID_ARGUMENT"),
+        &format!("{label} expected 400 INVALID_ARGUMENT, got {status} {payload}"),
+    )
+}
+
+async fn wait_job_succeeded(
+    state: &rtkk::daemon::state::DaemonState,
+    job_id: &str,
+) -> Result<(), String> {
+    for _ in 0..100 {
+        if let Some(detail) = state.jobs().get_job(job_id) {
+            match detail.summary.status {
+                JobStatus::Succeeded => return Ok(()),
+                JobStatus::Failed | JobStatus::Cancelled => {
+                    return Err(format!(
+                        "job {job_id} ended in {:?}: {:?}",
+                        detail.summary.status, detail.summary.error
+                    ));
+                }
+                JobStatus::Queued | JobStatus::Running => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    Err(format!("job {job_id} timed out"))
+}
+
+async fn assert_negative_cleanup_and_deploy_guards(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    cid: &str,
+    cid_inv_fr: &str,
+) -> Result<(), String> {
+    for (target_cid, payload, label) in [
+        (
+            cid,
+            serde_json::json!({"playbook":"cleanup","extra_vars":{"pki_dir":"/etc"}}),
+            "unknown key",
+        ),
+        (
+            cid,
+            serde_json::json!({"playbook":"cleanup","extra_vars":{"wipe_backups":"true"}}),
+            "non-bool wipe_backups",
+        ),
+        (
+            cid,
+            serde_json::json!({"playbook":"cleanup","extra_vars":{"cleanup_profile":"rtkk","purge_docker":true}}),
+            "rtkk + purge_docker",
+        ),
+        (
+            cid,
+            serde_json::json!({"playbook":"cleanup","tags":["stage2"]}),
+            "disallowed cleanup tag",
+        ),
+        (
+            cid,
+            serde_json::json!({"playbook":"deploy","extra_vars":{"force_reinstall":"true"}}),
+            "non-bool force_reinstall",
+        ),
+        (
+            cid,
+            serde_json::json!({"playbook":"deploy","tags":["check"],"extra_vars":{"force_reinstall":true}}),
+            "deploy tags + extra force_reinstall",
+        ),
+        (
+            cid_inv_fr,
+            serde_json::json!({"playbook":"deploy","tags":["cni"]}),
+            "deploy tags + inventory force_reinstall",
+        ),
+    ] {
+        assert_run_returns_400(client, base, token, target_cid, payload, label).await?;
+    }
+    Ok(())
+}
+
+async fn trigger_cleanup_and_wait(
+    client: &reqwest::Client,
+    state: &rtkk::daemon::state::DaemonState,
+    base: &str,
+    token: &str,
+    cid: &str,
+    tags: serde_json::Value,
+) -> Result<(), String> {
+    let resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/clusters/{cid}/operations/run"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"playbook":"cleanup","tags":tags}))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let job_id = resp
+        .get("job_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing cleanup job_id")?;
+    wait_job_succeeded(state, job_id).await
+}
+
+#[tokio::test]
+async fn cleanup_full_run_converges_sqlite_and_preserves_custom_certs() -> Result<(), String> {
+    let dir = TempDaemonDir::new("cleanup-converge")?;
+    let opts = test_serve_opts(&dir.path, dir.path.join("admin.token"));
+    let (state, token_path, _) = initialize_daemon_state(&opts).map_err(|e| e.to_string())?;
+    let token = std::fs::read_to_string(&token_path)
+        .map_err(|e| e.to_string())?
+        .trim()
+        .to_owned();
+    let cid = "cls_cleanup_e2e";
+    let cid_inv_fr = "cls_inv_fr";
+    seed_cleanup_daemon_cluster(&state, cid, false).await?;
+    seed_cleanup_daemon_cluster(&state, cid_inv_fr, true).await?;
+
+    let stub_cleanup = "- name: Stub Cleanup\n  hosts: k8s_cluster\n  tasks:\n    - name: Stub Stage 5\n      shell: \"true\"\n      tags: [\"stage5\"]\n";
+    let conn =
+        rusqlite::Connection::open(state.store().layout().db_path()).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE builtin_assets SET content = ?1 WHERE asset_path = 'playbooks/cleanup.yaml'",
+        rusqlite::params![stub_cleanup],
+    )
+    .map_err(|e| e.to_string())?;
+    drop(conn);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let app = build_app_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let pki_text = client
+        .get(format!("{base}/api/v1/clusters/{cid}/pki/certificates"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure(
+        !pki_text.contains("kubernetes/sa")
+            && pki_text.contains("custom/registry-ca")
+            && pki_text.contains("etcd/ca"),
+        &format!("PKI list must hide non-X.509 kubernetes/sa and return X.509 rows: {pki_text}"),
+    )?;
+
+    assert_negative_cleanup_and_deploy_guards(&client, &base, &token, cid, cid_inv_fr).await?;
+
+    trigger_cleanup_and_wait(
+        &client,
+        &state,
+        &base,
+        &token,
+        cid,
+        serde_json::json!(["stage5"]),
+    )
+    .await?;
+    let certs_s5 = state
+        .store()
+        .list_certificates(Some(cid))
+        .await
+        .map_err(|e| e.to_string())?;
+    let cls_s5 = state
+        .store()
+        .get_cluster(cid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing cluster")?;
+    ensure(
+        certs_s5.len() == 3 && cls_s5.status == ClusterStatus::Healthy,
+        "readonly tags:[stage5] must not mutate certificates or cluster status",
+    )?;
+
+    trigger_cleanup_and_wait(&client, &state, &base, &token, cid, serde_json::json!([])).await?;
+    let certs_full = state
+        .store()
+        .list_certificates(Some(cid))
+        .await
+        .map_err(|e| e.to_string())?;
+    let paths_full: Vec<&str> = certs_full.iter().map(|c| c.logical_path.as_str()).collect();
+    ensure(
+        paths_full == vec!["custom/registry-ca"],
+        &format!("expected only custom/registry-ca after full cleanup, got {paths_full:?}"),
+    )?;
+    let cls_full = state
+        .store()
+        .get_cluster(cid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing cluster after full cleanup")?;
+    ensure(
+        cls_full.status == ClusterStatus::Configured
+            && cls_full.health_score.is_none()
+            && !cls_full.monitor_enabled,
+        &format!("cluster state must reset to Configured after full cleanup: {cls_full:?}"),
+    )?;
+
+    server.abort();
     Ok(())
 }

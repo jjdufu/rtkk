@@ -2,6 +2,7 @@
 //! deterministic host/group ordering, `localhost` exclusion from `all`, and `null` children.
 
 use rtkk::inventory::{Inventory, resolve_inventory};
+use rtkk::playbook::{eval_condition, inject_dynamic_inventory_vars};
 use rtkk::utils::{
     base64_encode, clean_ansi_escapes, is_safe_module_name, parse_file_mode, wrap_condition_string,
 };
@@ -250,6 +251,104 @@ roles:
         wk2.get("kubelet_system_reserved_memory") == Some(&serde_json::json!("2Gi"))
             && wk2.get("kubelet_eviction_hard_memory_available") == Some(&serde_json::json!("1Gi")),
         &format!("direct host var must override child role var on wk-2: {wk2:?}"),
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn k8s_cluster_auto_synthesizes_union_inherits_role_vars_and_handles_etcd_only()
+-> Result<(), String> {
+    let yaml = r#"
+k8s_cluster:
+  vars:
+    probe_var: "x"
+    tier_var: "from_k8s_cluster"
+kube_node:
+  vars:
+    tier_var: "from_kube_node"
+hosts:
+  cp-1: 10.0.0.11
+  wk-1: 10.0.0.21
+  etcd-1: 10.0.0.31
+roles:
+  kube_control_plane: [cp-1]
+  kube_node: [wk-1]
+  etcd: [etcd-1]
+"#;
+    let inv: Inventory = serde_yml::from_str(yaml).map_err(|e| e.to_string())?;
+    let mut flat = resolve_inventory(&inv)?;
+    inject_dynamic_inventory_vars(&flat.groups, &mut flat.host_vars);
+
+    ensure(
+        flat.groups.get("k8s_cluster") == Some(&vec!["cp-1".to_owned(), "wk-1".to_owned()]),
+        &format!(
+            "expected synthesized k8s_cluster=[cp-1, wk-1], got {:?}",
+            flat.groups.get("k8s_cluster")
+        ),
+    )?;
+
+    let cp1 = flat.host_vars.get("cp-1").ok_or("missing cp-1")?;
+    let wk1 = flat.host_vars.get("wk-1").ok_or("missing wk-1")?;
+    let etcd1 = flat.host_vars.get("etcd-1").ok_or("missing etcd-1")?;
+    ensure(
+        cp1.get("probe_var") == Some(&serde_json::json!("x"))
+            && cp1.get("tier_var") == Some(&serde_json::json!("from_k8s_cluster")),
+        &format!("cp-1 must inherit k8s_cluster role_vars: {cp1:?}"),
+    )?;
+    ensure(
+        wk1.get("probe_var") == Some(&serde_json::json!("x"))
+            && wk1.get("tier_var") == Some(&serde_json::json!("from_kube_node")),
+        &format!("wk-1 must inherit k8s_cluster and override via kube_node: {wk1:?}"),
+    )?;
+    ensure(
+        !etcd1.contains_key("probe_var"),
+        &format!("dedicated etcd-1 must not inherit k8s_cluster role_vars: {etcd1:?}"),
+    )?;
+
+    let cond = serde_json::json!("not (has .inventory_hostname .groups.k8s_cluster)");
+    let etcd1_val = serde_json::to_value(etcd1).map_err(|e| e.to_string())?;
+    let cp1_val = serde_json::to_value(cp1).map_err(|e| e.to_string())?;
+    ensure(
+        eval_condition(&cond, &etcd1_val)?,
+        "dedicated etcd-1 must satisfy not (has .inventory_hostname .groups.k8s_cluster)",
+    )?;
+    ensure(
+        !eval_condition(&cond, &cp1_val)?,
+        "cp-1 must NOT satisfy dedicated external etcd predicate",
+    )?;
+
+    let etcd_only_simple = r"
+hosts:
+  etcd-only: 10.0.0.41
+roles:
+  etcd: [etcd-only]
+";
+    let inv_simple: Inventory = serde_yml::from_str(etcd_only_simple).map_err(|e| e.to_string())?;
+    let flat_simple = resolve_inventory(&inv_simple)?;
+    ensure(
+        flat_simple.groups.get("k8s_cluster") == Some(&Vec::new()),
+        &format!(
+            "etcd-only simple inventory must still contain empty k8s_cluster, got {:?}",
+            flat_simple.groups.get("k8s_cluster")
+        ),
+    )?;
+
+    let etcd_only_hier = r"
+all:
+  children:
+    etcd:
+      hosts:
+        etcd-only: 10.0.0.42
+";
+    let inv_hier: Inventory = serde_yml::from_str(etcd_only_hier).map_err(|e| e.to_string())?;
+    let flat_hier = resolve_inventory(&inv_hier)?;
+    ensure(
+        flat_hier.groups.get("k8s_cluster") == Some(&Vec::new()),
+        &format!(
+            "etcd-only hierarchical inventory must still contain empty k8s_cluster, got {:?}",
+            flat_hier.groups.get("k8s_cluster")
+        ),
     )?;
 
     Ok(())

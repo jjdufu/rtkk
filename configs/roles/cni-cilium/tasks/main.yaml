@@ -1,21 +1,41 @@
 - name: Create Cilium addons and PKI directories
   command: "mkdir -p /etc/kubernetes/addons /etc/kubernetes/pki/cilium"
+- name: Detect existing Cilium CA on first control plane for store continuity
+  shell: "if [ -s /etc/kubernetes/pki/cilium/ca.crt ] && [ -s /etc/kubernetes/pki/cilium/ca.key ]; then printf 'present'; fi"
+  when: 'eq .inventory_hostname .first_control_plane'
+  register: existing_cilium_ca
+  changed_when: "false"
+- name: Fetch existing Cilium CA certificate into cilium namespace
+  fetch:
+    src: "/etc/kubernetes/pki/cilium/ca.crt"
+    dest: "pki://cilium/ca#cert"
+  run_once: true
+  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") }}{{- else -}}false{{- end -}}'
+- name: Fetch existing Cilium CA private key into cilium namespace
+  fetch:
+    src: "/etc/kubernetes/pki/cilium/ca.key"
+    dest: "pki://cilium/ca#key"
+  run_once: true
+  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") }}{{- else -}}false{{- end -}}'
 - name: Generate Cilium internal CA certificate and key
   gen_cert:
     cn: "Cilium CA"
+    logical_path: "cilium/ca"
     out_key: "/etc/kubernetes/pki/cilium/ca.key"
     out_cert: "/etc/kubernetes/pki/cilium/ca.crt"
     is_ca: true
-    state: "ifnotpresent"
+    state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
     date: '{{ default (default "867240h" .cert_validity) .ca_cert_validity }}'
 - name: Generate Hubble server TLS certificate and key
   gen_cert:
     cn: "*.default.hubble-grpc.cilium.io"
+    logical_path: "cilium/{{ .inventory_hostname }}-hubble-server"
+    root_logical_path: "cilium/ca"
     out_key: "/etc/kubernetes/pki/cilium/hubble-server.key"
     out_cert: "/etc/kubernetes/pki/cilium/hubble-server.crt"
     root_key: "/etc/kubernetes/pki/cilium/ca.key"
     root_cert: "/etc/kubernetes/pki/cilium/ca.crt"
-    state: "ifnotpresent"
+    state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
     date: '{{ default "867240h" .cert_validity }}'
     sans:
       - "*.default.hubble-grpc.cilium.io"

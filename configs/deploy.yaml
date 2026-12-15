@@ -1,71 +1,349 @@
 - name: Play 0 - Clean up previous Kubernetes installation when force_reinstall is enabled
   hosts: k8s_cluster
   tasks:
-    - name: Stop and disable kubelet service
-      systemd:
-        name: kubelet
-        state: stopped
-        enabled: false
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Stop and disable etcd snapshot timer
-      systemd:
-        name: rtkk-etcd-snapshot.timer
-        state: stopped
-        enabled: false
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Stop and disable etcd service
-      systemd:
-        name: etcd
-        state: stopped
-        enabled: false
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Stop and disable containerd service
-      systemd:
-        name: containerd
-        state: stopped
-        enabled: false
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Run kubeadm reset
-      shell: "kubeadm reset -f || true"
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Unmount all kubelet mounts
-      shell: 'mount | grep kubelet | cut -d" " -f3 | xargs -r umount || true'
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Clean up systemd unit files
-      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer && systemctl daemon-reload"
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Clean up Kubernetes and Etcd directories
-      shell: "rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /etc/cni /opt/cni /var/log/pods /var/log/containers /etc/containerd /var/run/calico /var/run/cilium /var/run/node-cache /etc/apiserver /etc/sysctl.d/99-kubernetes.conf"
-      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Clean up virtual network interfaces and VIP
+    - name: Stop services, terminate K8s processes, and reverse unmount before force reinstall
       shell: |
-        for iface in cilium_host cilium_net cilium_vxlan nodelocaldns; do
+        set -u
+        keep_docker="false"
+        if command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        for unit in kubelet.service rtkk-etcd-snapshot.timer rtkk-etcd-snapshot.service etcd.service; do
+          systemctl stop "$unit" >/dev/null 2>&1 || true
+          systemctl disable "$unit" >/dev/null 2>&1 || true
+        done
+        if [ "$keep_docker" = "false" ]; then
+          systemctl stop containerd.service >/dev/null 2>&1 || true
+          systemctl disable containerd.service >/dev/null 2>&1 || true
+        fi
+
+        if command -v kubeadm >/dev/null 2>&1; then
+          kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock >/dev/null 2>&1 || true
+        fi
+
+        if [ "$keep_docker" = "true" ] && command -v ctr >/dev/null 2>&1; then
+          for tid in $(ctr -n k8s.io tasks ls -q 2>/dev/null || true); do
+            ctr -n k8s.io tasks kill --signal SIGKILL "$tid" >/dev/null 2>&1 || true
+            ctr -n k8s.io tasks rm -f "$tid" >/dev/null 2>&1 || true
+          done
+          for cid in $(ctr -n k8s.io containers ls -q 2>/dev/null || true); do
+            ctr -n k8s.io containers rm "$cid" >/dev/null 2>&1 || true
+          done
+        fi
+
+        build_skip_pids() {
+          skip=" $$ ${PPID:-0} "
+          cur="${PPID:-0}"
+          depth=0
+          while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+            nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+            case "$nxt" in
+              ''|*[!0-9]*) break ;;
+            esac
+            case "$skip" in
+              *" $nxt "*) break ;;
+            esac
+            skip="${skip}${nxt} "
+            cur="$nxt"
+            depth=$((depth + 1))
+          done
+          printf '%s' "$skip"
+        }
+
+        find_target_pids() {
+          skip_pids="$(build_skip_pids)"
+          for pdir in /proc/[0-9]*; do
+            [ -d "$pdir" ] || continue
+            pid="${pdir#/proc/}"
+            case "$skip_pids" in
+              *" $pid "*) continue ;;
+            esac
+            [ -r "$pdir/cmdline" ] || continue
+            argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+            [ -n "$argv0" ] || continue
+            base="${argv0##*/}"
+            matched="false"
+            case "$base" in
+              kubelet|kube-apiserver|kube-controller-manager|kube-scheduler|kube-proxy|etcd|cilium-agent|cilium-operator*|cilium-envoy|hubble-relay|kube-vip|node-cache)
+                matched="true" ;;
+              containerd-shim*)
+                if [ "$keep_docker" = "false" ]; then
+                  matched="true"
+                else
+                  args="$(tr '\000' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+                  case " $args " in
+                    *" -namespace k8s.io "*|*" -namespace=k8s.io "*) matched="true" ;;
+                  esac
+                  if [ "$matched" = "false" ] && [ -r "$pdir/cgroup" ] && grep -q 'kubepods' "$pdir/cgroup" 2>/dev/null; then
+                    matched="true"
+                  fi
+                fi ;;
+            esac
+            if [ "$matched" = "true" ]; then
+              printf '%s\n' "$pid"
+            fi
+          done
+        }
+
+        pids="$(find_target_pids)"
+        if [ -n "$pids" ]; then
+          for pid in $pids; do
+            kill -TERM "$pid" 2>/dev/null || true
+          done
+          sleep 2
+          rem_pids="$(find_target_pids)"
+          for pid in $rem_pids; do
+            kill -KILL "$pid" 2>/dev/null || true
+          done
+        fi
+
+        decode_mount_path() {
+          printf '%s\n' "$1" | awk '{
+            s = $0
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\012/, "\n", s)
+            n = split(s, parts, /\\134/)
+            out = parts[1]
+            for (i = 2; i <= n; i++) out = out "\\" parts[i]
+            printf "%s", out
+          }'
+        }
+
+        awk -v keep_dk="$keep_docker" '
+          {
+            m = $2
+            if (m ~ /^(\/var\/lib\/kubelet(\/|$)|\/run\/cilium(\/|$)|\/var\/run\/cilium(\/|$)|\/run\/netns\/cni-|\/var\/run\/netns\/cni-|\/var\/lib\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$)|\/run\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$))/) {
+              print m
+            } else if (keep_dk == "false" && m ~ /^(\/var\/lib\/containerd(\/|$)|\/run\/containerd(\/|$))/) {
+              print m
+            }
+          }
+        ' /proc/mounts 2>/dev/null | LC_ALL=C sort -ru | while IFS= read -r enc_mnt; do
+          [ -n "$enc_mnt" ] || continue
+          mnt="$(decode_mount_path "$enc_mnt")"
+          [ -n "$mnt" ] || continue
+          umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+        done
+        exit 0
+      when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
+    - name: Clean Cilium eBPF, policy routes, virtual interfaces, VIP, and firewall before force reinstall
+      shell: |
+        set -u
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        host_ip="$(b64d '{{ b64enc (default "" .ip) }}')"
+        ep="$(b64d '{{ b64enc (default "" .control_plane_endpoint) }}')"
+        vip_if="$(b64d '{{ b64enc (default "" .vip_interface) }}')"
+        ndns_ip="$(b64d '{{ b64enc (default "169.254.20.10" .nodelocaldns_ip) }}')"
+
+        cilium_devs=""
+        if [ -d /sys/fs/bpf/cilium/devices ]; then
+          for d in /sys/fs/bpf/cilium/devices/*; do
+            [ -e "$d" ] || continue
+            cilium_devs="${cilium_devs} ${d##*/}"
+          done
+        fi
+        if command -v bpftool >/dev/null 2>&1 && [ -d /sys/fs/bpf/cilium ]; then
+          find /sys/fs/bpf/cilium -type f 2>/dev/null | while IFS= read -r pin; do
+            [ -n "$pin" ] || continue
+            bpftool link detach pinned "$pin" >/dev/null 2>&1 || true
+          done
+        fi
+        rm -rf /sys/fs/bpf/cilium /sys/fs/bpf/cilium_* /sys/fs/bpf/tc/globals/cilium_* /sys/fs/bpf/xdp/globals/cilium_* 2>/dev/null || true
+
+        for devpath in /sys/class/net/*; do
+          [ -e "$devpath" ] || continue
+          dev="${devpath##*/}"
+          [ "$dev" = "lo" ] && continue
+          has_cilium_tc="false"
+          case " $cilium_devs " in
+            *" $dev "*) has_cilium_tc="true" ;;
+          esac
+          if [ "$has_cilium_tc" = "false" ] && command -v tc >/dev/null 2>&1; then
+            if tc filter show dev "$dev" ingress 2>/dev/null | grep -qiE 'cilium|bpf' || \
+               tc filter show dev "$dev" egress 2>/dev/null | grep -qiE 'cilium|bpf'; then
+              has_cilium_tc="true"
+            fi
+          fi
+          if [ "$has_cilium_tc" = "true" ] && command -v tc >/dev/null 2>&1; then
+            tc qdisc del dev "$dev" clsact 2>/dev/null || true
+          fi
+          if ip -d link show dev "$dev" 2>/dev/null | grep -q 'xdp'; then
+            ip link set dev "$dev" xdp off 2>/dev/null || true
+            ip link set dev "$dev" xdpgeneric off 2>/dev/null || true
+          fi
+        done
+
+        for tbl in 200 2004 2005; do
+          ip route flush table "$tbl" 2>/dev/null || true
+          ip -6 route flush table "$tbl" 2>/dev/null || true
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip -6 rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+        done
+
+        for iface in cilium_host cilium_net cilium_vxlan cilium_geneve cilium_health nodelocaldns; do
           ip link delete "$iface" 2>/dev/null || true
         done
-        vip='{{ index (splitList ":" .control_plane_endpoint) 0 }}'
-        if [ -n "$vip" ]; then
-          iface='{{ default "" .vip_interface }}'
-          if [ -z "$iface" ] || [ "$iface" = "auto" ]; then
-            iface="$(ip -o -4 addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) {sub(/@.*/,"",$2); print $2; exit}}')"
-          fi
-          if [ -n "$iface" ]; then
-            ip addr del "${vip}/32" dev "$iface" 2>/dev/null || true
-          fi
+        ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 ~ /^(lxc_health|lxc[0-9a-f]+)$/) print $2}' | while IFS= read -r lxc_if; do
+          [ -n "$lxc_if" ] && ip link delete "$lxc_if" 2>/dev/null || true
+        done
+
+        case "$ep" in
+          \[*\]:*) vip="${ep#\[}"; vip="${vip%%\]*}" ;;
+          \[*\])   vip="${ep#\[}"; vip="${vip%\]}" ;;
+          *:*:*)   vip="$ep" ;;
+          *:*)     vip="${ep%:*}" ;;
+          *)       vip="$ep" ;;
+        esac
+        if [ -n "$vip" ] && [ "$vip" != "$host_ip" ]; then
+          ip -o addr show 2>/dev/null | awk -v vip="$vip" -v cfg_if="$vip_if" '
+            {
+              dev = $2; sub(/@.*/, "", dev)
+              if (cfg_if != "" && cfg_if != "auto" && dev != cfg_if) next
+              split($4, a, "/")
+              if (a[1] == vip) print dev " " $4
+            }
+          ' | while IFS=' ' read -r dev cidr; do
+            [ -n "$dev" ] && [ -n "$cidr" ] && ip addr del "$cidr" dev "$dev" 2>/dev/null || true
+          done
         fi
+
+        for ipt in iptables ip6tables; do
+          command -v "$ipt" >/dev/null 2>&1 || continue
+          for ch in INPUT FORWARD OUTPUT; do
+            "$ipt" -P "$ch" ACCEPT 2>/dev/null || true
+          done
+          if command -v "${ipt}-save" >/dev/null 2>&1 && command -v "${ipt}-restore" >/dev/null 2>&1; then
+            raw_file="/tmp/.rtkk-ipt-${ipt}.raw.$$"
+            clean_file="/tmp/.rtkk-ipt-${ipt}.clean.$$"
+            "${ipt}-save" > "$raw_file" 2>/dev/null || true
+            if [ -s "$raw_file" ] && grep -qx 'COMMIT' "$raw_file"; then
+              awk -v ndns="$ndns_ip" '
+                BEGIN {
+                  ndns_re = ndns
+                  gsub(/\./, "\\.", ndns_re)
+                }
+                ($1 == ":INPUT" || $1 == ":FORWARD" || $1 == ":OUTPUT") {
+                  $2 = "ACCEPT"
+                  print
+                  next
+                }
+                /^:(KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /^-A (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /(-j|-g) (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                index($0, "cilium_") > 0 || index($0, "nodelocaldns") > 0 { next }
+                ndns_re != "" && $0 ~ ("(^|[^0-9.])" ndns_re "([^0-9.]|$)") { next }
+                { print }
+              ' "$raw_file" > "$clean_file"
+              if [ -s "$clean_file" ] && grep -qx 'COMMIT' "$clean_file"; then
+                "${ipt}-restore" < "$clean_file" 2>/dev/null || true
+              fi
+            fi
+            rm -f "$raw_file" "$clean_file"
+          fi
+        done
+
+        if command -v nft >/dev/null 2>&1; then
+          nft list tables 2>/dev/null | awk '$1 == "table" && $3 ~ /^(kube-proxy|kube_|k8s|cilium|calico)/ {print $2 " " $3}' | while IFS=' ' read -r fam tbl; do
+            [ -n "$fam" ] && [ -n "$tbl" ] && nft delete table "$fam" "$tbl" 2>/dev/null || true
+          done
+        fi
+        exit 0
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
-    - name: Reset iptables rules including raw table
-      shell: "iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -t raw -F && iptables -X && iptables -t nat -X && iptables -t mangle -X && iptables -t raw -X || true"
+    - name: Clean Kubernetes and Etcd directories and units before force reinstall
+      shell: |
+        set -u
+        keep_docker="false"
+        if command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+        if [ "$keep_docker" = "false" ]; then
+          rm -f /etc/systemd/system/containerd.service 2>/dev/null || true
+          rm -rf /var/lib/containerd /run/containerd /etc/containerd 2>/dev/null || true
+        else
+          rm -rf /etc/containerd/certs.d 2>/dev/null || true
+        fi
+        rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf 2>/dev/null || true
+        rm -rf /etc/systemd/system/kubelet.service.d /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /var/lib/cilium /etc/cni /opt/cni /var/log/pods /var/log/containers /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /etc/apiserver /var/run/calico 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed >/dev/null 2>&1 || true
+        exit 0
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
-      ignore_errors: true
+
+- name: Play 0b - Clean up previous installation on dedicated external Etcd nodes when force_reinstall is enabled
+  hosts: etcd
+  tasks:
+    - name: Clean dedicated external Etcd node before force reinstall
+      when: 'and (eq (printf "%v" (default false .force_reinstall)) "true") (not (has .inventory_hostname .groups.k8s_cluster))'
+      block:
+        - name: Stop services, terminate etcd processes, and clean directories on external Etcd node
+          shell: |
+            set -u
+            for unit in rtkk-etcd-snapshot.timer rtkk-etcd-snapshot.service etcd.service; do
+              systemctl stop "$unit" >/dev/null 2>&1 || true
+              systemctl disable "$unit" >/dev/null 2>&1 || true
+            done
+
+            build_skip_pids() {
+              skip=" $$ ${PPID:-0} "
+              cur="${PPID:-0}"
+              depth=0
+              while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+                nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+                case "$nxt" in
+                  ''|*[!0-9]*) break ;;
+                esac
+                case "$skip" in
+                  *" $nxt "*) break ;;
+                esac
+                skip="${skip}${nxt} "
+                cur="$nxt"
+                depth=$((depth + 1))
+              done
+              printf '%s' "$skip"
+            }
+
+            find_etcd_pids() {
+              skip_pids="$(build_skip_pids)"
+              for pdir in /proc/[0-9]*; do
+                [ -d "$pdir" ] || continue
+                pid="${pdir#/proc/}"
+                case "$skip_pids" in
+                  *" $pid "*) continue ;;
+                esac
+                [ -r "$pdir/cmdline" ] || continue
+                argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+                [ -n "$argv0" ] || continue
+                if [ "${argv0##*/}" = "etcd" ]; then
+                  printf '%s\n' "$pid"
+                fi
+              done
+            }
+
+            pids="$(find_etcd_pids)"
+            if [ -n "$pids" ]; then
+              for pid in $pids; do
+                kill -TERM "$pid" 2>/dev/null || true
+              done
+              sleep 2
+              rem_pids="$(find_etcd_pids)"
+              for pid in $rem_pids; do
+                kill -KILL "$pid" 2>/dev/null || true
+              done
+            fi
+
+            rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer 2>/dev/null || true
+            rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd 2>/dev/null || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl reset-failed >/dev/null 2>&1 || true
+            exit 0
 
 - name: Play 1 - Preflight Debian 13 Dependencies and Node System Baseline
   hosts: all
@@ -578,17 +856,19 @@
         out_key: "/etc/ssl/etcd/ssl/ca.key"
         out_cert: "/etc/ssl/etcd/ssl/ca.pem"
         is_ca: true
-        state: "ifnotpresent"
+        state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
         date: '{{ default (default "867240h" .cert_validity) .ca_cert_validity }}'
       run_once: true
     - name: Generate API server Etcd client certificate
       gen_cert:
         cn: "kube-apiserver-etcd-client"
+        logical_path: "etcd/apiserver-etcd-client"
+        root_logical_path: "etcd/ca"
         out_key: "/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem"
         out_cert: "/etc/ssl/etcd/ssl/apiserver-etcd-client.pem"
         root_key: "/etc/ssl/etcd/ssl/ca.key"
         root_cert: "/etc/ssl/etcd/ssl/ca.pem"
-        state: "ifnotpresent"
+        state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
         date: '{{ default "867240h" .cert_validity }}'
       run_once: true
     - name: Fetch Etcd CA certificate to local staging PKI
@@ -628,7 +908,7 @@
         out_cert: "/etc/ssl/etcd/ssl/etcd.pem"
         root_key: "/etc/ssl/etcd/ssl/ca.key"
         root_cert: "/etc/ssl/etcd/ssl/ca.pem"
-        state: "ifnotpresent"
+        state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
         date: '{{ default "867240h" .cert_validity }}'
         sans:
           - "127.0.0.1"
@@ -642,7 +922,7 @@
         out_cert: "/etc/ssl/etcd/ssl/peer.pem"
         root_key: "/etc/ssl/etcd/ssl/ca.key"
         root_cert: "/etc/ssl/etcd/ssl/ca.pem"
-        state: "ifnotpresent"
+        state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
         date: '{{ default "867240h" .cert_validity }}'
         sans:
           - "127.0.0.1"
@@ -1207,7 +1487,7 @@
         src: "/etc/kubernetes/manifests/kube-vip.yaml"
         dest: "./rtkk_bak/nodes/{{ .ip }}/configs/manifests/kube-vip.yaml"
 
-- name: Play 9 - Backup Common Node Configurations and Clean Staging PKI
+- name: Play 9 - Backup Common Node Configurations
   hosts: k8s_cluster
   tasks:
     - name: Backup node kubelet systemd service file
@@ -1222,7 +1502,3 @@
       fetch:
         src: "/etc/kubernetes/kubelet.conf"
         dest: "./rtkk_bak/nodes/{{ .ip }}/kubeconfig/kubelet.conf"
-    - name: Remove local staging PKI directory
-      shell: 'rm -rf {{ default "./pki" .pki_dir }} || true'
-      delegate_to: localhost
-      run_once: true

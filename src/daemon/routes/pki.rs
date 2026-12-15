@@ -228,6 +228,10 @@ fn format_epoch_ms(ms: i64) -> String {
         .map_or_else(|_| ms.to_string(), |dt| dt.to_string())
 }
 
+fn is_x509_certificate_record(row: &crate::db::models::CertificateRecord) -> bool {
+    row.not_after_ms > 0 && row.cert_pem.contains("-----BEGIN CERTIFICATE-----")
+}
+
 /// Lists public X.509 certificate metadata for a cluster without ever selecting private keys
 /// (`GET /api/v1/clusters/{cid}/pki/certificates`).
 ///
@@ -252,6 +256,7 @@ pub async fn list_certificates(
 
     let items = rows
         .into_iter()
+        .filter(is_x509_certificate_record)
         .map(|row| {
             let not_after_secs = row.not_after_ms / 1_000;
             let days_remaining = (not_after_secs - now_secs) / 86_400;
@@ -670,6 +675,7 @@ pub async fn post_verify_certificate(
         .get_certificate_pair(Some(&cid), &cert_logical)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .filter(|pair| is_x509_certificate_record(&pair.record))
         .ok_or_else(|| {
             ApiError::not_found(format!("Certificate '{}' not found", req.cert_rel_path))
         })?;
@@ -701,6 +707,7 @@ pub async fn post_verify_certificate(
             .get_certificate_pair(Some(&cid), &ca_logical)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
+            .filter(|pair| is_x509_certificate_record(&pair.record))
             .ok_or_else(|| ApiError::not_found(format!("CA certificate '{ca_rel}' not found")))?;
         Some(cp.record.cert_pem)
     } else {

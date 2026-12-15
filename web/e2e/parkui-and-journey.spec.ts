@@ -467,7 +467,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await expect(page.getByTestId("live-cluster-certs-section")).toBeVisible();
     await expect(page.locator("main button", { hasText: "滚动续期" })).toBeVisible();
 
-    // 5. Deploy & Ops tab clean toolbar + cleanup ConfirmModal keyboard Escape
+    // 5. Deploy & Ops tab clean toolbar + parametric Cleanup Dialog keyboard/mode/phrase/375px verification
     await page.getByRole("tab", { name: "部署运维" }).click();
     await waitPageSettled(page);
     await expect(page.locator("main button", { hasText: "部署集群" })).toBeVisible();
@@ -477,10 +477,40 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     const opsMenu = page.locator('[data-scope="menu"][data-part="content"]:not([hidden])');
     await expect(opsMenu).toBeVisible();
     await opsMenu.locator('[data-scope="menu"][data-part="item"]', { hasText: "清理集群" }).click();
-    const confirmDialog = page.locator('[data-scope="dialog"][data-part="content"]');
-    await expect(confirmDialog).toBeVisible();
+    const cleanupDialog = page.locator('[data-scope="dialog"][data-part="content"]');
+    await expect(cleanupDialog).toBeVisible();
+    await expect(cleanupDialog.locator("button", { hasText: "标准模式" })).toHaveAttribute("data-active", "true");
+    await expect(cleanupDialog.getByText("宿主容器")).toHaveCount(0);
+    const cleanupSubmitBtn = cleanupDialog.locator("button", { hasText: "清理集群" });
+    await expect(cleanupSubmitBtn).toBeDisabled();
+
+    // Switch to universal mode -> 宿主容器 switch appears; switching back to rtkk hides it again
+    await cleanupDialog.locator("button", { hasText: "通用模式" }).click();
+    await expect(cleanupDialog.getByText("宿主容器")).toBeVisible();
+    await cleanupDialog.locator("button", { hasText: "标准模式" }).click();
+    await expect(cleanupDialog.getByText("宿主容器")).toHaveCount(0);
+
+    // Confirm phrase gate enables submit button only on exact "CLEANUP"
+    const phraseInput = cleanupDialog.locator("#cleanup-confirm-phrase");
+    await phraseInput.fill("clean");
+    await expect(cleanupSubmitBtn).toBeDisabled();
+    await phraseInput.fill("CLEANUP");
+    await expect(cleanupSubmitBtn).toBeEnabled();
+
+    // <768px (375x812) zero horizontal overflow while Cleanup Dialog is open
+    await page.setViewportSize({ width: 375, height: 812 });
+    const cleanupDims = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(
+      cleanupDims.scrollWidth,
+      `375px horizontal overflow in cleanup dialog (${cleanupDims.scrollWidth} > ${cleanupDims.innerWidth})`,
+    ).toBeLessThanOrEqual(cleanupDims.innerWidth);
+    await page.setViewportSize({ width: 1280, height: 800 });
+
     await page.keyboard.press("Escape");
-    await expect(confirmDialog).toBeHidden();
+    await expect(cleanupDialog).toBeHidden();
 
     // 6. Trigger deploy preflight check and verify unified /jobs/:id takeover with stage stepper
     await page.locator("main button", { hasText: "部署集群" }).click();

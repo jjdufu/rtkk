@@ -337,10 +337,161 @@ fn spawn_post_op_baseline_watcher(
     });
 }
 
+struct ValidatedPlaybookVars {
+    overrides: Vec<(String, String)>,
+    cleanup_options_json: Option<Value>,
+    finalize_cleanup_wipe_backups: Option<bool>,
+}
+
+struct ClusterPlaybookJobSpec {
+    store: Arc<crate::db::SqliteStore>,
+    cid: String,
+    asset_path: &'static str,
+    overrides: Vec<(String, String)>,
+    validated_remove_targets: Option<Vec<String>>,
+    forks_val: usize,
+    tags: Vec<String>,
+    finalize_cleanup_wipe_backups: Option<bool>,
+}
+
+fn value_renders_true(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::String(s) => s == "true",
+        _ => false,
+    }
+}
+
+fn validate_cleanup_extra_vars(
+    clean_tags: &[String],
+    extra_vars: &HashMap<String, Value>,
+) -> Result<ValidatedPlaybookVars, ApiError> {
+    let tags_allowed = clean_tags.is_empty()
+        || (clean_tags.len() == 1 && clean_tags.first().map(String::as_str) == Some("stage5"));
+    if !tags_allowed {
+        return Err(ApiError::invalid_argument(
+            "cleanup tags may only be empty (full cleanup) or [\"stage5\"] (readonly verification)",
+        ));
+    }
+
+    let mut cleanup_profile = "rtkk".to_owned();
+    let mut wipe_backups = false;
+    let mut wipe_storage_data = false;
+    let mut purge_docker = false;
+    let mut reboot_after_cleanup = false;
+
+    for (key, val) in extra_vars {
+        match key.as_str() {
+            "cleanup_profile" => {
+                let Some(profile) = val.as_str() else {
+                    return Err(ApiError::invalid_argument(
+                        "Invalid cleanup_profile: expected string 'rtkk' or 'universal'",
+                    ));
+                };
+                if profile != "rtkk" && profile != "universal" {
+                    return Err(ApiError::invalid_argument(format!(
+                        "Invalid cleanup_profile '{profile}': expected 'rtkk' or 'universal'"
+                    )));
+                }
+                profile.clone_into(&mut cleanup_profile);
+            }
+            "wipe_backups" => {
+                wipe_backups = val.as_bool().ok_or_else(|| {
+                    ApiError::invalid_argument("Invalid wipe_backups: expected JSON boolean")
+                })?;
+            }
+            "wipe_storage_data" => {
+                wipe_storage_data = val.as_bool().ok_or_else(|| {
+                    ApiError::invalid_argument("Invalid wipe_storage_data: expected JSON boolean")
+                })?;
+            }
+            "purge_docker" => {
+                purge_docker = val.as_bool().ok_or_else(|| {
+                    ApiError::invalid_argument("Invalid purge_docker: expected JSON boolean")
+                })?;
+            }
+            "reboot_after_cleanup" => {
+                reboot_after_cleanup = val.as_bool().ok_or_else(|| {
+                    ApiError::invalid_argument(
+                        "Invalid reboot_after_cleanup: expected JSON boolean",
+                    )
+                })?;
+            }
+            other => {
+                return Err(ApiError::invalid_argument(format!(
+                    "Unsupported extra_vars key '{other}' for playbook 'cleanup'"
+                )));
+            }
+        }
+    }
+
+    if cleanup_profile != "universal" && purge_docker {
+        return Err(ApiError::invalid_argument(
+            "purge_docker=true is only allowed when cleanup_profile is 'universal'",
+        ));
+    }
+
+    let overrides = vec![
+        ("cleanup_profile".to_owned(), cleanup_profile.clone()),
+        ("wipe_backups".to_owned(), wipe_backups.to_string()),
+        (
+            "wipe_storage_data".to_owned(),
+            wipe_storage_data.to_string(),
+        ),
+        ("purge_docker".to_owned(), purge_docker.to_string()),
+        (
+            "reboot_after_cleanup".to_owned(),
+            reboot_after_cleanup.to_string(),
+        ),
+    ];
+    let cleanup_options_json = serde_json::json!({
+        "cleanup_profile": cleanup_profile,
+        "wipe_backups": wipe_backups,
+        "wipe_storage_data": wipe_storage_data,
+        "purge_docker": purge_docker,
+        "reboot_after_cleanup": reboot_after_cleanup,
+    });
+    let finalize_cleanup_wipe_backups = clean_tags.is_empty().then_some(wipe_backups);
+    Ok(ValidatedPlaybookVars {
+        overrides,
+        cleanup_options_json: Some(cleanup_options_json),
+        finalize_cleanup_wipe_backups,
+    })
+}
+
 fn validate_playbook_extra_vars(
     pb_name: &str,
+    clean_tags: &[String],
     extra_vars: &HashMap<String, Value>,
-) -> Result<Vec<(String, String)>, ApiError> {
+    flat: &crate::inventory::FlatInventory,
+) -> Result<ValidatedPlaybookVars, ApiError> {
+    if pb_name == "cleanup" {
+        return validate_cleanup_extra_vars(clean_tags, extra_vars);
+    }
+    if pb_name == "deploy" {
+        if let Some(fr) = extra_vars.get("force_reinstall") {
+            let Some(fr_bool) = fr.as_bool() else {
+                return Err(ApiError::invalid_argument(
+                    "Invalid force_reinstall override for deploy: expected JSON boolean",
+                ));
+            };
+            if fr_bool && !clean_tags.is_empty() {
+                return Err(ApiError::invalid_argument(
+                    "deploy with force_reinstall=true cannot be combined with tags",
+                ));
+            }
+        }
+        if !clean_tags.is_empty()
+            && flat
+                .host_vars
+                .values()
+                .any(|hvars| hvars.get("force_reinstall").is_some_and(value_renders_true))
+        {
+            return Err(ApiError::invalid_argument(
+                "deploy with tags is refused while cluster inventory sets force_reinstall=true",
+            ));
+        }
+    }
     if pb_name == "renew-certs"
         && let Some(cv) = extra_vars.get("cert_validity")
     {
@@ -350,10 +501,14 @@ fn validate_playbook_extra_vars(
             ))
         })?;
     }
-    Ok(extra_vars
-        .iter()
-        .map(|(k, v)| (k.clone(), value_to_override_string(v)))
-        .collect())
+    Ok(ValidatedPlaybookVars {
+        overrides: extra_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), value_to_override_string(v)))
+            .collect(),
+        cleanup_options_json: None,
+        finalize_cleanup_wipe_backups: None,
+    })
 }
 
 fn resolve_playbook_lock_plan(
@@ -376,19 +531,11 @@ fn resolve_playbook_lock_plan(
     }
 }
 
-async fn execute_cluster_playbook_job(
-    store: Arc<crate::db::SqliteStore>,
-    cid: String,
-    asset_path: &'static str,
-    overrides: Vec<(String, String)>,
-    validated_remove_targets: Option<Vec<String>>,
-    forks_val: usize,
-    tags: Vec<String>,
-) -> Result<(), String> {
-    let mut loaded = load_inventory_from_cluster_store(&store, &cid, &overrides)
+async fn execute_cluster_playbook_job(spec: ClusterPlaybookJobSpec) -> Result<(), String> {
+    let mut loaded = load_inventory_from_cluster_store(&spec.store, &spec.cid, &spec.overrides)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(ref remove_list) = validated_remove_targets {
+    if let Some(ref remove_list) = spec.validated_remove_targets {
         let json_list: Vec<Value> = remove_list.iter().cloned().map(Value::String).collect();
         for hvars in loaded.flat.host_vars.values_mut() {
             hvars.insert(
@@ -398,15 +545,48 @@ async fn execute_cluster_playbook_job(
         }
     }
 
-    let asset_store: Arc<dyn crate::db::AssetStore> = store;
+    let store_for_finalize = Arc::clone(&spec.store);
+    let cid_for_finalize = spec.cid.clone();
+    let asset_store: Arc<dyn crate::db::AssetStore> = spec.store;
     let (compiled_pb, tmpl_reg) =
-        compile_playbook_from_store(asset_store.as_ref(), asset_path).await?;
-    let mut engine = ExecutionEngine::new(loaded.flat, loaded.target_configs, forks_val, None);
+        compile_playbook_from_store(asset_store.as_ref(), spec.asset_path).await?;
+    let mut engine = ExecutionEngine::new(loaded.flat, loaded.target_configs, spec.forks_val, None);
     engine.template_registry = tmpl_reg;
-    engine.tag_filter = tags;
+    engine.tag_filter = spec.tags;
     engine.asset_store = Some(asset_store);
-    engine.cluster_id = Some(cid);
-    Arc::new(engine).run_playbook(&compiled_pb).await
+    engine.cluster_id = Some(spec.cid);
+    Arc::new(engine).run_playbook(&compiled_pb).await?;
+
+    if let Some(wipe_backups) = spec.finalize_cleanup_wipe_backups {
+        store_for_finalize
+            .finalize_cluster_cleanup(&cid_for_finalize, wipe_backups)
+            .await
+            .map_err(|e| {
+                format!("node cleanup succeeded, but SQLite state convergence failed: {e}")
+            })?;
+    }
+    Ok(())
+}
+
+fn build_run_params_json(
+    pb_name: &str,
+    clean_tags: &[String],
+    forks_val: usize,
+    target_hosts: &[String],
+    cleanup_options_json: Option<Value>,
+) -> Value {
+    let mut params = serde_json::json!({
+        "playbook": pb_name,
+        "tags": clean_tags,
+        "forks": forks_val,
+        "target_hosts": target_hosts,
+    });
+    if let Some(opts) = cleanup_options_json
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("cleanup_options".to_owned(), opts);
+    }
+    params
 }
 
 /// Starts an async built-in cluster playbook execution job (`POST /api/v1/clusters/{cid}/operations/run`).
@@ -469,23 +649,35 @@ pub async fn post_run_playbook(
     let (concurrency_class, lock_plan) =
         resolve_playbook_lock_plan(&cid, &pb_name, is_readonly_check);
 
-    let overrides = validate_playbook_extra_vars(&pb_name, &req.extra_vars)?;
+    let validated = validate_playbook_extra_vars(
+        &pb_name,
+        &clean_tags,
+        &req.extra_vars,
+        &precheck_loaded.flat,
+    )?;
     let forks_val = req.forks.unwrap_or(20).max(1);
     let title = if clean_tags.is_empty() {
         format!("Run {pb_name}.yaml")
     } else {
         format!("Run {pb_name}.yaml [{}]", clean_tags.join(","))
     };
-
-    let store = Arc::clone(state.store());
-    let cid_for_job = cid.clone();
-    let tags_for_job = clean_tags.clone();
-    let params_json = serde_json::json!({
-        "playbook": pb_name,
-        "tags": clean_tags,
-        "forks": forks_val,
-        "target_hosts": target_hosts,
-    });
+    let params_json = build_run_params_json(
+        &pb_name,
+        &clean_tags,
+        forks_val,
+        &target_hosts,
+        validated.cleanup_options_json,
+    );
+    let job_spec = ClusterPlaybookJobSpec {
+        store: Arc::clone(state.store()),
+        cid: cid.clone(),
+        asset_path,
+        overrides: validated.overrides,
+        validated_remove_targets,
+        forks_val,
+        tags: clean_tags,
+        finalize_cleanup_wipe_backups: validated.finalize_cleanup_wipe_backups,
+    };
 
     let summary = state
         .jobs()
@@ -499,17 +691,7 @@ pub async fn post_run_playbook(
                 lock_plan,
                 params_json,
             },
-            move |_cancel| {
-                execute_cluster_playbook_job(
-                    store,
-                    cid_for_job,
-                    asset_path,
-                    overrides,
-                    validated_remove_targets,
-                    forks_val,
-                    tags_for_job,
-                )
-            },
+            move |_cancel| execute_cluster_playbook_job(job_spec),
         )
         .await?;
 

@@ -69,6 +69,7 @@ Rust `serde` 与前端 `web/src/lib/api/enums.ts` 统一使用小写 `snake_case
 | `ClusterStatus` | `"draft"` \| `"configured"` \| `"running"` \| `"healthy"` \| `"degraded"` \| `"error"` | 托管集群生命周期与健康状态 |
 | `JobScope` | `"cluster"` \| `"global"` | 异步任务所属作用域 |
 | `PlaybookName` | `"deploy"` \| `"harden"` \| `"scale-add"` \| `"scale-remove"` \| `"renew-certs"` \| `"cleanup"` \| `"download"` | 7 份官方只读内置剧本标识 |
+| `CleanupProfile` | `"rtkk"` \| `"universal"` | 集群节点深度清理档案模式 |
 | `InspectionStatus` | `"healthy"` \| `"degraded"` \| `"critical"` | 12 探针巡检聚合状态 |
 | `ProbeSeverity` | `"ok"` \| `"warn"` \| `"critical"` \| `"skipped"` | 单项探针分级结果 |
 | `FixKind` | `"none"` \| `"harden_tags"` \| `"manual_action"` \| `"redeploy"` | 漂移项建议修复类型 |

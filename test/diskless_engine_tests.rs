@@ -395,3 +395,114 @@ async fn cluster_store_loader_injects_in_memory_encrypted_ssh_key_and_known_host
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn diskless_pki_bridge_fetch_copy_roundtrip_sa_pub_and_traversal_block() -> Result<(), String>
+{
+    let dir = TempDir::new("pki-bridge")?;
+    let store = setup_cluster_store(dir.path(), "cls_pki").await?;
+    let src_dir = dir.path().join("remote-src");
+    let dst_dir = dir.path().join("remote-dst");
+    std::fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+
+    let ca_pair = rtkk::cert::generate_certificate_in_memory("etcd-ca", &[], true, 8760, None)
+        .map_err(|e| e.to_string())?;
+    let sa_pub_pem = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEphase4testpubkey0123456789abcdef\n-----END PUBLIC KEY-----\n";
+    let sa_key_pem = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgphase4testprivkey\n-----END PRIVATE KEY-----\n";
+
+    let ca_src = src_dir.join("ca.pem");
+    let sa_pub_src = src_dir.join("sa.pub");
+    let sa_key_src = src_dir.join("sa.key");
+    std::fs::write(&ca_src, &ca_pair.cert_pem).map_err(|e| e.to_string())?;
+    std::fs::write(&sa_pub_src, sa_pub_pem).map_err(|e| e.to_string())?;
+    std::fs::write(&sa_key_src, sa_key_pem).map_err(|e| e.to_string())?;
+
+    let connector = Connector::Local(LocalConnector::new());
+    let task_ctx = TaskExecutionContext {
+        asset_store: Some(store),
+        cluster_id: Some("cls_pki".to_owned()),
+    };
+    let mut host_vars = json!({
+        "inventory_hostname": "cp-1",
+        "ip": "127.0.0.1",
+        "pki_dir": "./pki"
+    });
+
+    for (src_path, pki_dest) in [
+        (&ca_src, "./pki/etcd/ca.pem"),
+        (&sa_pub_src, "./pki/kubernetes/sa.pub"),
+        (&sa_key_src, "./pki/kubernetes/sa.key"),
+    ] {
+        let fetch_task = Task {
+            fetch: Some(json!({
+                "src": src_path.to_string_lossy(),
+                "dest": pki_dest,
+            })),
+            ..Task::default()
+        };
+        execute_task_module_with_context(&fetch_task, &connector, &mut host_vars, &task_ctx)
+            .await
+            .map_err(|e| format!("fetch {pki_dest} failed: {e}"))?;
+    }
+
+    if dir.path().join("pki").exists() || Path::new("./pki").exists() {
+        return Err("diskless ./pki/* bridge must not create ./pki directory on host".to_owned());
+    }
+
+    let ca_out = dst_dir.join("ca.pem");
+    let sa_pub_out = dst_dir.join("sa.pub");
+    let sa_key_out = dst_dir.join("sa.key");
+    for (pki_src, out_path, expected) in [
+        ("./pki/etcd/ca.pem", &ca_out, ca_pair.cert_pem.as_str()),
+        ("./pki/kubernetes/sa.pub", &sa_pub_out, sa_pub_pem),
+        ("./pki/kubernetes/sa.key", &sa_key_out, sa_key_pem),
+    ] {
+        let copy_task = Task {
+            copy: Some(json!({
+                "src": pki_src,
+                "dest": out_path.to_string_lossy(),
+                "mode": "0600"
+            })),
+            ..Task::default()
+        };
+        execute_task_module_with_context(&copy_task, &connector, &mut host_vars, &task_ctx)
+            .await
+            .map_err(|e| format!("copy {pki_src} failed: {e}"))?;
+        let actual = std::fs::read_to_string(out_path).map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err(format!(
+                "roundtrip mismatch for {pki_src}: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+
+    let bad_fetch = Task {
+        fetch: Some(json!({
+            "src": ca_src.to_string_lossy(),
+            "dest": "./pki/../master.key"
+        })),
+        ..Task::default()
+    };
+    if execute_task_module_with_context(&bad_fetch, &connector, &mut host_vars, &task_ctx)
+        .await
+        .is_ok()
+    {
+        return Err("expected traversal ./pki/../master.key fetch to be rejected".to_owned());
+    }
+    let bad_copy = Task {
+        copy: Some(json!({
+            "src": "./pki/../master.key",
+            "dest": dst_dir.join("leak.key").to_string_lossy()
+        })),
+        ..Task::default()
+    };
+    if execute_task_module_with_context(&bad_copy, &connector, &mut host_vars, &task_ctx)
+        .await
+        .is_ok()
+    {
+        return Err("expected traversal ./pki/../master.key copy to be rejected".to_owned());
+    }
+
+    Ok(())
+}

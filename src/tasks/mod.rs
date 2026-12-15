@@ -246,7 +246,7 @@ pub async fn execute_task_module_with_context(
     if let Some(res) = cmd::execute_cmd_shell(task, connector, &context).await? {
         return Ok(res);
     }
-    if let Some(res) = copy::execute_copy(task, connector, &context, task_ctx).await? {
+    if let Some(res) = copy::execute_copy(task, connector, host_vars, &context, task_ctx).await? {
         return Ok(res);
     }
     if let Some(res) = systemd::execute_systemd(task, connector, &context).await? {

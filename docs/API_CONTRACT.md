@@ -1,6 +1,6 @@
 # Daemon HTTP REST 与 SSE 实时事件流接口总契约
 
-本文档定义 `rtkk` 纯 Daemon（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、嵌入式 SQLite 加密凭据托管、双层作用域锁、统一错误响应体、SQLite SSE 断点回放及 Agent 纯 `curl` 多集群自动化规范。完整 61 条路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
+本文档定义 `rtkk` 纯 Daemon（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、嵌入式 SQLite 加密凭据托管、双层作用域锁、统一错误响应体、SQLite SSE 断点回放及 Agent 纯 `curl` 多集群自动化规范。完整 62 条路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
 
 ---
 
@@ -78,6 +78,24 @@
 
 ---
 
+## 5.1 参数化清理与强制重装接口约束（`POST /api/v1/clusters/{cid}/operations/run`）
+
+1. **`playbook: "cleanup"` 五参数白名单与标签约束**：
+   - `extra_vars` 仅接受 5 个强类型键，出现任何未知键或类型不匹配一律返回 `400 INVALID_ARGUMENT`：
+     - `cleanup_profile`：`String`（`"rtkk"` \| `"universal"`，默认 `"rtkk"`）
+     - `wipe_backups`：`Bool`（默认 `false`）
+     - `wipe_storage_data`：`Bool`（默认 `false`）
+     - `purge_docker`：`Bool`（默认 `false`；仅当 `cleanup_profile == "universal"` 时允许为 `true`，否则返回 `400 INVALID_ARGUMENT`）
+     - `reboot_after_cleanup`：`Bool`（默认 `false`）
+   - 5 个开关始终以规范化值覆盖写入执行变量，并记录于 `jobs.params_json.cleanup_options`；`inventory.vars` 中的同名键不参与清理决策。
+   - `tags` 仅允许为空（全量清理）或精确等于 `["stage5"]`（只读洁净度验收），其余标签组合返回 `400 INVALID_ARGUMENT`。
+   - **全量持锁状态收敛**：仅当 `tags` 为空且 `cleanup` 剧本成功（全部受控主机洁净度验收输出 `CLEAN`）时，于 `ClusterLock(cid)` 持有期内执行单事务收敛：按 `logical_path NOT GLOB 'custom/*'` 精准清理集群编排证书（保留用户通过 PKI 工作台签发的 `custom/*` 证书）、在 `wipe_backups == true` 时清空该集群 SQLite `backups`、将集群复位为 `configured`（或 `draft`）并清空 `health_score`/`last_inspected_ms` 且关闭 `monitor_enabled`。`tags: ["stage5"]` 或执行失败绝不触碰库内证书与备份。
+2. **`playbook: "deploy"` 的 `force_reinstall` 组合约束**：
+   - `extra_vars.force_reinstall` 仅接受 JSON `Bool`，其他类型返回 `400 INVALID_ARGUMENT`。
+   - 当请求携带非空 `tags` 时，若 `extra_vars.force_reinstall == true` 或合并后集群配置变量中任一主机的 `force_reinstall` 渲染为 `"true"`，一律返回 `400 INVALID_ARGUMENT`。
+
+---
+
 ## 6. Agent 纯 `curl` 多集群全链路操作范式
 
 ```bash
@@ -114,4 +132,28 @@ JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
 curl -fsS -H "$AUTH" "$BASE/jobs/${JOB_ID}/logs?tail=30"
 curl -fsS -H "$AUTH" "$BASE/clusters/${CID}/inspections/latest"
 umask 0077 && curl -fsS -H "$AUTH" "$BASE/clusters/${CID}/backups/kubeconfig" > ~/.kube/config
+
+# 5. 参数化深度清理与只读洁净度验收
+# 5a. 标准模式全量清理（保留宿主机自有 Docker、快照、持久卷、custom/* 证书与 SQLite backups）
+JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"playbook":"cleanup","extra_vars":{"cleanup_profile":"rtkk"}}' \
+  "$BASE/clusters/${CID}/operations/run" | jq -r '.job_id')"
+
+# 5b. 通用深度清理模式（叠加卸载外部 K3s/RKE2/dpkg/Calico/Flannel 遗留，清理快照与持久卷并延迟重启）
+JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{
+    "playbook":"cleanup",
+    "extra_vars":{
+      "cleanup_profile":"universal",
+      "wipe_backups":true,
+      "wipe_storage_data":true,
+      "purge_docker":false,
+      "reboot_after_cleanup":true
+    }
+  }' "$BASE/clusters/${CID}/operations/run" | jq -r '.job_id')"
+
+# 5c. 只读洁净度验收（不改动节点与 SQLite）
+JOB_ID="$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"playbook":"cleanup","tags":["stage5"]}' \
+  "$BASE/clusters/${CID}/operations/run" | jq -r '.job_id')"
 ```

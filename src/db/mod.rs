@@ -1466,6 +1466,30 @@ impl SqliteStore {
             .await
     }
 
+    /// Atomically converges `SQLite` state after a full cluster cleanup succeeds.
+    ///
+    /// Deletes cluster orchestration certificates while preserving `custom/*` certificates,
+    /// optionally removes all managed `backups` rows when `wipe_backups` is `true`, resets cluster
+    /// health/runtime status, and disables scheduled monitoring.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] if the transaction fails.
+    pub async fn finalize_cluster_cleanup(
+        &self,
+        cluster_id: &str,
+        wipe_backups: bool,
+    ) -> Result<(), RtkkError> {
+        let cid = cluster_id.to_owned();
+        self.writer
+            .send(|reply| WriteCmd::FinalizeClusterCleanup {
+                cluster_id: cid,
+                wipe_backups,
+                reply,
+            })
+            .await
+    }
+
     /// Fetches the most recent inspection report for `cluster_id`.
     ///
     /// # Errors

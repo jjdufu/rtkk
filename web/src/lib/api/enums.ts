@@ -62,6 +62,8 @@ export type PlaybookName =
   | "cleanup"
   | "download";
 
+export type CleanupProfile = "rtkk" | "universal";
+
 export type InspectionTrigger = "manual" | "scheduled" | "post_deploy";
 
 export type InspectionStatus = "healthy" | "warn" | "critical" | "unreachable";

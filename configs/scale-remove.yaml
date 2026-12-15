@@ -14,19 +14,289 @@
   tasks:
     - name: Stop kubelet and containerd and reset kubeadm on removed Worker
       shell: |
-        set -eu
-        systemctl stop kubelet || true
-        kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock || true
-        systemctl stop containerd || true
-        rm -rf /etc/kubernetes /var/lib/kubelet /etc/cni/net.d /var/lib/cni /var/run/cilium
-        ip link delete nodelocaldns 2>/dev/null || true
-        ip link delete cilium_host 2>/dev/null || true
-        ip link delete cilium_net 2>/dev/null || true
-        ip link delete cilium_vxlan 2>/dev/null || true
-        iptables -F || true
-        iptables -t nat -F || true
-        iptables -t mangle -F || true
-        iptables -X || true
+        set -u
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        ndns_ip="$(b64d '{{ b64enc (default "169.254.20.10" .nodelocaldns_ip) }}')"
+        keep_docker="false"
+        if command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        systemctl stop kubelet.service >/dev/null 2>&1 || true
+        systemctl disable kubelet.service >/dev/null 2>&1 || true
+        if [ "$keep_docker" = "false" ]; then
+          systemctl stop containerd.service >/dev/null 2>&1 || true
+          systemctl disable containerd.service >/dev/null 2>&1 || true
+        fi
+
+        if command -v kubeadm >/dev/null 2>&1; then
+          kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock >/dev/null 2>&1 || true
+        fi
+
+        if [ "$keep_docker" = "true" ] && command -v ctr >/dev/null 2>&1; then
+          for tid in $(ctr -n k8s.io tasks ls -q 2>/dev/null || true); do
+            ctr -n k8s.io tasks kill --signal SIGKILL "$tid" >/dev/null 2>&1 || true
+            ctr -n k8s.io tasks rm -f "$tid" >/dev/null 2>&1 || true
+          done
+          for cid in $(ctr -n k8s.io containers ls -q 2>/dev/null || true); do
+            ctr -n k8s.io containers rm "$cid" >/dev/null 2>&1 || true
+          done
+        fi
+
+        build_skip_pids() {
+          skip=" $$ ${PPID:-0} "
+          cur="${PPID:-0}"
+          depth=0
+          while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+            nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+            case "$nxt" in
+              ''|*[!0-9]*) break ;;
+            esac
+            case "$skip" in
+              *" $nxt "*) break ;;
+            esac
+            skip="${skip}${nxt} "
+            cur="$nxt"
+            depth=$((depth + 1))
+          done
+          printf '%s' "$skip"
+        }
+
+        find_worker_pids() {
+          skip_pids="$(build_skip_pids)"
+          for pdir in /proc/[0-9]*; do
+            [ -d "$pdir" ] || continue
+            pid="${pdir#/proc/}"
+            case "$skip_pids" in
+              *" $pid "*) continue ;;
+            esac
+            [ -r "$pdir/cmdline" ] || continue
+            argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+            [ -n "$argv0" ] || continue
+            base="${argv0##*/}"
+            matched="false"
+            case "$base" in
+              kubelet|kube-proxy|cilium-agent|cilium-envoy|node-cache)
+                matched="true" ;;
+              containerd-shim*)
+                if [ "$keep_docker" = "false" ]; then
+                  matched="true"
+                else
+                  args="$(tr '\000' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+                  case " $args " in
+                    *" -namespace k8s.io "*|*" -namespace=k8s.io "*) matched="true" ;;
+                  esac
+                  if [ "$matched" = "false" ] && [ -r "$pdir/cgroup" ] && grep -q 'kubepods' "$pdir/cgroup" 2>/dev/null; then
+                    matched="true"
+                  fi
+                fi ;;
+            esac
+            if [ "$matched" = "true" ]; then
+              printf '%s\n' "$pid"
+            fi
+          done
+        }
+
+        pids="$(find_worker_pids)"
+        if [ -n "$pids" ]; then
+          for pid in $pids; do
+            kill -TERM "$pid" 2>/dev/null || true
+          done
+          sleep 2
+          rem_pids="$(find_worker_pids)"
+          for pid in $rem_pids; do
+            kill -KILL "$pid" 2>/dev/null || true
+          done
+        fi
+
+        decode_mount_path() {
+          printf '%s\n' "$1" | awk '{
+            s = $0
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\012/, "\n", s)
+            n = split(s, parts, /\\134/)
+            out = parts[1]
+            for (i = 2; i <= n; i++) out = out "\\" parts[i]
+            printf "%s", out
+          }'
+        }
+
+        awk -v keep_dk="$keep_docker" '
+          {
+            m = $2
+            if (m ~ /^(\/var\/lib\/kubelet(\/|$)|\/run\/cilium(\/|$)|\/var\/run\/cilium(\/|$)|\/run\/netns\/cni-|\/var\/run\/netns\/cni-|\/var\/lib\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$)|\/run\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$))/) {
+              print m
+            } else if (keep_dk == "false" && m ~ /^(\/var\/lib\/containerd(\/|$)|\/run\/containerd(\/|$))/) {
+              print m
+            }
+          }
+        ' /proc/mounts 2>/dev/null | LC_ALL=C sort -ru | while IFS= read -r enc_mnt; do
+          [ -n "$enc_mnt" ] || continue
+          mnt="$(decode_mount_path "$enc_mnt")"
+          [ -n "$mnt" ] || continue
+          umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+        done
+
+        cilium_devs=""
+        if [ -d /sys/fs/bpf/cilium/devices ]; then
+          for d in /sys/fs/bpf/cilium/devices/*; do
+            [ -e "$d" ] || continue
+            cilium_devs="${cilium_devs} ${d##*/}"
+          done
+        fi
+        if command -v bpftool >/dev/null 2>&1 && [ -d /sys/fs/bpf/cilium ]; then
+          find /sys/fs/bpf/cilium -type f 2>/dev/null | while IFS= read -r pin; do
+            [ -n "$pin" ] || continue
+            bpftool link detach pinned "$pin" >/dev/null 2>&1 || true
+          done
+        fi
+        rm -rf /sys/fs/bpf/cilium /sys/fs/bpf/cilium_* /sys/fs/bpf/tc/globals/cilium_* /sys/fs/bpf/xdp/globals/cilium_* 2>/dev/null || true
+
+        for devpath in /sys/class/net/*; do
+          [ -e "$devpath" ] || continue
+          dev="${devpath##*/}"
+          [ "$dev" = "lo" ] && continue
+          has_cilium_tc="false"
+          case " $cilium_devs " in
+            *" $dev "*) has_cilium_tc="true" ;;
+          esac
+          if [ "$has_cilium_tc" = "false" ] && command -v tc >/dev/null 2>&1; then
+            if tc filter show dev "$dev" ingress 2>/dev/null | grep -qiE 'cilium|bpf' || \
+               tc filter show dev "$dev" egress 2>/dev/null | grep -qiE 'cilium|bpf'; then
+              has_cilium_tc="true"
+            fi
+          fi
+          if [ "$has_cilium_tc" = "true" ] && command -v tc >/dev/null 2>&1; then
+            tc qdisc del dev "$dev" clsact 2>/dev/null || true
+          fi
+          if ip -d link show dev "$dev" 2>/dev/null | grep -q 'xdp'; then
+            ip link set dev "$dev" xdp off 2>/dev/null || true
+            ip link set dev "$dev" xdpgeneric off 2>/dev/null || true
+          fi
+        done
+
+        for tbl in 200 2004 2005; do
+          ip route flush table "$tbl" 2>/dev/null || true
+          ip -6 route flush table "$tbl" 2>/dev/null || true
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip -6 rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+        done
+
+        for iface in cilium_host cilium_net cilium_vxlan cilium_geneve cilium_health nodelocaldns; do
+          ip link delete "$iface" 2>/dev/null || true
+        done
+        ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 ~ /^(lxc_health|lxc[0-9a-f]+)$/) print $2}' | while IFS= read -r lxc_if; do
+          [ -n "$lxc_if" ] && ip link delete "$lxc_if" 2>/dev/null || true
+        done
+
+        for ipt in iptables ip6tables; do
+          command -v "$ipt" >/dev/null 2>&1 || continue
+          for ch in INPUT FORWARD OUTPUT; do
+            "$ipt" -P "$ch" ACCEPT 2>/dev/null || true
+          done
+          if command -v "${ipt}-save" >/dev/null 2>&1 && command -v "${ipt}-restore" >/dev/null 2>&1; then
+            raw_file="/tmp/.rtkk-ipt-${ipt}.raw.$$"
+            clean_file="/tmp/.rtkk-ipt-${ipt}.clean.$$"
+            "${ipt}-save" > "$raw_file" 2>/dev/null || true
+            if [ -s "$raw_file" ] && grep -qx 'COMMIT' "$raw_file"; then
+              awk -v ndns="$ndns_ip" '
+                BEGIN {
+                  ndns_re = ndns
+                  gsub(/\./, "\\.", ndns_re)
+                }
+                ($1 == ":INPUT" || $1 == ":FORWARD" || $1 == ":OUTPUT") {
+                  $2 = "ACCEPT"
+                  print
+                  next
+                }
+                /^:(KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /^-A (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /(-j|-g) (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                index($0, "cilium_") > 0 || index($0, "nodelocaldns") > 0 { next }
+                ndns_re != "" && $0 ~ ("(^|[^0-9.])" ndns_re "([^0-9.]|$)") { next }
+                { print }
+              ' "$raw_file" > "$clean_file"
+              if [ -s "$clean_file" ] && grep -qx 'COMMIT' "$clean_file"; then
+                "${ipt}-restore" < "$clean_file" 2>/dev/null || true
+              fi
+            fi
+            rm -f "$raw_file" "$clean_file"
+          fi
+        done
+
+        if command -v nft >/dev/null 2>&1; then
+          nft list tables 2>/dev/null | awk '$1 == "table" && $3 ~ /^(kube-proxy|kube_|k8s|cilium|calico)/ {print $2 " " $3}' | while IFS=' ' read -r fam tbl; do
+            [ -n "$fam" ] && [ -n "$tbl" ] && nft delete table "$fam" "$tbl" 2>/dev/null || true
+          done
+        fi
+
+        if [ "$keep_docker" = "false" ]; then
+          rm -f /etc/systemd/system/containerd.service /usr/local/bin/containerd* /usr/local/bin/ctr /usr/local/bin/runc 2>/dev/null || true
+          rm -rf /var/lib/containerd /run/containerd /etc/containerd 2>/dev/null || true
+          rm -f /etc/modules-load.d/br_netfilter.conf /etc/modules-load.d/overlay.conf /etc/modules-load.d/nf_conntrack.conf 2>/dev/null || true
+        else
+          rm -rf /etc/containerd/certs.d 2>/dev/null || true
+          if [ -f /lib/systemd/system/containerd.service ] || [ -f /usr/lib/systemd/system/containerd.service ]; then
+            rm -f /etc/systemd/system/containerd.service /usr/local/bin/containerd* /usr/local/bin/ctr 2>/dev/null || true
+            if [ -x /usr/bin/runc ] || [ -x /usr/sbin/runc ]; then
+              rm -f /usr/local/bin/runc 2>/dev/null || true
+            fi
+            if [ -f /etc/containerd/config.toml ] && grep -qE '/etc/containerd/certs\.d|pinned_images' /etc/containerd/config.toml 2>/dev/null; then
+              if [ -f /etc/containerd/config.toml.orig ]; then
+                mv -f /etc/containerd/config.toml.orig /etc/containerd/config.toml 2>/dev/null || true
+              else
+                rm -f /etc/containerd/config.toml 2>/dev/null || true
+              fi
+            fi
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if command -v containerd >/dev/null 2>&1 && containerd config dump >/dev/null 2>&1; then
+              systemctl restart containerd >/dev/null 2>&1 || true
+            fi
+          fi
+        fi
+
+        for bin in kubeadm kubelet helm kubectl; do
+          rm -f "/usr/bin/$bin" 2>/dev/null || true
+        done
+        rm -f /etc/systemd/system/kubelet.service 2>/dev/null || true
+        rm -rf /etc/systemd/system/kubelet.service.d /etc/kubernetes /var/lib/kubelet /etc/cni /opt/cni /var/lib/cni /var/lib/cilium /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /var/log/pods /var/log/containers 2>/dev/null || true
+        rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/*cilium* 2>/dev/null || true
+        sysctl --system >/dev/null 2>&1 || true
+
+        chrony_changed="false"
+        for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
+          if [ -f "$f" ]; then
+            rm -f "$f"
+            chrony_changed="true"
+          fi
+        done
+        if [ "$chrony_changed" = "true" ]; then
+          systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
+        fi
+        timesyncd_changed="false"
+        for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
+          if [ -f "$f" ]; then
+            rm -f "$f"
+            timesyncd_changed="true"
+          fi
+        done
+        if [ "$timesyncd_changed" = "true" ]; then
+          systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
+        fi
+
+        if [ -f /etc/hosts ]; then
+          sed -i -e '/^# RTKK HOSTS START$/,/^# RTKK HOSTS END$/d' -e '/^# BEGIN RTKK HOSTS$/,/^# END RTKK HOSTS$/d' /etc/hosts 2>/dev/null || true
+        fi
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed >/dev/null 2>&1 || true
+        exit 0
       when: 'has .inventory_hostname .scale_remove_targets'
       tags: ["scale-remove"]
 

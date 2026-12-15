@@ -795,3 +795,197 @@ async fn resolve_download_path_blocks_traversal_and_symlinks() -> Result<(), Str
 
     Ok(())
 }
+
+async fn seed_cleanup_store_fixture(store: &SqliteStore, cid: &str) -> Result<(), String> {
+    store
+        .create_cluster(CreateClusterInput {
+            id: cid.to_owned(),
+            name: "cleanup-db-test".to_owned(),
+            description: String::new(),
+            status: ClusterStatus::Healthy,
+            configured: true,
+            monitor_enabled: true,
+            monitor_interval_s: 300,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for lpath in ["custom/registry-ca", "etcd/ca", "cilium/ca"] {
+        store
+            .upsert_certificate(UpsertCertificateInput {
+                cluster_id: Some(cid.to_owned()),
+                logical_path: lpath.to_owned(),
+                cn: lpath.to_owned(),
+                issuer: "test".to_owned(),
+                is_ca: true,
+                sans: vec![],
+                not_before_ms: 1_000,
+                not_after_ms: 9_999_999_999_000,
+                cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+                    .to_owned(),
+                key_pem: Some(
+                    "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n".to_owned(),
+                ),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    store
+        .upsert_encrypted_backup(
+            cid,
+            "10.0.0.11",
+            BackupCategory::Kubeconfig,
+            "nodes/10.0.0.11/kubeconfig/admin.conf",
+            b"apiVersion: v1".to_vec(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .upsert_encrypted_backup(
+            cid,
+            "10.0.0.11",
+            BackupCategory::Pki,
+            "nodes/10.0.0.11/pki/apiserver.crt",
+            b"cert-bytes".to_vec(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    store
+        .create_inspection(CreateInspectionInput {
+            cluster_id: cid.to_owned(),
+            trigger_source: InspectionTrigger::Manual,
+            status: InspectionStatus::Healthy,
+            score: 98,
+            summary_json: json!({"ok": 12}),
+            findings_json: json!([]),
+            duration_ms: 40,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn verify_scheduled_vs_manual_inspection_guard(
+    store: &SqliteStore,
+    cid: &str,
+) -> Result<(), String> {
+    store
+        .create_inspection(CreateInspectionInput {
+            cluster_id: cid.to_owned(),
+            trigger_source: InspectionTrigger::Scheduled,
+            status: InspectionStatus::Critical,
+            score: 40,
+            summary_json: json!({"ok": 1}),
+            findings_json: json!([]),
+            duration_ms: 20,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let after_sched = store
+        .get_cluster(cid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing cluster after scheduled inspection")?;
+    if after_sched.status != ClusterStatus::Configured || after_sched.health_score.is_some() {
+        return Err(format!(
+            "in-flight scheduled inspection must not overwrite reset cluster state: {after_sched:?}"
+        ));
+    }
+
+    store
+        .create_inspection(CreateInspectionInput {
+            cluster_id: cid.to_owned(),
+            trigger_source: InspectionTrigger::Manual,
+            status: InspectionStatus::Healthy,
+            score: 95,
+            summary_json: json!({"ok": 12}),
+            findings_json: json!([]),
+            duration_ms: 25,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let after_manual = store
+        .get_cluster(cid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing cluster after manual inspection")?;
+    if after_manual.status != ClusterStatus::Healthy || after_manual.health_score != Some(95) {
+        return Err(format!(
+            "manual inspection must still update cluster state: {after_manual:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finalize_cluster_cleanup_preserves_custom_certs_and_guards_scheduled_inspections()
+-> Result<(), String> {
+    let dir = TempDir::new("cleanup-finalize")?;
+    let store = SqliteStore::open(DataDirLayout::new(dir.path().join("data")))
+        .map_err(|e| e.to_string())?;
+    let cid = "cls_cleanup_db";
+    seed_cleanup_store_fixture(&store, cid).await?;
+
+    store
+        .finalize_cluster_cleanup(cid, false)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let certs = store
+        .list_certificates(Some(cid))
+        .await
+        .map_err(|e| e.to_string())?;
+    let cert_paths: Vec<&str> = certs.iter().map(|c| c.logical_path.as_str()).collect();
+    if cert_paths != vec!["custom/registry-ca"] {
+        return Err(format!(
+            "expected only custom/registry-ca retained, got {cert_paths:?}"
+        ));
+    }
+    let backups_kept = store.list_backups(cid).await.map_err(|e| e.to_string())?;
+    if backups_kept.len() != 2 {
+        return Err(format!(
+            "expected 2 backups preserved when wipe_backups=false, got {}",
+            backups_kept.len()
+        ));
+    }
+    let rec = store
+        .get_cluster(cid)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing cluster after cleanup")?;
+    if rec.status != ClusterStatus::Configured
+        || rec.health_score.is_some()
+        || rec.last_inspected_ms.is_some()
+        || rec.monitor_enabled
+    {
+        return Err(format!("unexpected cluster state after cleanup: {rec:?}"));
+    }
+
+    verify_scheduled_vs_manual_inspection_guard(&store, cid).await?;
+
+    store
+        .finalize_cluster_cleanup(cid, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let backups_wiped = store.list_backups(cid).await.map_err(|e| e.to_string())?;
+    if !backups_wiped.is_empty() {
+        return Err(format!(
+            "expected backups cleared when wipe_backups=true, got {}",
+            backups_wiped.len()
+        ));
+    }
+    let certs_after_wipe = store
+        .list_certificates(Some(cid))
+        .await
+        .map_err(|e| e.to_string())?;
+    if certs_after_wipe.len() != 1
+        || certs_after_wipe.first().map(|c| c.logical_path.as_str()) != Some("custom/registry-ca")
+    {
+        return Err(
+            "custom/* certificate must still be preserved when wipe_backups=true".to_owned(),
+        );
+    }
+    Ok(())
+}

@@ -44,8 +44,16 @@
     - name: Probe which control-plane node currently holds the cluster VIP
       shell: |
         set -eu
-        vip='{{ regexReplaceAll ":[0-9]+$" (default "" .control_plane_endpoint) "" }}'
-        if [ -n "$vip" ] && ip -o addr show | grep -Fq " ${vip}/"; then
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        ep="$(b64d '{{ b64enc (default "" .control_plane_endpoint) }}')"
+        case "$ep" in
+          \[*\]:*) vip="${ep#\[}"; vip="${vip%%\]*}" ;;
+          \[*\])   vip="${ep#\[}"; vip="${vip%\]}" ;;
+          *:*:*)   vip="$ep" ;;
+          *:*)     vip="${ep%:*}" ;;
+          *)       vip="$ep" ;;
+        esac
+        if [ -n "$vip" ] && ip -o addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) found=1} END {exit(found?0:1)}'; then
           printf '%s' '{{ .inventory_hostname }}'
         fi
       register: vip_probe_local

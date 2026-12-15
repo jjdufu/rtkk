@@ -92,8 +92,52 @@ async fn sha256_local_file_streaming(path: &Path) -> Result<String, TaskModuleEr
     .map_err(|e| TaskModuleError::Message(format!("local sha256 task join failed: {e}")))?
 }
 
+async fn resolve_cert_spec_payload(
+    store: &dyn crate::db::AssetStore,
+    cluster_id: Option<&str>,
+    cert_spec: &str,
+    raw_src: &str,
+    mode: &mut u32,
+) -> Result<CopyPayload, TaskModuleError> {
+    let (logical_path, fragment) = cert_spec.split_once('#').ok_or_else(|| {
+        TaskModuleError::Message(format!(
+            "copy: cert:// URI must specify #cert or #key fragment: '{raw_src}'"
+        ))
+    })?;
+    let pair = store
+        .get_certificate_pair(cluster_id, logical_path.trim())
+        .await
+        .map_err(|e| TaskModuleError::Message(format!("copy cert:// failed: {e}")))?
+        .ok_or_else(|| {
+            TaskModuleError::Message(format!("copy: certificate '{logical_path}' not found"))
+        })?;
+    match fragment.trim() {
+        "cert" => {
+            if pair.record.cert_pem.is_empty() {
+                return Err(TaskModuleError::Message(format!(
+                    "copy: certificate '{logical_path}' has no certificate content stored"
+                )));
+            }
+            Ok(CopyPayload::Bytes(pair.record.cert_pem.into_bytes()))
+        }
+        "key" => {
+            let key = pair.key_pem.ok_or_else(|| {
+                TaskModuleError::Message(format!(
+                    "copy: certificate '{logical_path}' has no private key stored"
+                ))
+            })?;
+            *mode &= 0o600;
+            Ok(CopyPayload::Bytes(key.into_bytes()))
+        }
+        other => Err(TaskModuleError::Message(format!(
+            "copy: unsupported cert:// fragment '#{other}' (expected #cert or #key)"
+        ))),
+    }
+}
+
 async fn resolve_controlled_copy_src(
     raw_src: &str,
+    host_vars: &Value,
     task_ctx: &TaskExecutionContext,
     mode: &mut u32,
 ) -> Result<CopyPayload, TaskModuleError> {
@@ -115,33 +159,25 @@ async fn resolve_controlled_copy_src(
     }
 
     if let Some(cert_spec) = raw_src.strip_prefix("cert://") {
-        let (logical_path, fragment) = cert_spec.split_once('#').ok_or_else(|| {
-            TaskModuleError::Message(format!(
-                "copy: cert:// URI must specify #cert or #key fragment: '{raw_src}'"
-            ))
-        })?;
-        let pair = store
-            .get_certificate_pair(task_ctx.cluster_id.as_deref(), logical_path.trim())
-            .await
-            .map_err(|e| TaskModuleError::Message(format!("copy cert:// failed: {e}")))?
-            .ok_or_else(|| {
-                TaskModuleError::Message(format!("copy: certificate '{logical_path}' not found"))
-            })?;
-        return match fragment.trim() {
-            "cert" => Ok(CopyPayload::Bytes(pair.record.cert_pem.into_bytes())),
-            "key" => {
-                let key = pair.key_pem.ok_or_else(|| {
-                    TaskModuleError::Message(format!(
-                        "copy: certificate '{logical_path}' has no private key stored"
-                    ))
-                })?;
-                *mode &= 0o600;
-                Ok(CopyPayload::Bytes(key.into_bytes()))
-            }
-            other => Err(TaskModuleError::Message(format!(
-                "copy: unsupported cert:// fragment '#{other}' (expected #cert or #key)"
-            ))),
-        };
+        return resolve_cert_spec_payload(
+            store.as_ref(),
+            task_ctx.cluster_id.as_deref(),
+            cert_spec,
+            raw_src,
+            mode,
+        )
+        .await;
+    }
+
+    if let Some(pki_spec) = super::fetch::parse_diskless_pki_path(raw_src, host_vars)? {
+        return resolve_cert_spec_payload(
+            store.as_ref(),
+            task_ctx.cluster_id.as_deref(),
+            &pki_spec,
+            raw_src,
+            mode,
+        )
+        .await;
     }
 
     if let Some(secret_key) = raw_src.strip_prefix("secret://") {
@@ -196,6 +232,7 @@ fn is_controlled_copy_uri(src: &str) -> bool {
 pub(crate) async fn execute_copy(
     task: &Task,
     connector: &Connector,
+    host_vars: &Value,
     context: &gtmpl::Value,
     task_ctx: &TaskExecutionContext,
 ) -> Result<Option<TaskResult>, TaskModuleError> {
@@ -226,7 +263,7 @@ pub(crate) async fn execute_copy(
         CopyPayload::Bytes(content.as_bytes().to_vec())
     } else if let Some(raw_src) = raw_src_opt {
         if task_ctx.asset_store.is_some() || is_controlled_copy_uri(raw_src) {
-            resolve_controlled_copy_src(raw_src, task_ctx, &mut mode).await?
+            resolve_controlled_copy_src(raw_src, host_vars, task_ctx, &mut mode).await?
         } else {
             CopyPayload::LocalFile(crate::utils::expand_tilde_path(raw_src))
         }

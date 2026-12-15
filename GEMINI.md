@@ -15,10 +15,10 @@
 | [docs/MULTI_AGENT_TEAM_WORKFLOW.md](./docs/MULTI_AGENT_TEAM_WORKFLOW.md) | 五大角色独占写入路径白名单、`git worktree` 隔离与 `WT_SLOT` 端口槽规范 |
 | [docs/API_CONTRACT.md](./docs/API_CONTRACT.md) | 纯 Daemon HTTP REST（`/api/v1/*`，默认 `:19912`）、令牌鉴权、加密托管、双层锁与 SQLite SSE 契约 |
 | [docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md](./docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md) | 模块词表、纯 Daemon 根级参数、6 大前端路由、公共枚举与 `RTKK_*` 环境变量全集 |
-| [docs/standards/A4-API-CONTRACT-INDEX.md](./docs/standards/A4-API-CONTRACT-INDEX.md) | Daemon 61 条路由契约索引表（由 `scripts/check_routes.py` 双向强校验） |
+| [docs/standards/A4-API-CONTRACT-INDEX.md](./docs/standards/A4-API-CONTRACT-INDEX.md) | Daemon 62 条路由契约索引表（由 `scripts/check_routes.py` 双向强校验） |
 | [docs/standards/A5-TEST-FIXTURES-AND-GATES.md](./docs/standards/A5-TEST-FIXTURES-AND-GATES.md) | 确定性测试夹具生成规范与 `scripts/gate/lib.sh` 断言函数手册 |
 | [docs/standards/A6-DEPENDENCY-BASELINE.md](./docs/standards/A6-DEPENDENCY-BASELINE.md) | Rust 与 Web 锁定依赖基线及许可证准入清单 |
-| [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](./docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | `C01`～`C42` 能力需求追踪矩阵（由 `scripts/check_traceability.py` 核验） |
+| [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](./docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | `C01`～`C45` 能力需求追踪矩阵（由 `scripts/check_traceability.py` 核验） |
 | [plans/README.md](./plans/README.md) | 分阶段演进实施方案仓与历史基线归档索引（与 `docs/` 严格动静分离） |
 
 ---

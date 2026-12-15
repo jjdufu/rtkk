@@ -229,12 +229,32 @@ fn merge_hashmap_vars_sorted(
     }
 }
 
+fn is_role_reachable(adj: &BTreeMap<String, BTreeSet<String>>, start: &str, target: &str) -> bool {
+    let mut stack = vec![start];
+    let mut visited = BTreeSet::new();
+    while let Some(curr) = stack.pop() {
+        if curr == target {
+            return true;
+        }
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(nexts) = adj.get(curr) {
+            for next in nexts {
+                stack.push(next.as_str());
+            }
+        }
+    }
+    false
+}
+
 fn build_simple_role_parent_to_child_order(
     roles_map: &HashMap<String, Vec<String>>,
     hosts_map: &HashMap<String, Value>,
     extra_groups: &HashMap<String, GroupConfig>,
 ) -> Vec<String> {
     let mut all_roles: BTreeSet<String> = BTreeSet::new();
+    all_roles.insert("k8s_cluster".to_string());
     for rname in roles_map.keys() {
         if rname != "all" {
             all_roles.insert(rname.clone());
@@ -269,6 +289,19 @@ fn build_simple_role_parent_to_child_order(
                 let deg = in_degree.entry(member.clone()).or_default();
                 *deg = deg.saturating_add(1);
             }
+        }
+    }
+
+    for child in ["kube_control_plane", "kube_node"] {
+        if all_roles.contains(child)
+            && !is_role_reachable(&children_adj, child, "k8s_cluster")
+            && children_adj
+                .entry("k8s_cluster".to_string())
+                .or_default()
+                .insert(child.to_string())
+        {
+            let deg = in_degree.entry(child.to_string()).or_default();
+            *deg = deg.saturating_add(1);
         }
     }
 
@@ -372,6 +405,22 @@ fn resolve_simple_inventory(
         let hosts = resolve_role_hosts_rec(rname, &direct_memberships, hosts_map, &mut visited)?;
         resolved_groups.insert(rname.clone(), hosts.into_iter().collect());
     }
+
+    let mut k8s_cluster_hosts: BTreeSet<String> = resolved_groups
+        .get("k8s_cluster")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for role in ["kube_control_plane", "kube_node"] {
+        if let Some(members) = resolved_groups.get(role) {
+            k8s_cluster_hosts.extend(members.iter().cloned());
+        }
+    }
+    resolved_groups.insert(
+        "k8s_cluster".to_string(),
+        k8s_cluster_hosts.into_iter().collect(),
+    );
 
     let role_parent_to_child =
         build_simple_role_parent_to_child_order(roles_map, hosts_map, extra_groups);
@@ -524,7 +573,14 @@ pub fn resolve_inventory(inventory: &Inventory) -> Result<FlatInventory, String>
     }
 
     let (topo_order, adj) = build_dependency_graph(&all_groups)?;
-    let group_hosts = resolve_group_host_sets(&all_groups, &topo_order, &adj);
+    let mut group_hosts = resolve_group_host_sets(&all_groups, &topo_order, &adj);
+    let mut k8s_cluster_hosts = group_hosts.get("k8s_cluster").cloned().unwrap_or_default();
+    for role in ["kube_control_plane", "kube_node"] {
+        if let Some(members) = group_hosts.get(role) {
+            k8s_cluster_hosts.extend(members.iter().cloned());
+        }
+    }
+    group_hosts.insert("k8s_cluster".to_string(), k8s_cluster_hosts);
     let resolved_groups = finalize_groups_map(&group_hosts);
 
     let mut parent_to_child_order = topo_order;

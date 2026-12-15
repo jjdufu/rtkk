@@ -72,8 +72,16 @@
     - name: Probe which control-plane node currently holds the cluster VIP
       shell: |
         set -eu
-        vip='{{ regexReplaceAll ":[0-9]+$" (default "" .control_plane_endpoint) "" }}'
-        if [ -n "$vip" ] && ip -o addr show | grep -Fq " ${vip}/"; then
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        ep="$(b64d '{{ b64enc (default "" .control_plane_endpoint) }}')"
+        case "$ep" in
+          \[*\]:*) vip="${ep#\[}"; vip="${vip%%\]*}" ;;
+          \[*\])   vip="${ep#\[}"; vip="${vip%\]}" ;;
+          *:*:*)   vip="$ep" ;;
+          *:*)     vip="${ep%:*}" ;;
+          *)       vip="$ep" ;;
+        esac
+        if [ -n "$vip" ] && ip -o addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) found=1} END {exit(found?0:1)}'; then
           printf '%s' '{{ .inventory_hostname }}'
         fi
       register: vip_probe_local
@@ -99,6 +107,8 @@
     - name: Re-issue kube-apiserver Etcd client certificate with existing Etcd CA
       gen_cert:
         cn: "kube-apiserver-etcd-client"
+        logical_path: "etcd/apiserver-etcd-client"
+        root_logical_path: "etcd/ca"
         out_key: "/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem"
         out_cert: "/etc/ssl/etcd/ssl/apiserver-etcd-client.pem"
         root_key: "/etc/ssl/etcd/ssl/ca.key"
@@ -333,9 +343,25 @@
       when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
       changed_when: "false"
       tags: ["cilium"]
+    - name: Fetch existing Cilium CA certificate into cilium namespace
+      fetch:
+        src: "/etc/kubernetes/pki/cilium/ca.crt"
+        dest: "pki://cilium/ca#cert"
+      run_once: true
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      tags: ["cilium"]
+    - name: Fetch existing Cilium CA private key into cilium namespace
+      fetch:
+        src: "/etc/kubernetes/pki/cilium/ca.key"
+        dest: "pki://cilium/ca#key"
+      run_once: true
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      tags: ["cilium"]
     - name: Re-issue Hubble server TLS leaf certificate with existing Cilium CA
       gen_cert:
         cn: "*.default.hubble-grpc.cilium.io"
+        logical_path: "cilium/{{ .inventory_hostname }}-hubble-server"
+        root_logical_path: "cilium/ca"
         out_key: "/etc/kubernetes/pki/cilium/hubble-server.key"
         out_cert: "/etc/kubernetes/pki/cilium/hubble-server.crt"
         root_key: "/etc/kubernetes/pki/cilium/ca.key"

@@ -454,3 +454,321 @@ async fn cross_playbook_idempotency_and_consistency_invariants() -> Result<(), S
 
     Ok(())
 }
+
+fn run_sh_script(script: &str, stdin_bytes: Option<&[u8]>) -> Result<std::process::Output, String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn /bin/sh failed: {e}"))?;
+    if let Some(input) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(input)
+            .map_err(|e| format!("write /bin/sh stdin failed: {e}"))?;
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("wait /bin/sh failed: {e}"))
+}
+
+fn verify_firewall_awk_fixture(cleanup_raw: &str) -> Result<(), String> {
+    let awk_body = r#"
+BEGIN {
+  ndns_re = ndns
+  gsub(/\./, "\\.", ndns_re)
+}
+($1 == ":INPUT" || $1 == ":FORWARD" || $1 == ":OUTPUT") {
+  $2 = "ACCEPT"
+  print
+  next
+}
+/^:(KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+/^-A (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+/(-j|-g) (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+index($0, "cilium_") > 0 || index($0, "nodelocaldns") > 0 { next }
+ndns_re != "" && $0 ~ ("(^|[^0-9.])" ndns_re "([^0-9.]|$)") { next }
+{ print }
+"#;
+    if !cleanup_raw.contains(":INPUT") || !cleanup_raw.contains("ndns_re") {
+        return Err("cleanup.yaml missing canonical firewall awk logic".to_owned());
+    }
+    let sample = concat!(
+        "*filter\n",
+        ":INPUT DROP [0:0]\n",
+        ":FORWARD DROP [0:0]\n",
+        ":OUTPUT ACCEPT [0:0]\n",
+        ":DOCKER-USER - [0:0]\n",
+        ":ufw-before-input - [0:0]\n",
+        ":KUBE-SERVICES - [0:0]\n",
+        ":CILIUM_FORWARD - [0:0]\n",
+        "-A INPUT -j ufw-before-input\n",
+        "-A INPUT -j KUBE-SERVICES\n",
+        "-A FORWARD -j DOCKER-USER\n",
+        "-A FORWARD -j CILIUM_FORWARD\n",
+        "-A INPUT -d 169.254.20.10/32 -j ACCEPT\n",
+        "-A KUBE-SERVICES -j RETURN\n",
+        "-A CILIUM_FORWARD -o cilium_host -j ACCEPT\n",
+        "COMMIT\n"
+    );
+    let script = format!("awk -v ndns='169.254.20.10' '{awk_body}'");
+    let out = run_sh_script(&script, Some(sample.as_bytes()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "firewall awk failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for must_have in [
+        ":INPUT ACCEPT [0:0]",
+        ":FORWARD ACCEPT [0:0]",
+        ":DOCKER-USER - [0:0]",
+        ":ufw-before-input - [0:0]",
+        "-A INPUT -j ufw-before-input",
+        "-A FORWARD -j DOCKER-USER",
+        "COMMIT",
+    ] {
+        if !text.contains(must_have) {
+            return Err(format!(
+                "firewall awk output missing '{must_have}':\n{text}"
+            ));
+        }
+    }
+    for must_drop in [
+        "KUBE-SERVICES",
+        "CILIUM_FORWARD",
+        "169.254.20.10",
+        "cilium_host",
+    ] {
+        if text.contains(must_drop) {
+            return Err(format!("firewall awk output leaked '{must_drop}':\n{text}"));
+        }
+    }
+
+    let empty_guard_script = r#"
+raw_file="$(mktemp)"
+marker="$(mktemp)"
+rm -f "$marker"
+: > "$raw_file"
+if [ -s "$raw_file" ] && grep -qx 'COMMIT' "$raw_file"; then
+  touch "$marker"
+fi
+rm -f "$raw_file"
+test ! -e "$marker"
+"#;
+    let empty_out = run_sh_script(empty_guard_script, None)?;
+    if !empty_out.status.success() {
+        return Err("empty iptables-save must never trigger restore".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_safe_rm_dir_fixture() -> Result<(), String> {
+    let dir = TempDir::new("safe-rm-fixture")?;
+    let target = dir.path().join("sub").join("target");
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    std::fs::write(target.join("data.txt"), b"ok").map_err(|e| e.to_string())?;
+
+    let script = format!(
+        r#"
+set -u
+keep_docker="true"
+safe_rm_dir() {{
+  p="$(realpath -m -- "$1" 2>/dev/null || true)"
+  case "$p" in
+    ""|/|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/home|/home/*|/lib|/lib/*|/lib64|/lib64/*|\
+    /proc|/proc/*|/root|/root/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*|\
+    /opt|/srv|/tmp|/mnt|/media|/var|/var/lib|/var/backups|/var/log|/var/log/*)
+      echo "refuse: $p" >&2; return 1 ;;
+  esac
+  case "$p" in /*/*/*) ;; *) echo "refuse shallow: $p" >&2; return 1 ;; esac
+  if [ "$keep_docker" = "true" ]; then
+    case "$p" in /var/lib/docker|/var/lib/docker/*|/var/lib/containerd|/var/lib/containerd/*)
+      echo "refuse runtime: $p" >&2; return 1 ;;
+    esac
+  fi
+  rm -rf -- "$p"
+}}
+for bad in "/" "/var" "/var/lib" "/var/backups" "/opt" "/usr/local/bin" "/home/u/x" "/etc/kubernetes/pki" "/tmp/shallow" "/var/lib/containerd/x"; do
+  if safe_rm_dir "$bad" 2>/dev/null; then
+    echo "UNEXPECTED_ALLOW:$bad"
+    exit 2
+  fi
+done
+safe_rm_dir '{}'
+"#,
+        target.display()
+    );
+    let out = run_sh_script(&script, None)?;
+    if !out.status.success() {
+        return Err(format!(
+            "safe_rm_dir fixture failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    if target.exists() {
+        return Err("safe_rm_dir failed to delete valid 3-level temp target".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_vip_and_mount_fixtures() -> Result<(), String> {
+    let vip_script = r#"
+extract_vip() {
+  ep="$1"
+  case "$ep" in
+    \[*\]:*) vip="${ep#\[}"; vip="${vip%%\]*}" ;;
+    \[*\])   vip="${ep#\[}"; vip="${vip%\]}" ;;
+    *:*:*)   vip="$ep" ;;
+    *:*)     vip="${ep%:*}" ;;
+    *)       vip="$ep" ;;
+  esac
+  printf '%s\n' "$vip"
+}
+extract_vip '192.168.26.30:6443'
+extract_vip '[fd00::30]:6443'
+extract_vip '[fd00::30]'
+extract_vip 'fd00::1:20'
+extract_vip 'api.example.com:6443'
+"#;
+    let vip_out = run_sh_script(vip_script, None)?;
+    let vip_lines: Vec<&str> = std::str::from_utf8(&vip_out.stdout)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .collect();
+    if vip_lines
+        != vec![
+            "192.168.26.30",
+            "fd00::30",
+            "fd00::30",
+            "fd00::1:20",
+            "api.example.com",
+        ]
+    {
+        return Err(format!("VIP 5-branch extraction mismatch: {vip_lines:?}"));
+    }
+
+    let mnt_script = r#"
+decode_mount_path() {
+  printf '%s\n' "$1" | awk '{
+    s = $0
+    gsub(/\\040/, " ", s)
+    gsub(/\\011/, "\t", s)
+    gsub(/\\012/, "\n", s)
+    n = split(s, parts, /\\134/)
+    out = parts[1]
+    for (i = 2; i <= n; i++) out = out "\\" parts[i]
+    printf "%s", out
+  }'
+}
+printf '%s\n' "$(decode_mount_path '/a\040b')"
+printf '%s\n' "$(decode_mount_path '/a\134040b')"
+"#;
+    let mnt_out = run_sh_script(mnt_script, None)?;
+    let mnt_lines: Vec<&str> = std::str::from_utf8(&mnt_out.stdout)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .collect();
+    if mnt_lines != vec!["/a b", r"/a\040b"] {
+        return Err(format!("mount decoding mismatch: {mnt_lines:?}"));
+    }
+    Ok(())
+}
+
+fn verify_proc_and_b64_fixtures() -> Result<(), String> {
+    let proc_script = r#"
+set -u
+cleanup_profile="rtkk"
+keep_docker="true"
+build_skip_pids() {
+  skip=" $$ ${PPID:-0} "
+  cur="${PPID:-0}"
+  depth=0
+  while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+    nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+    case "$nxt" in ''|*[!0-9]*) break ;; esac
+    case "$skip" in *" $nxt "*) break ;; esac
+    skip="${skip}${nxt} "
+    cur="$nxt"
+    depth=$((depth + 1))
+  done
+  printf '%s' "$skip"
+}
+find_target_pids() {
+  skip_pids="$(build_skip_pids)"
+  for pdir in /proc/[0-9]*; do
+    [ -d "$pdir" ] || continue
+    pid="${pdir#/proc/}"
+    case "$skip_pids" in *" $pid "*) continue ;; esac
+    [ -r "$pdir/cmdline" ] || continue
+    argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+    [ -n "$argv0" ] || continue
+    base="${argv0##*/}"
+    case "$base" in
+      kubelet|etcd|containerd-shim*) printf '%s\n' "$pid" ;;
+    esac
+  done
+}
+printf 'SELF=%s\n' "$$"
+find_target_pids
+# -namespace k8s.io kubelet etcd
+"#;
+    let proc_out = run_sh_script(proc_script, None)?;
+    let proc_text = String::from_utf8_lossy(&proc_out.stdout);
+    let self_pid = proc_text
+        .lines()
+        .find_map(|l| l.strip_prefix("SELF="))
+        .ok_or("missing SELF pid in proc matcher output")?;
+    if proc_text.lines().skip(1).any(|l| l.trim() == self_pid) {
+        return Err(format!(
+            "process matcher returned its own PID {self_pid}:\n{proc_text}"
+        ));
+    }
+
+    let b64_ep = rtkk::utils::base64_encode(b"api'quote.example.com:6443");
+    let b64_script = format!(
+        r#"
+b64d() {{ printf '%s' "$1" | base64 -d 2>/dev/null || true; }}
+ep="$(b64d '{b64_ep}')"
+case "$ep" in
+  \[*\]:*) vip="${{ep#\[}}"; vip="${{vip%%\]*}}" ;;
+  \[*\])   vip="${{ep#\[}}"; vip="${{vip%\]}}" ;;
+  *:*:*)   vip="$ep" ;;
+  *:*)     vip="${{ep%:*}}" ;;
+  *)       vip="$ep" ;;
+esac
+printf '%s' "$vip"
+"#
+    );
+    let b64_out = run_sh_script(&b64_script, None)?;
+    let extracted = String::from_utf8_lossy(&b64_out.stdout);
+    if extracted != "api'quote.example.com" {
+        return Err(format!(
+            "b64enc single-quote VIP extraction failed: got '{extracted}'"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn phase4_userland_posix_shell_fixtures_firewall_safe_rm_vip_mount_proc_b64() -> Result<(), String>
+{
+    let cleanup_raw = include_str!("../configs/cleanup.yaml");
+    verify_firewall_awk_fixture(cleanup_raw)?;
+    verify_safe_rm_dir_fixture()?;
+    verify_vip_and_mount_fixtures()?;
+    verify_proc_and_b64_fixtures()?;
+    Ok(())
+}

@@ -18,11 +18,16 @@ import { fetchClusterConfig } from "../../lib/api/clusters";
 import {
   HARDEN_TAG_OPTIONS,
   isTerminalJobStatus,
+  type CleanupProfile,
   type JobStatus,
   type PlaybookName,
 } from "../../lib/api/enums";
 import { cancelJobById, fetchClusterJobs, type JobSummary } from "../../lib/api/jobs";
-import { startPlaybookOperation, startPrepHosts } from "../../lib/api/operations";
+import {
+  startPlaybookOperation,
+  startPrepHosts,
+  type CleanupExtraVars,
+} from "../../lib/api/operations";
 import { triggerBackupsArchiveDownload } from "../../lib/api/pki";
 import { formatDurationMs, formatTimestampMs } from "../../lib/format";
 import { buildJobPath } from "../../modules/registry";
@@ -44,6 +49,10 @@ export interface ClusterDeployTabProps {
 }
 
 type DeployMode = "deploy" | "registry" | "addons" | "check" | "prep_hosts";
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 function jobStatusLabel(status: JobStatus): string {
   switch (status) {
@@ -72,6 +81,8 @@ export function ClusterDeployTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [workerHosts, setWorkerHosts] = useState<string[]>([]);
+  const [etcdSnapshotDir, setEtcdSnapshotDir] = useState("/var/backups/etcd");
+  const [openebsBasePath, setOpenebsBasePath] = useState("/var/openebs/local");
 
   const [deployOpen, setDeployOpen] = useState(false);
   const [deployMode, setDeployMode] = useState<DeployMode>("deploy");
@@ -87,9 +98,15 @@ export function ClusterDeployTab({
   const [scaleAddHosts, setScaleAddHosts] = useState<Set<string>>(new Set());
   const [scaleRemoveHosts, setScaleRemoveHosts] = useState<Set<string>>(new Set());
 
-  const [confirmAction, setConfirmAction] = useState<
-    "cleanup" | "force_deploy" | "scale_remove" | null
-  >(null);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleanupProfile, setCleanupProfile] = useState<CleanupProfile>("rtkk");
+  const [wipeBackups, setWipeBackups] = useState(false);
+  const [wipeStorageData, setWipeStorageData] = useState(false);
+  const [purgeDocker, setPurgeDocker] = useState(false);
+  const [rebootAfterCleanup, setRebootAfterCleanup] = useState(false);
+  const [cleanupPhrase, setCleanupPhrase] = useState("");
+
+  const [confirmAction, setConfirmAction] = useState<"force_deploy" | "scale_remove" | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -118,6 +135,21 @@ export function ClusterDeployTab({
       setWorkerHosts(pureWorkers);
       setScaleAddHosts((prev) => new Set(Array.from(prev).filter((h) => pureWorkers.includes(h))));
       setScaleRemoveHosts((prev) => new Set(Array.from(prev).filter((h) => pureWorkers.includes(h))));
+
+      const invVars = cfgRes.inventory["vars"];
+      const varsObj = isJsonObject(invVars) ? invVars : null;
+      const snapRaw = varsObj?.["etcd_snapshot_dir"];
+      setEtcdSnapshotDir(
+        typeof snapRaw === "string" && snapRaw.trim().length > 0
+          ? snapRaw.trim()
+          : "/var/backups/etcd",
+      );
+      const storageRaw = varsObj?.["openebs_base_path"];
+      setOpenebsBasePath(
+        typeof storageRaw === "string" && storageRaw.trim().length > 0
+          ? storageRaw.trim()
+          : "/var/openebs/local",
+      );
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.message} (${err.code})` : "运维数据加载失败");
     } finally {
@@ -133,7 +165,7 @@ export function ClusterDeployTab({
     pb: PlaybookName;
     tags?: string[];
     targetHosts?: string[];
-    extra?: Record<string, unknown>;
+    extra?: Record<string, unknown> | CleanupExtraVars;
   }) => {
     setSubmitting(true);
     try {
@@ -188,12 +220,35 @@ export function ClusterDeployTab({
     await triggerRun({ pb: "deploy" });
   };
 
+  const openCleanupDialog = () => {
+    setCleanupProfile("rtkk");
+    setWipeBackups(false);
+    setWipeStorageData(false);
+    setPurgeDocker(false);
+    setRebootAfterCleanup(false);
+    setCleanupPhrase("");
+    setCleanupOpen(true);
+  };
+
+  const handleCleanupSubmit = async () => {
+    if (cleanupPhrase.trim() !== "CLEANUP") {
+      return;
+    }
+    const extraVars: CleanupExtraVars = {
+      cleanup_profile: cleanupProfile,
+      wipe_backups: wipeBackups,
+      wipe_storage_data: wipeStorageData,
+      purge_docker: cleanupProfile === "universal" ? purgeDocker : false,
+      reboot_after_cleanup: rebootAfterCleanup,
+    };
+    setCleanupOpen(false);
+    await triggerRun({ pb: "cleanup", extra: extraVars });
+  };
+
   const handleConfirmAction = () => {
     const mode = confirmAction;
     setConfirmAction(null);
-    if (mode === "cleanup") {
-      void triggerRun({ pb: "cleanup" });
-    } else if (mode === "force_deploy") {
+    if (mode === "force_deploy") {
       void triggerRun({ pb: "deploy", extra: { force_reinstall: true } });
     } else if (mode === "scale_remove") {
       void triggerRun({ pb: "scale-remove", targetHosts: Array.from(scaleRemoveHosts) });
@@ -352,7 +407,7 @@ export function ClusterDeployTab({
                 icon: <ShieldAlert size={13} />,
                 danger: true,
                 disabled: submitting,
-                onSelect: () => setConfirmAction("cleanup"),
+                onSelect: openCleanupDialog,
               },
             ]}
           />
@@ -663,17 +718,17 @@ export function ClusterDeployTab({
       />
 
       <ConfirmModal
-        open={confirmAction === "cleanup" || confirmAction === "force_deploy"}
+        open={confirmAction === "force_deploy"}
         onOpenChange={(open) => {
           if (!open) {
             setConfirmAction(null);
           }
         }}
-        title={confirmAction === "cleanup" ? "清理集群" : "强制重装"}
+        title="强制重装"
         consequence={
           <div className="space-y-2">
             <div>
-              将在集群节点执行 <code className="font-mono-code">kubeadm reset</code> 并清理{" "}
+              将在集群节点重置组件并清理{" "}
               <code className="font-mono-code">/var/lib/etcd</code> 持久化数据，操作不可逆。
             </div>
             <div>
@@ -690,11 +745,134 @@ export function ClusterDeployTab({
         }
         requiredPhrase="CLEANUP"
         cancelLabel="取消"
-        confirmLabel={confirmAction === "cleanup" ? "清理集群" : "强制重装"}
+        confirmLabel="强制重装"
         danger
         busy={submitting}
         onConfirm={handleConfirmAction}
       />
+
+      <Dialog
+        open={cleanupOpen}
+        onOpenChange={setCleanupOpen}
+        title="清理集群"
+        footer={
+          <>
+            <Button variant="secondary" disabled={submitting} onClick={() => setCleanupOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={submitting || cleanupPhrase.trim() !== "CLEANUP"}
+              onClick={() => void handleCleanupSubmit()}
+            >
+              清理集群
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4 w-full">
+          <div className="space-y-2">
+            <p className="leading-relaxed" style={{ color: "var(--text)" }}>
+              将在节点卸载 Kubernetes、Etcd 与 Cilium 组件并复位网络规则；默认保留宿主机 Docker、节点快照、持久存储与{" "}
+              <code className="font-mono-code">custom/*</code> 证书。
+            </p>
+            <div>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Download size={13} />}
+                onClick={() => triggerBackupsArchiveDownload(clusterId)}
+              >
+                下载归档
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium" style={{ color: "var(--text)" }}>
+              清理模式
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                data-active={cleanupProfile === "rtkk" ? "true" : "false"}
+                onClick={() => {
+                  setCleanupProfile("rtkk");
+                  setPurgeDocker(false);
+                }}
+                className="rtkk-chip h-7 px-3 text-xs"
+              >
+                标准模式
+              </button>
+              <button
+                type="button"
+                data-active={cleanupProfile === "universal" ? "true" : "false"}
+                onClick={() => setCleanupProfile("universal")}
+                className="rtkk-chip h-7 px-3 text-xs"
+              >
+                通用模式
+              </button>
+            </div>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {cleanupProfile === "rtkk"
+                ? "还原 RTKK 托管组件、eBPF 挂载与策略路由，保留宿主机容器与外部发行版。"
+                : "叠加卸载 K3s、RKE2、MicroK8s、dpkg K8s 包、CRI-O 及 Calico/Flannel/IPVS 遗留。"}
+            </p>
+          </div>
+
+          <div className="space-y-3 w-full [&>label]:flex [&>label]:w-full [&_span]:break-all">
+            <Switch
+              checked={wipeBackups}
+              onChange={setWipeBackups}
+              label="快照备份"
+              description={`清除节点快照目录 ${etcdSnapshotDir} 及平台托管的全部 5 类加密备份（kubeconfig、节点 PKI、systemd、containerd、清单快照）`}
+            />
+            <Switch
+              checked={wipeStorageData}
+              onChange={setWipeStorageData}
+              label="持久存储"
+              description={
+                cleanupProfile === "universal"
+                  ? `清除本地持久卷目录 ${openebsBasePath} 及 /var/lib/longhorn、/opt/local-path-provisioner、/var/lib/rook`
+                  : `清除本地持久卷目录 ${openebsBasePath}`
+              }
+            />
+            {cleanupProfile === "universal" ? (
+              <Switch
+                checked={purgeDocker}
+                onChange={setPurgeDocker}
+                label="宿主容器"
+                description="停禁宿主机 Docker 并清空 /var/lib/docker 与 /etc/docker"
+              />
+            ) : null}
+            <Switch
+              checked={rebootAfterCleanup}
+              onChange={setRebootAfterCleanup}
+              label="自动重启"
+              description="洁净度验收通过后经系统定时器延迟 5s 异步重启节点"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="cleanup-confirm-phrase"
+              className="block mb-1.5 text-xs font-medium"
+              style={{ color: "var(--text)" }}
+            >
+              确认口令
+            </label>
+            <input
+              id="cleanup-confirm-phrase"
+              type="text"
+              value={cleanupPhrase}
+              onChange={(e) => setCleanupPhrase(e.target.value)}
+              placeholder="CLEANUP"
+              autoComplete="off"
+              className="park-input font-mono-code"
+            />
+          </div>
+        </div>
+      </Dialog>
     </div>
   );
 }

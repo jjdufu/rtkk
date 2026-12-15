@@ -1,6 +1,14 @@
 import type { AsyncJobSpawnResponse } from "./artifacts";
 import { apiRequest } from "./client";
-import type { PlaybookName } from "./enums";
+import type { CleanupProfile, PlaybookName } from "./enums";
+
+export interface CleanupExtraVars {
+  cleanup_profile: CleanupProfile;
+  wipe_backups: boolean;
+  wipe_storage_data: boolean;
+  purge_docker: boolean;
+  reboot_after_cleanup: boolean;
+}
 
 export interface PlaybookCatalogItem {
   name: PlaybookName;
@@ -36,7 +44,7 @@ export interface RunPlaybookPayload {
   tags?: string[];
   forks?: number;
   target_hosts?: string[];
-  extra_vars?: Record<string, unknown>;
+  extra_vars?: Record<string, unknown> | CleanupExtraVars;
 }
 
 export function fetchPlaybooks(signal?: AbortSignal): Promise<ListPlaybooksResponse> {

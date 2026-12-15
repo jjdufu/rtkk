@@ -1,100 +1,840 @@
-- name: Play 1 - Cleanup Kubernetes and related components on cluster nodes
+- name: Play 1 - Six-Stage Deep Cleanup on Kubernetes Cluster Nodes
   hosts: k8s_cluster
   tasks:
-    - name: Stop and disable kubelet service
-      systemd:
-        name: kubelet
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Stop and disable etcd snapshot timer
-      systemd:
-        name: rtkk-etcd-snapshot.timer
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Stop and disable etcd service
-      systemd:
-        name: etcd
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Stop and disable containerd service
-      systemd:
-        name: containerd
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Run kubeadm reset
-      shell: "kubeadm reset -f || true"
-      ignore_errors: true
-    - name: Unmount all kubelet mounts
-      shell: 'mount | grep kubelet | cut -d" " -f3 | xargs -r umount || true'
-      ignore_errors: true
-    - name: Clean up systemd unit files
-      shell: "rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/containerd.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer && systemctl daemon-reload"
-      ignore_errors: true
-    - name: Clean up all Kubernetes and etcd files and directories
-      shell: "rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /etc/cni /opt/cni /var/log/pods /var/log/containers /etc/containerd /var/run/calico /var/run/cilium /var/run/node-cache /etc/apiserver /etc/sysctl.d/99-kubernetes.conf"
-      ignore_errors: true
-    - name: Clean up binaries
-      shell: "rm -f /usr/local/bin/containerd* /usr/local/bin/ctr /usr/local/bin/runc /usr/local/bin/etcd* /usr/bin/kubeadm /usr/bin/kubelet /usr/bin/kubectl /usr/bin/helm"
-      ignore_errors: true
-    - name: Reset iptables rules including raw table
-      shell: "iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -t raw -F && iptables -X && iptables -t nat -X && iptables -t mangle -X && iptables -t raw -X || true"
-      ignore_errors: true
-    - name: Remove Cilium and NodeLocalDNS virtual network interfaces
+    - name: Stage 1 - Uninstall External Kubernetes Distributions and Packages (universal profile)
       shell: |
-        for iface in cilium_host cilium_net cilium_vxlan nodelocaldns; do
-          ip link delete "$iface" 2>/dev/null || true
-        done
-        for iface in $(ip -o link show | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -E '^lxc' || true); do
-          ip link delete "$iface" 2>/dev/null || true
-        done
-      ignore_errors: true
-    - name: Remove control plane VIP from network interface
-      shell: |
-        vip='{{ index (splitList ":" .control_plane_endpoint) 0 }}'
-        if [ -n "$vip" ]; then
-          iface='{{ default "" .vip_interface }}'
-          if [ -z "$iface" ] || [ "$iface" = "auto" ]; then
-            iface="$(ip -o -4 addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) {sub(/@.*/,"",$2); print $2; exit}}')"
+        set -u
+        for script in /usr/local/bin/k3s-uninstall.sh /usr/local/bin/k3s-agent-uninstall.sh /usr/local/bin/rke2-uninstall.sh /usr/bin/rke2-uninstall.sh; do
+          if [ -x "$script" ]; then
+            "$script" >/dev/null 2>&1 || true
           fi
-          if [ -n "$iface" ]; then
-            ip addr del "${vip}/32" dev "$iface" 2>/dev/null || true
+        done
+        if command -v snap >/dev/null 2>&1 && snap list microk8s >/dev/null 2>&1; then
+          if command -v microk8s >/dev/null 2>&1; then
+            microk8s reset >/dev/null 2>&1 || true
+          fi
+          snap remove --purge microk8s >/dev/null 2>&1 || true
+        fi
+        installed_pkgs=""
+        for pkg in kubeadm kubelet kubectl kubernetes-cni cri-tools; do
+          if dpkg -s "$pkg" >/dev/null 2>&1; then
+            installed_pkgs="${installed_pkgs:+$installed_pkgs }$pkg"
+          fi
+        done
+        if [ -n "$installed_pkgs" ]; then
+          if command -v apt-mark >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            apt-mark unhold $installed_pkgs >/dev/null 2>&1 || true
+          fi
+          if command -v apt-get >/dev/null 2>&1; then
+            # shellcheck disable=SC2086
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 purge -y $installed_pkgs >/dev/null 2>&1 || true
           fi
         fi
-      ignore_errors: true
-    - name: Remove managed hosts block from /etc/hosts
-      shell: "sed -i -e '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' -e '/# BEGIN RTKK HOSTS/,/# END RTKK HOSTS/d' /etc/hosts || true"
-      ignore_errors: true
-    - name: Remove temporary images upload tars
-      shell: "rm -f /tmp/rtkk_img_*.tar"
-      ignore_errors: true
-    - name: Remove local fetched PKI directory
-      shell: 'rm -rf {{ default "./pki" .pki_dir }} || true'
-      delegate_to: localhost
-      run_once: true
-      ignore_errors: true
+        rm -f /lib/systemd/system/kubelet.service /lib/systemd/system/kubelet.service.d/* /usr/lib/systemd/system/kubelet.service /usr/lib/systemd/system/kubelet.service.d/* /etc/default/kubelet /etc/crictl.yaml 2>/dev/null || true
+        rm -rf /lib/systemd/system/kubelet.service.d /usr/lib/systemd/system/kubelet.service.d 2>/dev/null || true
+        exit 0
+      when: 'eq (printf "%v" (default "rtkk" .cleanup_profile)) "universal"'
+      tags: ["stage1"]
 
-- name: Play 2 - Cleanup external Etcd nodes
+    - name: Stage 2 - Stop Services, Terminate K8s Processes, and Reverse Unmount
+      shell: |
+        set -u
+        cleanup_profile='{{ default "rtkk" .cleanup_profile }}'
+        purge_docker='{{ eq (printf "%v" (default false .purge_docker)) "true" }}'
+        keep_docker="false"
+        if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+          keep_docker="false"
+        elif command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        for unit in kubelet.service rtkk-etcd-snapshot.timer rtkk-etcd-snapshot.service etcd.service; do
+          systemctl stop "$unit" >/dev/null 2>&1 || true
+          systemctl disable "$unit" >/dev/null 2>&1 || true
+        done
+        if [ "$cleanup_profile" = "universal" ]; then
+          for unit in k3s.service k3s-agent.service rke2-server.service rke2-agent.service crio.service cri-docker.service cri-docker.socket; do
+            systemctl stop "$unit" >/dev/null 2>&1 || true
+            systemctl disable "$unit" >/dev/null 2>&1 || true
+          done
+        fi
+        if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+          for unit in docker.service docker.socket; do
+            systemctl stop "$unit" >/dev/null 2>&1 || true
+            systemctl disable "$unit" >/dev/null 2>&1 || true
+          done
+        fi
+        if [ "$keep_docker" = "false" ]; then
+          systemctl stop containerd.service >/dev/null 2>&1 || true
+          systemctl disable containerd.service >/dev/null 2>&1 || true
+        fi
+
+        if command -v kubeadm >/dev/null 2>&1; then
+          kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock >/dev/null 2>&1 || true
+        fi
+
+        if [ "$keep_docker" = "true" ] && command -v ctr >/dev/null 2>&1; then
+          for tid in $(ctr -n k8s.io tasks ls -q 2>/dev/null || true); do
+            ctr -n k8s.io tasks kill --signal SIGKILL "$tid" >/dev/null 2>&1 || true
+            ctr -n k8s.io tasks rm -f "$tid" >/dev/null 2>&1 || true
+          done
+          for cid in $(ctr -n k8s.io containers ls -q 2>/dev/null || true); do
+            ctr -n k8s.io containers rm "$cid" >/dev/null 2>&1 || true
+          done
+        fi
+
+        build_skip_pids() {
+          skip=" $$ ${PPID:-0} "
+          cur="${PPID:-0}"
+          depth=0
+          while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+            nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+            case "$nxt" in
+              ''|*[!0-9]*) break ;;
+            esac
+            case "$skip" in
+              *" $nxt "*) break ;;
+            esac
+            skip="${skip}${nxt} "
+            cur="$nxt"
+            depth=$((depth + 1))
+          done
+          printf '%s' "$skip"
+        }
+
+        find_target_pids() {
+          skip_pids="$(build_skip_pids)"
+          for pdir in /proc/[0-9]*; do
+            [ -d "$pdir" ] || continue
+            pid="${pdir#/proc/}"
+            case "$skip_pids" in
+              *" $pid "*) continue ;;
+            esac
+            [ -r "$pdir/cmdline" ] || continue
+            argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+            [ -n "$argv0" ] || continue
+            base="${argv0##*/}"
+            matched="false"
+            case "$base" in
+              kubelet|kube-apiserver|kube-controller-manager|kube-scheduler|kube-proxy|etcd|cilium-agent|cilium-operator*|cilium-envoy|hubble-relay|kube-vip|node-cache)
+                matched="true" ;;
+              k3s|k3s-server|k3s-agent|rke2|rke2-server|rke2-agent|crio|cri-dockerd|calico-node|flanneld)
+                if [ "$cleanup_profile" = "universal" ]; then matched="true"; fi ;;
+              containerd-shim*)
+                if [ "$keep_docker" = "false" ]; then
+                  matched="true"
+                else
+                  args="$(tr '\000' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+                  case " $args " in
+                    *" -namespace k8s.io "*|*" -namespace=k8s.io "*) matched="true" ;;
+                  esac
+                  if [ "$matched" = "false" ] && [ -r "$pdir/cgroup" ] && grep -q 'kubepods' "$pdir/cgroup" 2>/dev/null; then
+                    matched="true"
+                  fi
+                fi ;;
+            esac
+            if [ "$matched" = "true" ]; then
+              printf '%s\n' "$pid"
+            fi
+          done
+        }
+
+        pids="$(find_target_pids)"
+        if [ -n "$pids" ]; then
+          for pid in $pids; do
+            kill -TERM "$pid" 2>/dev/null || true
+          done
+          sleep 2
+          rem_pids="$(find_target_pids)"
+          for pid in $rem_pids; do
+            kill -KILL "$pid" 2>/dev/null || true
+          done
+        fi
+
+        decode_mount_path() {
+          printf '%s\n' "$1" | awk '{
+            s = $0
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\012/, "\n", s)
+            n = split(s, parts, /\\134/)
+            out = parts[1]
+            for (i = 2; i <= n; i++) out = out "\\" parts[i]
+            printf "%s", out
+          }'
+        }
+
+        awk -v prof="$cleanup_profile" -v keep_dk="$keep_docker" -v purge_dk="$purge_docker" '
+          {
+            m = $2
+            if (m ~ /^(\/var\/lib\/kubelet(\/|$)|\/run\/cilium(\/|$)|\/var\/run\/cilium(\/|$)|\/run\/netns\/cni-|\/var\/run\/netns\/cni-|\/var\/lib\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$)|\/run\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$))/) {
+              print m
+            } else if (keep_dk == "false" && m ~ /^(\/var\/lib\/containerd(\/|$)|\/run\/containerd(\/|$))/) {
+              print m
+            } else if (prof == "universal" && m ~ /^(\/var\/lib\/rancher(\/|$)|\/run\/k3s(\/|$)|\/run\/rke2(\/|$)|\/var\/snap\/microk8s(\/|$))/) {
+              print m
+            } else if (prof == "universal" && purge_dk == "true" && m ~ /^\/var\/lib\/docker(\/|$)/) {
+              print m
+            }
+          }
+        ' /proc/mounts 2>/dev/null | LC_ALL=C sort -ru | while IFS= read -r enc_mnt; do
+          [ -n "$enc_mnt" ] || continue
+          mnt="$(decode_mount_path "$enc_mnt")"
+          [ -n "$mnt" ] || continue
+          umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+        done
+        exit 0
+      tags: ["stage2"]
+
+    - name: Stage 3 - Release Linux 6.12 Cilium eBPF, Policy Routes, Interfaces, VIP, and Firewall
+      shell: |
+        set -u
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        cleanup_profile='{{ default "rtkk" .cleanup_profile }}'
+        purge_docker='{{ eq (printf "%v" (default false .purge_docker)) "true" }}'
+        host_ip="$(b64d '{{ b64enc (default "" .ip) }}')"
+        ep="$(b64d '{{ b64enc (default "" .control_plane_endpoint) }}')"
+        vip_if="$(b64d '{{ b64enc (default "" .vip_interface) }}')"
+        ndns_ip="$(b64d '{{ b64enc (default "169.254.20.10" .nodelocaldns_ip) }}')"
+
+        keep_docker="false"
+        if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+          keep_docker="false"
+        elif command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        cilium_devs=""
+        if [ -d /sys/fs/bpf/cilium/devices ]; then
+          for d in /sys/fs/bpf/cilium/devices/*; do
+            [ -e "$d" ] || continue
+            cilium_devs="${cilium_devs} ${d##*/}"
+          done
+        fi
+
+        if command -v bpftool >/dev/null 2>&1 && [ -d /sys/fs/bpf/cilium ]; then
+          find /sys/fs/bpf/cilium -type f 2>/dev/null | while IFS= read -r pin; do
+            [ -n "$pin" ] || continue
+            bpftool link detach pinned "$pin" >/dev/null 2>&1 || true
+          done
+        fi
+        rm -rf /sys/fs/bpf/cilium /sys/fs/bpf/cilium_* /sys/fs/bpf/tc/globals/cilium_* /sys/fs/bpf/xdp/globals/cilium_* 2>/dev/null || true
+
+        for devpath in /sys/class/net/*; do
+          [ -e "$devpath" ] || continue
+          dev="${devpath##*/}"
+          [ "$dev" = "lo" ] && continue
+          has_cilium_tc="false"
+          case " $cilium_devs " in
+            *" $dev "*) has_cilium_tc="true" ;;
+          esac
+          if [ "$has_cilium_tc" = "false" ] && command -v tc >/dev/null 2>&1; then
+            if tc filter show dev "$dev" ingress 2>/dev/null | grep -qiE 'cilium|bpf' || \
+               tc filter show dev "$dev" egress 2>/dev/null | grep -qiE 'cilium|bpf'; then
+              has_cilium_tc="true"
+            fi
+          fi
+          if [ "$has_cilium_tc" = "true" ] && command -v tc >/dev/null 2>&1; then
+            tc qdisc del dev "$dev" clsact 2>/dev/null || true
+          fi
+          if ip -d link show dev "$dev" 2>/dev/null | grep -q 'xdp'; then
+            ip link set dev "$dev" xdp off 2>/dev/null || true
+            ip link set dev "$dev" xdpgeneric off 2>/dev/null || true
+          fi
+        done
+
+        for tbl in 200 2004 2005; do
+          ip route flush table "$tbl" 2>/dev/null || true
+          ip -6 route flush table "$tbl" 2>/dev/null || true
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+          cnt=0
+          while [ "$cnt" -lt 64 ] && ip -6 rule del lookup "$tbl" 2>/dev/null; do
+            cnt=$((cnt + 1))
+          done
+        done
+
+        has_calico="false"
+        if [ -d /etc/calico ] || [ -d /var/lib/calico ] || \
+           ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 ~ /^(vxlan\.calico|wireguard\.cali|cali)/) found=1} END {exit(found?0:1)}'; then
+          has_calico="true"
+        fi
+
+        for iface in cilium_host cilium_net cilium_vxlan cilium_geneve cilium_health nodelocaldns; do
+          ip link delete "$iface" 2>/dev/null || true
+        done
+        ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 ~ /^(lxc_health|lxc[0-9a-f]+)$/) print $2}' | while IFS= read -r lxc_if; do
+          [ -n "$lxc_if" ] && ip link delete "$lxc_if" 2>/dev/null || true
+        done
+
+        if [ "$cleanup_profile" = "universal" ]; then
+          if command -v ipvsadm >/dev/null 2>&1; then
+            ipvsadm --clear 2>/dev/null || true
+          fi
+          for iface in vxlan.calico wireguard.cali flannel.1 flannel-v6.1 cni0 antrea-gw0 weave kube-bridge kube-dummy-if kube-ipvs0; do
+            ip link delete "$iface" 2>/dev/null || true
+          done
+          ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 ~ /^cali/) print $2}' | while IFS= read -r cali_if; do
+            [ -n "$cali_if" ] && ip link delete "$cali_if" 2>/dev/null || true
+          done
+          if [ "$has_calico" = "true" ]; then
+            ip link delete tunl0 2>/dev/null || true
+          fi
+          if [ "$purge_docker" = "true" ]; then
+            ip link delete docker0 2>/dev/null || true
+          fi
+          if command -v ipset >/dev/null 2>&1; then
+            ipset list -n 2>/dev/null | awk '/^(cali|KUBE-|CILIUM)/ {print}' | while IFS= read -r setname; do
+              [ -n "$setname" ] && ipset destroy "$setname" 2>/dev/null || true
+            done
+          fi
+        fi
+
+        case "$ep" in
+          \[*\]:*) vip="${ep#\[}"; vip="${vip%%\]*}" ;;
+          \[*\])   vip="${ep#\[}"; vip="${vip%\]}" ;;
+          *:*:*)   vip="$ep" ;;
+          *:*)     vip="${ep%:*}" ;;
+          *)       vip="$ep" ;;
+        esac
+        if [ -n "$vip" ] && [ "$vip" != "$host_ip" ]; then
+          ip -o addr show 2>/dev/null | awk -v vip="$vip" -v cfg_if="$vip_if" '
+            {
+              dev = $2; sub(/@.*/, "", dev)
+              if (cfg_if != "" && cfg_if != "auto" && dev != cfg_if) next
+              split($4, a, "/")
+              if (a[1] == vip) print dev " " $4
+            }
+          ' | while IFS=' ' read -r dev cidr; do
+            [ -n "$dev" ] && [ -n "$cidr" ] && ip addr del "$cidr" dev "$dev" 2>/dev/null || true
+          done
+        fi
+
+        for ipt in iptables ip6tables; do
+          command -v "$ipt" >/dev/null 2>&1 || continue
+          for ch in INPUT FORWARD OUTPUT; do
+            "$ipt" -P "$ch" ACCEPT 2>/dev/null || true
+          done
+          if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ] && [ "$keep_docker" = "false" ]; then
+            for tbl in filter nat mangle raw; do
+              "$ipt" -t "$tbl" -F 2>/dev/null || true
+              "$ipt" -t "$tbl" -X 2>/dev/null || true
+            done
+          elif command -v "${ipt}-save" >/dev/null 2>&1 && command -v "${ipt}-restore" >/dev/null 2>&1; then
+            raw_file="/tmp/.rtkk-ipt-${ipt}.raw.$$"
+            clean_file="/tmp/.rtkk-ipt-${ipt}.clean.$$"
+            "${ipt}-save" > "$raw_file" 2>/dev/null || true
+            if [ -s "$raw_file" ] && grep -qx 'COMMIT' "$raw_file"; then
+              awk -v ndns="$ndns_ip" '
+                BEGIN {
+                  ndns_re = ndns
+                  gsub(/\./, "\\.", ndns_re)
+                }
+                ($1 == ":INPUT" || $1 == ":FORWARD" || $1 == ":OUTPUT") {
+                  $2 = "ACCEPT"
+                  print
+                  next
+                }
+                /^:(KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /^-A (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                /(-j|-g) (KUBE-|CILIUM_|cali-|cali_|CNI-|FLANNEL-|WEAVE)/ { next }
+                index($0, "cilium_") > 0 || index($0, "nodelocaldns") > 0 { next }
+                ndns_re != "" && $0 ~ ("(^|[^0-9.])" ndns_re "([^0-9.]|$)") { next }
+                { print }
+              ' "$raw_file" > "$clean_file"
+              if [ -s "$clean_file" ] && grep -qx 'COMMIT' "$clean_file"; then
+                "${ipt}-restore" < "$clean_file" 2>/dev/null || true
+              fi
+            fi
+            rm -f "$raw_file" "$clean_file"
+          fi
+        done
+
+        if command -v nft >/dev/null 2>&1; then
+          nft list tables 2>/dev/null | awk '$1 == "table" && $3 ~ /^(kube-proxy|kube_|k8s|cilium|calico)/ {print $2 " " $3}' | while IFS=' ' read -r fam tbl; do
+            [ -n "$fam" ] && [ -n "$tbl" ] && nft delete table "$fam" "$tbl" 2>/dev/null || true
+          done
+        fi
+        exit 0
+      tags: ["stage3"]
+
+    - name: Stage 4 - Clean Filesystem, Split Runtime Recovery, Managed Configs, and Optional Wipes
+      shell: |
+        set -u
+        b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+        cleanup_profile='{{ default "rtkk" .cleanup_profile }}'
+        purge_docker='{{ eq (printf "%v" (default false .purge_docker)) "true" }}'
+        wipe_backups='{{ eq (printf "%v" (default false .wipe_backups)) "true" }}'
+        wipe_storage_data='{{ eq (printf "%v" (default false .wipe_storage_data)) "true" }}'
+        auser="$(b64d '{{ b64enc (default "" .ansible_user) }}')"
+        etcd_snap_dir="$(b64d '{{ b64enc (default "/var/backups/etcd" .etcd_snapshot_dir) }}')"
+        openebs_dir="$(b64d '{{ b64enc (default "/var/openebs/local" .openebs_base_path) }}')"
+
+        keep_docker="false"
+        if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+          keep_docker="false"
+        elif command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        safe_rm_dir() {
+          p="$(realpath -m -- "$1" 2>/dev/null || true)"
+          case "$p" in
+            ""|/|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/home|/home/*|/lib|/lib/*|/lib64|/lib64/*|\
+            /proc|/proc/*|/root|/root/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*|\
+            /opt|/srv|/tmp|/mnt|/media|/var|/var/lib|/var/backups|/var/log|/var/log/*)
+              echo "refuse: $p" >&2; return 1 ;;
+          esac
+          case "$p" in /*/*/*) ;; *) echo "refuse shallow: $p" >&2; return 1 ;; esac
+          if [ "$keep_docker" = "true" ]; then
+            case "$p" in /var/lib/docker|/var/lib/docker/*|/var/lib/containerd|/var/lib/containerd/*)
+              echo "refuse runtime: $p" >&2; return 1 ;;
+            esac
+          fi
+          rm -rf -- "$p"
+        }
+
+        if [ "$keep_docker" = "false" ]; then
+          rm -f /etc/systemd/system/containerd.service /usr/local/bin/containerd* /usr/local/bin/ctr /usr/local/bin/runc 2>/dev/null || true
+          rm -rf /var/lib/containerd /run/containerd /etc/containerd 2>/dev/null || true
+        else
+          rm -rf /etc/containerd/certs.d 2>/dev/null || true
+          if [ -f /lib/systemd/system/containerd.service ] || [ -f /usr/lib/systemd/system/containerd.service ]; then
+            rm -f /etc/systemd/system/containerd.service /usr/local/bin/containerd* /usr/local/bin/ctr 2>/dev/null || true
+            if [ -x /usr/bin/runc ] || [ -x /usr/sbin/runc ]; then
+              rm -f /usr/local/bin/runc 2>/dev/null || true
+            fi
+            if [ -f /etc/containerd/config.toml ] && grep -qE '/etc/containerd/certs\.d|pinned_images' /etc/containerd/config.toml 2>/dev/null; then
+              if [ -f /etc/containerd/config.toml.orig ]; then
+                mv -f /etc/containerd/config.toml.orig /etc/containerd/config.toml 2>/dev/null || true
+              else
+                rm -f /etc/containerd/config.toml 2>/dev/null || true
+              fi
+            fi
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if command -v containerd >/dev/null 2>&1 && containerd config dump >/dev/null 2>&1; then
+              systemctl restart containerd >/dev/null 2>&1 || true
+            fi
+          fi
+        fi
+
+        rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer 2>/dev/null || true
+        rm -rf /etc/systemd/system/kubelet.service.d 2>/dev/null || true
+        rm -f /usr/local/bin/etcd* /usr/bin/kubeadm /usr/bin/kubelet /usr/bin/kubectl /usr/bin/helm 2>/dev/null || true
+        rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /var/lib/cilium /etc/cni /opt/cni /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /etc/apiserver /var/log/pods /var/log/containers 2>/dev/null || true
+
+        rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/*cilium* 2>/dev/null || true
+        sysctl --system >/dev/null 2>&1 || true
+
+        if [ "$keep_docker" = "false" ]; then
+          rm -f /etc/modules-load.d/br_netfilter.conf /etc/modules-load.d/overlay.conf /etc/modules-load.d/nf_conntrack.conf 2>/dev/null || true
+        fi
+
+        chrony_changed="false"
+        for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
+          if [ -f "$f" ]; then
+            rm -f "$f"
+            chrony_changed="true"
+          fi
+        done
+        if [ "$chrony_changed" = "true" ]; then
+          systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
+        fi
+        timesyncd_changed="false"
+        for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
+          if [ -f "$f" ]; then
+            rm -f "$f"
+            timesyncd_changed="true"
+          fi
+        done
+        if [ "$timesyncd_changed" = "true" ]; then
+          systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
+        fi
+
+        rm -rf /root/.kube 2>/dev/null || true
+        if [ -n "$auser" ] && [ "$auser" != "root" ]; then
+          uhome="$(getent passwd "$auser" 2>/dev/null | cut -d: -f6 || true)"
+          if [ -n "$uhome" ] && [ "$uhome" != "/" ] && [ -d "$uhome/.kube" ]; then
+            rm -rf -- "$uhome/.kube" 2>/dev/null || true
+          fi
+        fi
+
+        if [ -f /etc/hosts ]; then
+          sed -i -e '/^# RTKK HOSTS START$/,/^# RTKK HOSTS END$/d' -e '/^# BEGIN RTKK HOSTS$/,/^# END RTKK HOSTS$/d' /etc/hosts 2>/dev/null || true
+        fi
+
+        rm -rf /tmp/rtkk-debs /tmp/.rtkk-containerd-* /tmp/.rtkk-etcd-* /tmp/.rtkk-cni-* /tmp/.rtkk-helm-* /tmp/.rtkk-ipt-* /tmp/.rtkk-ntp.* /tmp/.rtkk_deploy_hosts /tmp/.rtkk-tmp-* /tmp/rtkk_img_*.tar /tmp/containerd.tar.gz /tmp/etcd.tar.gz /tmp/cni-plugins.tgz /tmp/helm.tar.gz /tmp/cilium-chart.tgz /tmp/cilium.yaml.tmp /tmp/debian13-deps.tar.gz 2>/dev/null || true
+        rm -f /usr/local/bin/.rtkk-tmp-* /usr/bin/.rtkk-tmp-* 2>/dev/null || true
+
+        if [ "$cleanup_profile" = "universal" ]; then
+          had_crio="false"
+          if [ -d /etc/crio ] || [ -f /etc/systemd/system/crio.service ] || [ -f /lib/systemd/system/crio.service ] || [ -f /usr/lib/systemd/system/crio.service ] || command -v crio >/dev/null 2>&1; then
+            had_crio="true"
+          fi
+          rm -rf /etc/rancher /var/lib/rancher /run/k3s /run/rke2 /etc/calico /var/lib/calico /var/lib/flannel /run/flannel /var/run/calico /var/lib/antrea /var/lib/weave /etc/crio /run/crio /var/run/crio 2>/dev/null || true
+          rm -f /usr/local/bin/k3s* /usr/local/bin/rke2* /etc/systemd/system/crio.service* /etc/systemd/system/cri-docker.* /run/cri-dockerd.sock /etc/default/kubelet /etc/crictl.yaml 2>/dev/null || true
+          if [ "$had_crio" = "true" ] && ! command -v podman >/dev/null 2>&1; then
+            rm -rf /var/lib/containers 2>/dev/null || true
+          fi
+          if [ "$purge_docker" = "true" ]; then
+            rm -rf /var/lib/docker /etc/docker /run/docker /run/docker.sock /var/run/docker.sock 2>/dev/null || true
+          fi
+        fi
+
+        if [ "$wipe_backups" = "true" ] && [ -n "$etcd_snap_dir" ]; then
+          safe_rm_dir "$etcd_snap_dir" || true
+        fi
+        if [ "$wipe_storage_data" = "true" ]; then
+          if [ -n "$openebs_dir" ]; then
+            safe_rm_dir "$openebs_dir" || true
+          fi
+          if [ "$cleanup_profile" = "universal" ]; then
+            rm -rf /var/lib/longhorn /opt/local-path-provisioner /var/lib/rook 2>/dev/null || true
+          fi
+        fi
+
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed >/dev/null 2>&1 || true
+        exit 0
+      tags: ["stage4"]
+
+    - name: Stage 5 - Verify Zero-Residue Cleanliness on Cluster Node
+      shell: |
+        set -u
+        cleanup_profile='{{ default "rtkk" .cleanup_profile }}'
+        purge_docker='{{ eq (printf "%v" (default false .purge_docker)) "true" }}'
+        keep_docker="false"
+        if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+          keep_docker="false"
+        elif command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+          keep_docker="true"
+        fi
+
+        build_skip_pids() {
+          skip=" $$ ${PPID:-0} "
+          cur="${PPID:-0}"
+          depth=0
+          while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+            nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+            case "$nxt" in
+              ''|*[!0-9]*) break ;;
+            esac
+            case "$skip" in
+              *" $nxt "*) break ;;
+            esac
+            skip="${skip}${nxt} "
+            cur="$nxt"
+            depth=$((depth + 1))
+          done
+          printf '%s' "$skip"
+        }
+
+        find_target_pids() {
+          skip_pids="$(build_skip_pids)"
+          for pdir in /proc/[0-9]*; do
+            [ -d "$pdir" ] || continue
+            pid="${pdir#/proc/}"
+            case "$skip_pids" in
+              *" $pid "*) continue ;;
+            esac
+            [ -r "$pdir/cmdline" ] || continue
+            argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+            [ -n "$argv0" ] || continue
+            base="${argv0##*/}"
+            matched="false"
+            case "$base" in
+              kubelet|kube-apiserver|kube-controller-manager|kube-scheduler|kube-proxy|etcd|cilium-agent|cilium-operator*|cilium-envoy|hubble-relay|kube-vip|node-cache)
+                matched="true" ;;
+              k3s|k3s-server|k3s-agent|rke2|rke2-server|rke2-agent|crio|cri-dockerd|calico-node|flanneld)
+                if [ "$cleanup_profile" = "universal" ]; then matched="true"; fi ;;
+              containerd-shim*)
+                if [ "$keep_docker" = "false" ]; then
+                  matched="true"
+                else
+                  args="$(tr '\000' ' ' < "$pdir/cmdline" 2>/dev/null || true)"
+                  case " $args " in
+                    *" -namespace k8s.io "*|*" -namespace=k8s.io "*) matched="true" ;;
+                  esac
+                  if [ "$matched" = "false" ] && [ -r "$pdir/cgroup" ] && grep -q 'kubepods' "$pdir/cgroup" 2>/dev/null; then
+                    matched="true"
+                  fi
+                fi ;;
+            esac
+            if [ "$matched" = "true" ]; then
+              printf '%s\n' "$pid"
+            fi
+          done
+        }
+
+        residues=""
+        add_residue() {
+          residues="${residues:+$residues,}$1"
+        }
+
+        if [ -n "$(find_target_pids)" ]; then
+          add_residue "procs"
+        fi
+
+        if awk '
+          $2 ~ /^(\/var\/lib\/kubelet(\/|$)|\/run\/cilium(\/|$)|\/var\/run\/cilium(\/|$)|\/run\/netns\/cni-|\/var\/run\/netns\/cni-|\/var\/lib\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$)|\/run\/containerd\/io\.containerd\.runtime\.v2\.task\/k8s\.io(\/|$))/ { found=1 }
+          END { exit(found?0:1) }
+        ' /proc/mounts 2>/dev/null; then
+          add_residue "mounts"
+        fi
+
+        if ip -o link show 2>/dev/null | awk -F': ' -v prof="$cleanup_profile" '
+          {
+            sub(/@.*/, "", $2)
+            if ($2 ~ /^(cilium_host|cilium_net|cilium_vxlan|cilium_geneve|cilium_health|nodelocaldns|lxc_health|lxc[0-9a-f]+)$/) found=1
+            if (prof == "universal" && $2 ~ /^(vxlan\.calico|wireguard\.cali|cali.*|flannel\.1|flannel-v6\.1|cni0|antrea-gw0|weave|kube-bridge|kube-dummy-if|kube-ipvs0)$/) found=1
+          }
+          END { exit(found?0:1) }
+        '; then
+          add_residue "ifaces"
+        fi
+
+        if [ -e /sys/fs/bpf/cilium ]; then
+          add_residue "bpf"
+        fi
+
+        for d in /etc/kubernetes /var/lib/kubelet /etc/cni/net.d /var/lib/cni /var/lib/cilium /run/cilium /etc/etcd /etc/ssl/etcd /var/lib/etcd; do
+          if [ -e "$d" ]; then
+            add_residue "dirs"
+            break
+          fi
+        done
+
+        if [ "$keep_docker" = "true" ]; then
+          if [ -f /lib/systemd/system/containerd.service ] || [ -f /usr/lib/systemd/system/containerd.service ] || [ -f /etc/systemd/system/containerd.service ]; then
+            if ! systemctl is-active --quiet containerd 2>/dev/null; then
+              add_residue "containerd_inactive"
+            fi
+          fi
+        fi
+
+        if [ -z "$residues" ]; then
+          printf 'CLEAN'
+        else
+          printf 'RESIDUE:%s' "$residues"
+        fi
+      failed_when: 'ne .stdout "CLEAN"'
+      changed_when: "false"
+      tags: ["stage5"]
+
+    - name: Stage 6 - Schedule Asynchronous Delayed Node Reboot
+      shell: |
+        set -u
+        if command -v systemd-run >/dev/null 2>&1; then
+          systemd-run --unit="rtkk-cleanup-reboot-$$" --on-active=5s --timer-property=AccuracySec=1s systemctl reboot >/dev/null 2>&1 || shutdown -r +1 >/dev/null 2>&1 || true
+        else
+          shutdown -r +1 >/dev/null 2>&1 || true
+        fi
+        exit 0
+      when: 'eq (printf "%v" (default false .reboot_after_cleanup)) "true"'
+      tags: ["stage6"]
+
+- name: Play 2 - Deep Cleanup on Dedicated External Etcd Nodes
   hosts: etcd
   tasks:
-    - name: Stop and disable etcd snapshot timer
-      systemd:
-        name: rtkk-etcd-snapshot.timer
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Stop and disable etcd service
-      systemd:
-        name: etcd
-        state: stopped
-        enabled: false
-      ignore_errors: true
-    - name: Clean up etcd unit, data, certificates, and binaries
-      shell: "rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /usr/local/bin/etcd* && rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd && systemctl daemon-reload"
-      ignore_errors: true
-    - name: Remove managed hosts block from /etc/hosts on etcd nodes
-      shell: "sed -i -e '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' -e '/# BEGIN RTKK HOSTS/,/# END RTKK HOSTS/d' /etc/hosts || true"
-      ignore_errors: true
+    - name: Dedicated external Etcd node cleanup workflow
+      when: 'not (has .inventory_hostname .groups.k8s_cluster)'
+      block:
+        - name: Stage 2 - Stop Services and Terminate Etcd Processes on External Etcd Node
+          shell: |
+            set -u
+            for unit in rtkk-etcd-snapshot.timer rtkk-etcd-snapshot.service etcd.service; do
+              systemctl stop "$unit" >/dev/null 2>&1 || true
+              systemctl disable "$unit" >/dev/null 2>&1 || true
+            done
+
+            build_skip_pids() {
+              skip=" $$ ${PPID:-0} "
+              cur="${PPID:-0}"
+              depth=0
+              while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+                nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+                case "$nxt" in
+                  ''|*[!0-9]*) break ;;
+                esac
+                case "$skip" in
+                  *" $nxt "*) break ;;
+                esac
+                skip="${skip}${nxt} "
+                cur="$nxt"
+                depth=$((depth + 1))
+              done
+              printf '%s' "$skip"
+            }
+
+            find_etcd_pids() {
+              skip_pids="$(build_skip_pids)"
+              for pdir in /proc/[0-9]*; do
+                [ -d "$pdir" ] || continue
+                pid="${pdir#/proc/}"
+                case "$skip_pids" in
+                  *" $pid "*) continue ;;
+                esac
+                [ -r "$pdir/cmdline" ] || continue
+                argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+                [ -n "$argv0" ] || continue
+                if [ "${argv0##*/}" = "etcd" ]; then
+                  printf '%s\n' "$pid"
+                fi
+              done
+            }
+
+            pids="$(find_etcd_pids)"
+            if [ -n "$pids" ]; then
+              for pid in $pids; do
+                kill -TERM "$pid" 2>/dev/null || true
+              done
+              sleep 2
+              rem_pids="$(find_etcd_pids)"
+              for pid in $rem_pids; do
+                kill -KILL "$pid" 2>/dev/null || true
+              done
+            fi
+            exit 0
+          tags: ["stage2"]
+
+        - name: Stage 4 - Clean External Etcd Units, Binaries, Data, Configs, and Optional Snapshots
+          shell: |
+            set -u
+            b64d() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
+            wipe_backups='{{ eq (printf "%v" (default false .wipe_backups)) "true" }}'
+            etcd_snap_dir="$(b64d '{{ b64enc (default "/var/backups/etcd" .etcd_snapshot_dir) }}')"
+            keep_docker="false"
+
+            safe_rm_dir() {
+              p="$(realpath -m -- "$1" 2>/dev/null || true)"
+              case "$p" in
+                ""|/|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/home|/home/*|/lib|/lib/*|/lib64|/lib64/*|\
+                /proc|/proc/*|/root|/root/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*|\
+                /opt|/srv|/tmp|/mnt|/media|/var|/var/lib|/var/backups|/var/log|/var/log/*)
+                  echo "refuse: $p" >&2; return 1 ;;
+              esac
+              case "$p" in /*/*/*) ;; *) echo "refuse shallow: $p" >&2; return 1 ;; esac
+              if [ "$keep_docker" = "true" ]; then
+                case "$p" in /var/lib/docker|/var/lib/docker/*|/var/lib/containerd|/var/lib/containerd/*)
+                  echo "refuse runtime: $p" >&2; return 1 ;;
+                esac
+              fi
+              rm -rf -- "$p"
+            }
+
+            rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /usr/local/bin/etcd* 2>/dev/null || true
+            rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd 2>/dev/null || true
+            rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf 2>/dev/null || true
+            sysctl --system >/dev/null 2>&1 || true
+
+            chrony_changed="false"
+            for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
+              if [ -f "$f" ]; then
+                rm -f "$f"
+                chrony_changed="true"
+              fi
+            done
+            if [ "$chrony_changed" = "true" ]; then
+              systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
+            fi
+            timesyncd_changed="false"
+            for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
+              if [ -f "$f" ]; then
+                rm -f "$f"
+                timesyncd_changed="true"
+              fi
+            done
+            if [ "$timesyncd_changed" = "true" ]; then
+              systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
+            fi
+
+            if [ -f /etc/hosts ]; then
+              sed -i -e '/^# RTKK HOSTS START$/,/^# RTKK HOSTS END$/d' -e '/^# BEGIN RTKK HOSTS$/,/^# END RTKK HOSTS$/d' /etc/hosts 2>/dev/null || true
+            fi
+            rm -rf /tmp/rtkk-debs /tmp/.rtkk-etcd-* /tmp/.rtkk-ntp.* /tmp/.rtkk_deploy_hosts /tmp/.rtkk-tmp-* /tmp/etcd.tar.gz /tmp/debian13-deps.tar.gz 2>/dev/null || true
+            rm -f /usr/local/bin/.rtkk-tmp-* 2>/dev/null || true
+
+            if [ "$wipe_backups" = "true" ] && [ -n "$etcd_snap_dir" ]; then
+              safe_rm_dir "$etcd_snap_dir" || true
+            fi
+
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl reset-failed >/dev/null 2>&1 || true
+            exit 0
+          tags: ["stage4"]
+
+        - name: Stage 5 - Verify Zero-Residue Cleanliness on External Etcd Node
+          shell: |
+            set -u
+            build_skip_pids() {
+              skip=" $$ ${PPID:-0} "
+              cur="${PPID:-0}"
+              depth=0
+              while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 32 ]; do
+                nxt="$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)"
+                case "$nxt" in
+                  ''|*[!0-9]*) break ;;
+                esac
+                case "$skip" in
+                  *" $nxt "*) break ;;
+                esac
+                skip="${skip}${nxt} "
+                cur="$nxt"
+                depth=$((depth + 1))
+              done
+              printf '%s' "$skip"
+            }
+
+            find_etcd_pids() {
+              skip_pids="$(build_skip_pids)"
+              for pdir in /proc/[0-9]*; do
+                [ -d "$pdir" ] || continue
+                pid="${pdir#/proc/}"
+                case "$skip_pids" in
+                  *" $pid "*) continue ;;
+                esac
+                [ -r "$pdir/cmdline" ] || continue
+                argv0="$(tr '\000' '\n' < "$pdir/cmdline" 2>/dev/null | head -n 1 || true)"
+                [ -n "$argv0" ] || continue
+                if [ "${argv0##*/}" = "etcd" ]; then
+                  printf '%s\n' "$pid"
+                fi
+              done
+            }
+
+            residues=""
+            add_residue() {
+              residues="${residues:+$residues,}$1"
+            }
+            if [ -n "$(find_etcd_pids)" ]; then
+              add_residue "procs"
+            fi
+            for d in /etc/etcd /etc/ssl/etcd /var/lib/etcd /usr/local/bin/etcd /etc/systemd/system/etcd.service; do
+              if [ -e "$d" ]; then
+                add_residue "etcd_files"
+                break
+              fi
+            done
+            if [ -z "$residues" ]; then
+              printf 'CLEAN'
+            else
+              printf 'RESIDUE:%s' "$residues"
+            fi
+          failed_when: 'ne .stdout "CLEAN"'
+          changed_when: "false"
+          tags: ["stage5"]
+
+        - name: Stage 6 - Schedule Asynchronous Delayed Reboot on External Etcd Node
+          shell: |
+            set -u
+            if command -v systemd-run >/dev/null 2>&1; then
+              systemd-run --unit="rtkk-cleanup-reboot-$$" --on-active=5s --timer-property=AccuracySec=1s systemctl reboot >/dev/null 2>&1 || shutdown -r +1 >/dev/null 2>&1 || true
+            else
+              shutdown -r +1 >/dev/null 2>&1 || true
+            fi
+            exit 0
+          when: 'eq (printf "%v" (default false .reboot_after_cleanup)) "true"'
+          tags: ["stage6"]

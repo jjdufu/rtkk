@@ -182,6 +182,157 @@ async fn execute_fetch_to_backup_store(
     })
 }
 
+fn strip_pki_dir_prefix<'a>(raw_path: &'a str, host_vars: &Value) -> Option<&'a str> {
+    if let Some(pki_dir) = host_vars
+        .get("pki_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = pki_dir.trim_end_matches('/');
+        if !normalized.is_empty()
+            && let Some(rest) = raw_path.strip_prefix(normalized)
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return Some(rel);
+        }
+        if let Some(bare) = normalized.strip_prefix("./")
+            && !bare.is_empty()
+            && let Some(rest) = raw_path.strip_prefix(bare)
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return Some(rel);
+        }
+    }
+    raw_path
+        .strip_prefix("./pki/")
+        .or_else(|| raw_path.strip_prefix("pki/"))
+}
+
+pub(crate) fn parse_diskless_pki_path(
+    raw_path: &str,
+    host_vars: &Value,
+) -> Result<Option<String>, TaskModuleError> {
+    let Some(rel) = strip_pki_dir_prefix(raw_path.trim(), host_vars) else {
+        return Ok(None);
+    };
+    if rel.is_empty() || rel.starts_with('/') || rel.contains("..") || rel.contains('\\') {
+        return Err(TaskModuleError::Message(format!(
+            "invalid diskless pki path '{raw_path}': must be '<namespace>/<file>' without path traversal"
+        )));
+    }
+    let mut parts = rel.split('/');
+    let (Some(ns), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(TaskModuleError::Message(format!(
+            "invalid diskless pki path '{raw_path}': expected '<namespace>/<file>'"
+        )));
+    };
+    if ns.is_empty()
+        || file.is_empty()
+        || ns == "."
+        || file == "."
+        || ns.contains('#')
+        || file.contains('#')
+        || ns.chars().any(char::is_whitespace)
+        || file.chars().any(char::is_whitespace)
+    {
+        return Err(TaskModuleError::Message(format!(
+            "invalid diskless pki path '{raw_path}': invalid namespace or filename"
+        )));
+    }
+    let (stem, fragment) = if let Some(s) = file.strip_suffix("-key.pem") {
+        (s, "key")
+    } else if let Some(s) = file.strip_suffix(".key") {
+        (s, "key")
+    } else if let Some(s) = file
+        .strip_suffix(".pem")
+        .or_else(|| file.strip_suffix(".crt"))
+        .or_else(|| file.strip_suffix(".pub"))
+    {
+        (s, "cert")
+    } else {
+        return Err(TaskModuleError::Message(format!(
+            "unsupported diskless pki file extension in '{raw_path}'"
+        )));
+    };
+    if stem.is_empty() || stem == "." {
+        return Err(TaskModuleError::Message(format!(
+            "invalid diskless pki stem in '{raw_path}'"
+        )));
+    }
+    Ok(Some(format!("{ns}/{stem}#{fragment}")))
+}
+
+fn is_public_key_pem(pem_text: &str) -> bool {
+    const MARKERS: &[(&str, &str)] = &[
+        ("-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----"),
+        (
+            "-----BEGIN RSA PUBLIC KEY-----",
+            "-----END RSA PUBLIC KEY-----",
+        ),
+        (
+            "-----BEGIN EC PUBLIC KEY-----",
+            "-----END EC PUBLIC KEY-----",
+        ),
+    ];
+    MARKERS.iter().any(|(begin, end)| {
+        pem_text
+            .find(begin)
+            .and_then(|start| {
+                let rest = pem_text.get(start.saturating_add(begin.len())..)?;
+                let end_idx = rest.find(end)?;
+                let body = rest.get(..end_idx)?.trim();
+                Some(!body.is_empty())
+            })
+            .unwrap_or(false)
+    })
+}
+
+async fn upsert_fetched_pki_cert(
+    store: &dyn crate::db::AssetStore,
+    cluster_id: Option<String>,
+    lpath: &str,
+    existing_key: Option<String>,
+    pem_text: String,
+) -> Result<(), TaskModuleError> {
+    let (cn, issuer, is_ca, sans, not_before_ms, not_after_ms) =
+        match parse_x509_metadata_pem(&pem_text) {
+            Ok(meta) => (
+                meta.cn,
+                meta.issuer,
+                meta.is_ca,
+                meta.sans,
+                meta.not_before_ms,
+                meta.not_after_ms,
+            ),
+            Err(err) => {
+                if is_public_key_pem(&pem_text) {
+                    (lpath.to_owned(), String::new(), false, Vec::new(), 0, 0)
+                } else {
+                    return Err(TaskModuleError::Message(format!(
+                        "invalid X.509 cert PEM: {err}"
+                    )));
+                }
+            }
+        };
+    store
+        .upsert_certificate_pair(UpsertCertificateInput {
+            cluster_id,
+            logical_path: lpath.to_owned(),
+            cn,
+            issuer,
+            is_ca,
+            sans,
+            not_before_ms,
+            not_after_ms,
+            cert_pem: pem_text,
+            key_pem: existing_key,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| TaskModuleError::Message(format!("failed to store pki cert: {e}")))
+}
+
 async fn upsert_fetched_pki_key(
     store: &dyn crate::db::AssetStore,
     cluster_id: Option<String>,
@@ -276,24 +427,15 @@ async fn execute_fetch_to_pki_store(
                     failed: false,
                 });
             }
-            let meta = parse_x509_metadata_pem(&pem_text)
-                .map_err(|e| TaskModuleError::Message(format!("invalid X.509 cert PEM: {e}")))?;
             let existing_key = existing.and_then(|p| p.key_pem);
-            store
-                .upsert_certificate_pair(UpsertCertificateInput {
-                    cluster_id: task_ctx.cluster_id.clone(),
-                    logical_path: lpath.to_owned(),
-                    cn: meta.cn,
-                    issuer: meta.issuer,
-                    is_ca: meta.is_ca,
-                    sans: meta.sans,
-                    not_before_ms: meta.not_before_ms,
-                    not_after_ms: meta.not_after_ms,
-                    cert_pem: pem_text,
-                    key_pem: existing_key,
-                })
-                .await
-                .map_err(|e| TaskModuleError::Message(format!("failed to store pki cert: {e}")))?;
+            upsert_fetched_pki_cert(
+                store.as_ref(),
+                task_ctx.cluster_id.clone(),
+                lpath,
+                existing_key,
+                pem_text,
+            )
+            .await?;
         }
         "key" => {
             if existing
@@ -358,6 +500,12 @@ pub(crate) async fn execute_fetch(
 
     if let Some(pki_spec) = dest.strip_prefix("pki://") {
         let res = execute_fetch_to_pki_store(src, pki_spec, connector, task_ctx).await?;
+        return Ok(Some(res));
+    }
+    if task_ctx.asset_store.is_some()
+        && let Some(pki_spec) = parse_diskless_pki_path(dest, host_vars)?
+    {
+        let res = execute_fetch_to_pki_store(src, &pki_spec, connector, task_ctx).await?;
         return Ok(Some(res));
     }
 
