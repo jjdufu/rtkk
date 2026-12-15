@@ -8,7 +8,7 @@
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 修改 | [src/lib.rs](../../src/lib.rs) / [Cargo.toml](../../Cargo.toml) | 导出 `pub mod monitor;`；注册集成测试 `[[test]] name = "harden_and_scale_tests"` 与 `[[test]] name = "monitor_tests"` |
+| `orchestrator` | 修改 | [src/lib.rs](../../../src/lib.rs) / [Cargo.toml](../../../Cargo.toml) | 导出 `pub mod monitor;`；注册集成测试 `[[test]] name = "harden_and_scale_tests"` 与 `[[test]] name = "monitor_tests"` |
 | `squad-engine` | 修改 | `src/db/assets.rs` | `BUILTIN_ASSETS` 注册 `playbooks/harden.yaml`、`playbooks/scale-add.yaml`、`playbooks/scale-remove.yaml`（共 28 份内置资产） |
 | `squad-engine` | 新建 | `src/monitor/mod.rs` | `MonitorEngine` 门面、单集群单飞防重标记 `InspectRunning(cid)`、`ClusterLock(cid)` 占用检测与 `post_deploy` / `post_harden` 自动基线触发器 |
 | `squad-engine` | 新建 | `src/monitor/probes.rs` | 12 项黄金基础设施只读探针实现（受控 SSH 并发 `Semaphore(8)`、单探针 `10s` 硬超时、单节点失联故障隔离） |
@@ -26,7 +26,7 @@
 
 ### 2.1 `configs/harden.yaml`：存量运行中集群四阶段滚动加固
 
-针对直接重跑 [configs/deploy.yaml](../../configs/deploy.yaml) 会引发的二进制 `ETXTBSY`、`etcd` `state: started` 不重启或无序并发重启失联、存量 `kube-apiserver.yaml` 未修补及 `kubelet` 并发重启风险，`harden.yaml` 采用以下四阶段带健康门设计：
+针对直接重跑 [configs/deploy.yaml](../../../configs/deploy.yaml) 会引发的二进制 `ETXTBSY`、`etcd` `state: started` 不重启或无序并发重启失联、存量 `kube-apiserver.yaml` 未修补及 `kubelet` 并发重启风险，`harden.yaml` 采用以下四阶段带健康门设计：
 
 1. **阶段零：法定人数预检、前置加密权限快照与主从角色探测**（`tags: ["always"]`）：
    - 在 `etcd[0]`（`run_once: true`）校验全集群 `etcdctl endpoint health` 全绿，随后在 `0700` 目录 `/var/backups/etcd` 下以 `umask 0077` 落盘变更前 `0600` 快照 `pre-harden-<ts>.db`；

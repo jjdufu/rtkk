@@ -1,11 +1,12 @@
 export type RouteKey =
-  | "overview"
-  | "studio"
-  | "templates"
+  | "clusters"
+  | "cluster_detail"
   | "artifacts"
-  | "operations"
-  | "pki"
+  | "jobs"
+  | "job_detail"
   | "login";
+
+export type ClusterWorkspaceTab = "overview" | "config" | "deploy" | "certs";
 
 export interface RouteEntry {
   key: RouteKey;
@@ -15,48 +16,48 @@ export interface RouteEntry {
   showInSidebar: boolean;
 }
 
+export interface ResolvedRoute {
+  entry: RouteEntry;
+  clusterId: string | null;
+  clusterTab: ClusterWorkspaceTab;
+  jobId: string | null;
+}
+
 export const ROUTE_REGISTRY: readonly RouteEntry[] = [
   {
-    key: "overview",
-    path: "/overview",
-    label: "集群总览",
-    requiresAuth: true,
-    showInSidebar: true,
-  },
-  {
-    key: "studio",
-    path: "/studio",
-    label: "集群配置",
-    requiresAuth: true,
-    showInSidebar: true,
-  },
-  {
-    key: "templates",
-    path: "/templates",
-    label: "模板预览",
+    key: "clusters",
+    path: "/clusters",
+    label: "集群管理",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
     key: "artifacts",
     path: "/artifacts",
-    label: "制品与私库",
+    label: "离线制品",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
-    key: "operations",
-    path: "/operations",
-    label: "部署与运维",
+    key: "jobs",
+    path: "/jobs",
+    label: "任务记录",
     requiresAuth: true,
     showInSidebar: true,
   },
   {
-    key: "pki",
-    path: "/pki",
-    label: "证书与备份",
+    key: "cluster_detail",
+    path: "/clusters/:id",
+    label: "集群工作台",
     requiresAuth: true,
-    showInSidebar: true,
+    showInSidebar: false,
+  },
+  {
+    key: "job_detail",
+    path: "/jobs/:id",
+    label: "任务详情",
+    requiresAuth: true,
+    showInSidebar: false,
   },
   {
     key: "login",
@@ -69,17 +70,64 @@ export const ROUTE_REGISTRY: readonly RouteEntry[] = [
 
 export const SIDEBAR_ROUTES: readonly RouteEntry[] = ROUTE_REGISTRY.filter((r) => r.showInSidebar);
 
-export function resolveRouteByPath(pathname: string): RouteEntry {
+const CLUSTERS_ENTRY = ROUTE_REGISTRY[0]!;
+const ARTIFACTS_ENTRY = ROUTE_REGISTRY[1]!;
+const JOBS_ENTRY = ROUTE_REGISTRY[2]!;
+const CLUSTER_DETAIL_ENTRY = ROUTE_REGISTRY[3]!;
+const JOB_DETAIL_ENTRY = ROUTE_REGISTRY[4]!;
+const LOGIN_ENTRY = ROUTE_REGISTRY[5]!;
+
+function normalizeTab(raw?: string): ClusterWorkspaceTab {
+  if (raw === "config" || raw === "deploy" || raw === "certs" || raw === "overview") {
+    return raw;
+  }
+  return "overview";
+}
+
+export function buildClusterPath(clusterId: string, tab: ClusterWorkspaceTab = "overview"): string {
+  const encoded = encodeURIComponent(clusterId);
+  return tab === "overview" ? `/clusters/${encoded}` : `/clusters/${encoded}/${tab}`;
+}
+
+export function buildJobPath(jobId: string): string {
+  return `/jobs/${encodeURIComponent(jobId)}`;
+}
+
+export function resolveRoute(pathname: string): ResolvedRoute {
   const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
-  if (normalized === "/" || normalized === "") {
-    return ROUTE_REGISTRY[0]!;
+  if (normalized === "/login") {
+    return { entry: LOGIN_ENTRY, clusterId: null, clusterTab: "overview", jobId: null };
   }
-  if (normalized === "/inventory") {
-    return ROUTE_REGISTRY.find((r) => r.key === "studio") ?? ROUTE_REGISTRY[0]!;
+  if (normalized === "/artifacts" || normalized === "/harbor") {
+    return { entry: ARTIFACTS_ENTRY, clusterId: null, clusterTab: "overview", jobId: null };
   }
-  if (normalized === "/harbor") {
-    return ROUTE_REGISTRY.find((r) => r.key === "artifacts") ?? ROUTE_REGISTRY[0]!;
+  if (normalized === "/jobs") {
+    return { entry: JOBS_ENTRY, clusterId: null, clusterTab: "overview", jobId: null };
   }
-  const match = ROUTE_REGISTRY.find((entry) => entry.path === normalized);
-  return match ?? ROUTE_REGISTRY[0]!;
+  const jobMatch = normalized.match(/^\/jobs\/([^/]+)$/);
+  if (jobMatch && jobMatch[1]) {
+    let jid = jobMatch[1];
+    try {
+      jid = decodeURIComponent(jobMatch[1]);
+    } catch {
+      /* keep raw segment */
+    }
+    return { entry: JOB_DETAIL_ENTRY, clusterId: null, clusterTab: "overview", jobId: jid };
+  }
+  const detailMatch = normalized.match(/^\/clusters\/([^/]+)(?:\/([^/]+))?$/);
+  if (detailMatch && detailMatch[1]) {
+    let cid = detailMatch[1];
+    try {
+      cid = decodeURIComponent(detailMatch[1]);
+    } catch {
+      /* keep raw segment */
+    }
+    return {
+      entry: CLUSTER_DETAIL_ENTRY,
+      clusterId: cid,
+      clusterTab: normalizeTab(detailMatch[2]),
+      jobId: null,
+    };
+  }
+  return { entry: CLUSTERS_ENTRY, clusterId: null, clusterTab: "overview", jobId: null };
 }

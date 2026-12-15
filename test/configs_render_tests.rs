@@ -2176,3 +2176,67 @@ fn phase2_addons_rbac_metrics_server_and_kubectl_kubeconfig_hygiene() -> Result<
         &format!("metrics-server manifest missing required HA/tmp/APIService fields:\n{ms_yaml}"),
     )
 }
+
+#[test]
+fn kube_vip_interface_auto_detect_and_override() -> Result<(), String> {
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let base_ctx = host_context_json(&flat, "c23-p61")?;
+
+    // 1. Explicit vip_interface overrides detected_vip_interface
+    let mut explicit_ctx = base_ctx.clone();
+    if let Some(obj) = explicit_ctx.as_object_mut() {
+        obj.insert("vip_interface".to_owned(), json!("ens192"));
+        obj.insert(
+            "detected_vip_interface".to_owned(),
+            json!({ "stdout": "eth0" }),
+        );
+    }
+    let explicit_kv = render_config_template("templates/kube-vip.yaml.gtmpl", &explicit_ctx)?;
+    ensure(
+        explicit_kv.contains("value: \"ens192\""),
+        &format!("explicit vip_interface must win over detected:\n{explicit_kv}"),
+    )?;
+
+    // 2. Empty or "auto" vip_interface falls back to detected_vip_interface.stdout
+    for mode in ["", "auto"] {
+        let mut auto_ctx = base_ctx.clone();
+        if let Some(obj) = auto_ctx.as_object_mut() {
+            obj.insert("vip_interface".to_owned(), json!(mode));
+            obj.insert(
+                "detected_vip_interface".to_owned(),
+                json!({ "stdout": "enp1s0" }),
+            );
+        }
+        let auto_kv = render_config_template("templates/kube-vip.yaml.gtmpl", &auto_ctx)?;
+        ensure(
+            auto_kv.contains("value: \"enp1s0\""),
+            &format!("vip_interface='{mode}' must use detected_vip_interface.stdout:\n{auto_kv}"),
+        )?;
+    }
+
+    // 3. Verify preflight detection script passes POSIX /bin/sh -n
+    let pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let play1 =
+        pb.0.iter()
+            .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 1")))
+            .ok_or("missing Play 1 in deploy.yaml")?;
+    let nic_task = play1
+        .tasks
+        .as_ref()
+        .and_then(|ts| {
+            ts.iter().find(|t| {
+                t.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("kube-vip network interface"))
+            })
+        })
+        .ok_or("missing kube-vip network interface detection task")?;
+    let raw_sh = nic_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing shell on kube-vip interface task")?;
+    let rendered_sh = render_template_string(raw_sh, &json_to_gtmpl(&base_ctx))?;
+    check_posix_sh_syntax("vip-interface-detect", &rendered_sh)
+}

@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { AuthMeResponse } from "../../lib/api/auth";
 import { safeGetStorageItem, safeSetStorageItem } from "../../lib/storage";
-import { resolveRouteByPath } from "../../modules/registry";
+import type { RouteKey } from "../../modules/registry";
+import { ClusterDialogs } from "../ClusterDialogs";
 import { Drawer } from "../primitives/Drawer";
 import { CommandPalette } from "./CommandPalette";
 import { DesktopSidebar, SidebarNav } from "./Sidebar";
@@ -10,19 +11,25 @@ import { TopBar } from "./TopBar";
 const SIDEBAR_COLLAPSED_KEY = "rtkk-sidebar-collapsed";
 
 export interface AppShellProps {
-  currentPath: string;
+  activeRouteKey: RouteKey;
+  pageTitle: string;
   authInfo: AuthMeResponse | null;
   activeJobsCount: number;
   onNavigate: (path: string) => void;
+  onClusterCreatedOrImported?: (clusterId: string) => void;
+  onClusterDeleted?: (clusterId: string) => void;
   onLogout: () => void;
   children: ReactNode;
 }
 
 export function AppShell({
-  currentPath,
+  activeRouteKey,
+  pageTitle,
   authInfo,
   activeJobsCount,
   onNavigate,
+  onClusterCreatedOrImported,
+  onClusterDeleted,
   onLogout,
   children,
 }: AppShellProps) {
@@ -33,15 +40,13 @@ export function AppShell({
     () => safeGetStorageItem(SIDEBAR_COLLAPSED_KEY) === "1",
   );
 
-  const activeRoute = resolveRouteByPath(currentPath);
-
   useEffect(() => {
     safeSetStorageItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0");
   }, [collapsed]);
 
   useEffect(() => {
     setMainScrolled(false);
-  }, [currentPath]);
+  }, [activeRouteKey, pageTitle]);
 
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
@@ -70,7 +75,7 @@ export function AppShell({
   return (
     <div className="flex h-screen w-full overflow-hidden rtkk-frame-surface">
       <DesktopSidebar
-        activePath={currentPath}
+        activeRouteKey={activeRouteKey}
         authInfo={authInfo}
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed((prev) => !prev)}
@@ -87,7 +92,7 @@ export function AppShell({
       >
         <div className="-m-4 h-full">
           <SidebarNav
-            activePath={currentPath}
+            activeRouteKey={activeRouteKey}
             authInfo={authInfo}
             collapsed={false}
             showLogout
@@ -99,12 +104,12 @@ export function AppShell({
 
       <div className="flex-1 min-w-0 flex flex-col rtkk-canvas-surface rtkk-inset-sheet md:my-2 md:mr-2 md:rounded-xl overflow-hidden">
         <TopBar
-          pageTitle={activeRoute.label}
+          pageTitle={pageTitle}
           activeJobsCount={activeJobsCount}
           scrolled={mainScrolled}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenCommandPalette={() => setPaletteOpen(true)}
-          onNavigateToOperations={() => handleNavigate("/operations")}
+          onNavigateToJobs={() => handleNavigate("/jobs")}
           onLogout={onLogout}
         />
         <main
@@ -124,6 +129,10 @@ export function AppShell({
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         onNavigate={handleNavigate}
+      />
+      <ClusterDialogs
+        onClusterCreatedOrImported={onClusterCreatedOrImported}
+        onClusterDeleted={onClusterDeleted}
       />
     </div>
   );

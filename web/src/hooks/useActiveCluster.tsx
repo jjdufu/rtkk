@@ -27,6 +27,12 @@ export interface ActiveClusterContextValue {
   error: string | null;
   createModalOpen: boolean;
   setCreateModalOpen: (open: boolean) => void;
+  importModalOpen: boolean;
+  setImportModalOpen: (open: boolean) => void;
+  cloneTarget: ClusterRecord | null;
+  setCloneTarget: (cluster: ClusterRecord | null) => void;
+  deleteTarget: ClusterRecord | null;
+  setDeleteTarget: (cluster: ClusterRecord | null) => void;
 }
 
 const ActiveClusterContext = createContext<ActiveClusterContextValue | null>(null);
@@ -39,6 +45,9 @@ export function ActiveClusterProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [cloneTarget, setCloneTarget] = useState<ClusterRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ClusterRecord | null>(null);
 
   const setActiveClusterId = useCallback((id: string | null) => {
     setActiveClusterIdState(id);
@@ -101,6 +110,12 @@ export function ActiveClusterProvider({ children }: { children: ReactNode }) {
       error,
       createModalOpen,
       setCreateModalOpen,
+      importModalOpen,
+      setImportModalOpen,
+      cloneTarget,
+      setCloneTarget,
+      deleteTarget,
+      setDeleteTarget,
     }),
     [
       clusters,
@@ -111,6 +126,9 @@ export function ActiveClusterProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       createModalOpen,
+      importModalOpen,
+      cloneTarget,
+      deleteTarget,
     ],
   );
 

@@ -1,5 +1,5 @@
-import { Copy, FileUp, Plus, Trash2 } from "lucide-react";
-import { useMemo, useRef, useState, type ChangeEvent } from "react";
+import { FileUp } from "lucide-react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { useActiveCluster } from "../hooks/useActiveCluster";
 import { ApiClientError } from "../lib/api/client";
 import {
@@ -8,11 +8,7 @@ import {
   deleteCluster,
   importClusterYaml,
 } from "../lib/api/clusters";
-import {
-  clusterStatusBorderColor,
-  clusterStatusLabel,
-  type ClusterPreset,
-} from "../lib/api/enums";
+import type { ClusterPreset } from "../lib/api/enums";
 import { Button } from "./primitives/Button";
 import { ConfirmModal } from "./primitives/ConfirmModal";
 import { Dialog } from "./primitives/Dialog";
@@ -26,16 +22,25 @@ const PRESET_OPTIONS: readonly SelectOption[] = [
   { value: "ha3", label: "三节点高可用 (ha3)" },
 ];
 
-export function ClusterSwitcher() {
+export interface ClusterDialogsProps {
+  onClusterCreatedOrImported?: (clusterId: string) => void;
+  onClusterDeleted?: (clusterId: string) => void;
+}
+
+export function ClusterDialogs({
+  onClusterCreatedOrImported,
+  onClusterDeleted,
+}: ClusterDialogsProps = {}) {
   const {
-    clusters,
-    activeClusterId,
-    activeCluster,
-    setActiveClusterId,
     refreshClusters,
-    loading,
     createModalOpen,
     setCreateModalOpen,
+    importModalOpen,
+    setImportModalOpen,
+    cloneTarget,
+    setCloneTarget,
+    deleteTarget,
+    setDeleteTarget,
   } = useActiveCluster();
   const { pushToast } = useToast();
 
@@ -44,33 +49,25 @@ export function ClusterSwitcher() {
   const [newPreset, setNewPreset] = useState<ClusterPreset>("blank");
   const [creating, setCreating] = useState(false);
 
-  const [importOpen, setImportOpen] = useState(false);
   const [importName, setImportName] = useState("");
   const [importYaml, setImportYaml] = useState("");
   const [importing, setImporting] = useState(false);
   const yamlFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
   const [cloneDesc, setCloneDesc] = useState("");
   const [copySecrets, setCopySecrets] = useState(false);
   const [cloning, setCloning] = useState(false);
 
-  const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const clusterOptions = useMemo<SelectOption[]>(
-    () =>
-      clusters.map((c) => {
-        const scorePart = c.health_score !== null ? ` · ${c.health_score} 分` : "";
-        return {
-          value: c.id,
-          label: `${c.name} (${clusterStatusLabel(c.status)}${scorePart})`,
-          description: `r${c.current_revision} · ${c.id.slice(0, 10)}`,
-        };
-      }),
-    [clusters],
-  );
+  useEffect(() => {
+    if (cloneTarget) {
+      setCloneName(`${cloneTarget.name}-copy`);
+      setCloneDesc(cloneTarget.description);
+      setCopySecrets(false);
+    }
+  }, [cloneTarget]);
 
   const handleCreate = async () => {
     const trimmed = newName.trim();
@@ -91,6 +88,7 @@ export function ClusterSwitcher() {
       setNewPreset("blank");
       await refreshClusters(created.id);
       pushToast("success", `已创建集群 ${created.name}`);
+      onClusterCreatedOrImported?.(created.id);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "创建集群失败");
     } finally {
@@ -129,11 +127,12 @@ export function ClusterSwitcher() {
       const created = await importClusterYaml(importYaml, {
         name: importName.trim() || undefined,
       });
-      setImportOpen(false);
+      setImportModalOpen(false);
       setImportName("");
       setImportYaml("");
       await refreshClusters(created.id);
       pushToast("success", `已导入集群 ${created.name}`);
+      onClusterCreatedOrImported?.(created.id);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "导入配置失败");
     } finally {
@@ -141,18 +140,8 @@ export function ClusterSwitcher() {
     }
   };
 
-  const openCloneDialog = () => {
-    if (!activeCluster) {
-      return;
-    }
-    setCloneName(`${activeCluster.name}-copy`);
-    setCloneDesc(activeCluster.description);
-    setCopySecrets(false);
-    setCloneOpen(true);
-  };
-
   const handleClone = async () => {
-    if (!activeCluster) {
+    if (!cloneTarget) {
       return;
     }
     const trimmed = cloneName.trim();
@@ -162,12 +151,12 @@ export function ClusterSwitcher() {
     }
     setCloning(true);
     try {
-      const cloned = await cloneCluster(activeCluster.id, {
+      const cloned = await cloneCluster(cloneTarget.id, {
         name: trimmed,
         description: cloneDesc.trim() || undefined,
         copy_secrets: copySecrets,
       });
-      setCloneOpen(false);
+      setCloneTarget(null);
       await refreshClusters(cloned.id);
       pushToast("success", `已克隆集群 ${cloned.name}`);
     } catch (err) {
@@ -178,16 +167,18 @@ export function ClusterSwitcher() {
   };
 
   const handleDelete = async () => {
-    if (!activeCluster) {
+    if (!deleteTarget) {
       return;
     }
     setDeleting(true);
     try {
-      await deleteCluster(activeCluster.id);
-      const removedName = activeCluster.name;
-      setDeleteOpen(false);
+      const removedId = deleteTarget.id;
+      const removedName = deleteTarget.name;
+      await deleteCluster(removedId);
+      setDeleteTarget(null);
       await refreshClusters();
       pushToast("success", `已删除集群 ${removedName}`);
+      onClusterDeleted?.(removedId);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "删除集群失败");
     } finally {
@@ -196,101 +187,7 @@ export function ClusterSwitcher() {
   };
 
   return (
-    <div className="flex items-center gap-1.5 min-w-0" data-testid="cluster-switcher">
-      {clusters.length === 0 && !loading ? (
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="park-badge text-xs whitespace-nowrap">暂无集群</span>
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Plus size={13} />}
-            onClick={() => setCreateModalOpen(true)}
-          >
-            新建集群
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<FileUp size={13} />}
-            onClick={() => setImportOpen(true)}
-            className="hidden sm:inline-flex"
-          >
-            导入配置
-          </Button>
-        </div>
-      ) : (
-        <div className="flex items-center gap-1.5 min-w-0">
-          <div className="w-40 sm:w-56 min-w-0">
-            <Select
-              ariaLabel="活跃集群"
-              value={activeClusterId ?? ""}
-              options={clusterOptions}
-              disabled={loading || clusters.length === 0}
-              placeholder="—"
-              onChange={(val) => setActiveClusterId(val)}
-            />
-          </div>
-
-          {activeCluster ? (
-            <div className="hidden lg:flex items-center gap-1.5 shrink-0">
-              <span
-                className="park-badge text-[11px]"
-                style={{ borderColor: clusterStatusBorderColor(activeCluster.status) }}
-              >
-                {clusterStatusLabel(activeCluster.status)}
-              </span>
-              {activeCluster.health_score !== null ? (
-                <span className="park-badge text-[11px] tabular-nums font-mono-code">
-                  {activeCluster.health_score} 分
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Plus size={13} />}
-            onClick={() => setCreateModalOpen(true)}
-            aria-label="新建集群"
-          >
-            <span className="hidden xl:inline">新建集群</span>
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<FileUp size={13} />}
-            onClick={() => setImportOpen(true)}
-            aria-label="导入配置"
-            className="hidden sm:inline-flex"
-          >
-            <span className="hidden xl:inline">导入配置</span>
-          </Button>
-          {activeCluster ? (
-            <>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Copy size={13} />}
-                onClick={openCloneDialog}
-                aria-label="克隆集群"
-                className="hidden md:inline-flex"
-              >
-                <span className="hidden 2xl:inline">克隆集群</span>
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<Trash2 size={13} />}
-                onClick={() => setDeleteOpen(true)}
-                aria-label="删除集群"
-                className="hidden md:inline-flex"
-              />
-            </>
-          ) : null}
-        </div>
-      )}
-
+    <>
       <Dialog
         open={createModalOpen}
         onOpenChange={setCreateModalOpen}
@@ -344,13 +241,13 @@ export function ClusterSwitcher() {
       </Dialog>
 
       <Dialog
-        open={importOpen}
-        onOpenChange={setImportOpen}
+        open={importModalOpen}
+        onOpenChange={setImportModalOpen}
         title="导入配置"
         maxWidthClass="max-w-xl"
         footer={
           <>
-            <Button variant="secondary" disabled={importing} onClick={() => setImportOpen(false)}>
+            <Button variant="secondary" disabled={importing} onClick={() => setImportModalOpen(false)}>
               取消
             </Button>
             <Button variant="primary" disabled={importing} onClick={() => void handleImport()}>
@@ -402,7 +299,7 @@ export function ClusterSwitcher() {
               rows={10}
               value={importYaml}
               onChange={(e) => setImportYaml(e.target.value)}
-              placeholder={"vars:\n  control_plane_endpoint: \"192.168.10.10:6443\"\nhosts:\n  master-1: \"192.168.10.11\""}
+              placeholder={'vars:\n  control_plane_endpoint: "192.168.10.10:6443"\nhosts:\n  master-1: "192.168.10.11"'}
               className="park-textarea"
             />
           </div>
@@ -410,12 +307,16 @@ export function ClusterSwitcher() {
       </Dialog>
 
       <Dialog
-        open={cloneOpen}
-        onOpenChange={setCloneOpen}
+        open={cloneTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setCloneTarget(null);
+          }
+        }}
         title="克隆集群"
         footer={
           <>
-            <Button variant="secondary" disabled={cloning} onClick={() => setCloneOpen(false)}>
+            <Button variant="secondary" disabled={cloning} onClick={() => setCloneTarget(null)}>
               取消
             </Button>
             <Button variant="primary" disabled={cloning} onClick={() => void handleClone()}>
@@ -461,13 +362,17 @@ export function ClusterSwitcher() {
       </Dialog>
 
       <ConfirmModal
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteTarget(null);
+          }
+        }}
         title="删除集群"
         consequence={
           <span>
             将从数据库永久移除集群{" "}
-            <code className="font-mono-code font-semibold">{activeCluster?.name ?? ""}</code>{" "}
+            <code className="font-mono-code font-semibold">{deleteTarget?.name ?? ""}</code>{" "}
             的配置修订、加密凭据、证书与备份记录，该操作不可恢复。
           </span>
         }
@@ -477,6 +382,6 @@ export function ClusterSwitcher() {
         busy={deleting}
         onConfirm={() => void handleDelete()}
       />
-    </div>
+    </>
   );
 }

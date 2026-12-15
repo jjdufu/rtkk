@@ -10,24 +10,21 @@ import {
 } from "./lib/api/auth";
 import { setUnauthorizedHandler } from "./lib/api/client";
 import { ThemeProvider } from "./lib/theme";
-import { resolveRouteByPath } from "./modules/registry";
+import { buildClusterPath, resolveRoute } from "./modules/registry";
 import { ArtifactsPage } from "./pages/ArtifactsPage";
-import { ClusterStudioPage } from "./pages/ClusterStudioPage";
+import { ClustersPage } from "./pages/ClustersPage";
+import { ClusterWorkspacePage } from "./pages/ClusterWorkspacePage";
+import { JobDetailPage } from "./pages/JobDetailPage";
+import { JobsPage } from "./pages/JobsPage";
 import { LoginPage } from "./pages/LoginPage";
-import { OperationsPage } from "./pages/OperationsPage";
-import { OverviewPage } from "./pages/OverviewPage";
-import { PkiPage } from "./pages/PkiPage";
-import { TemplatesPage } from "./pages/TemplatesPage";
 
 function RouterRoot() {
   const [pathname, setPathname] = useState<string>(() =>
-    typeof window !== "undefined" ? window.location.pathname : "/overview",
+    typeof window !== "undefined" ? window.location.pathname : "/clusters",
   );
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authInfo, setAuthInfo] = useState<AuthMeResponse | null>(null);
   const [activeJobsCount, setActiveJobsCount] = useState(0);
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [pendingHardenTags, setPendingHardenTags] = useState<string[]>([]);
 
   const navigate = useCallback((nextPath: string, replace = false) => {
     if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
@@ -66,8 +63,12 @@ function RouterRoot() {
       const me = await fetchAuthMe();
       if (me.authenticated) {
         setAuthInfo(me);
-        if (window.location.pathname === "/login" || window.location.pathname === "/") {
-          navigate("/overview", true);
+        if (
+          window.location.pathname === "/login" ||
+          window.location.pathname === "/" ||
+          window.location.pathname === "/overview"
+        ) {
+          navigate("/clusters", true);
         }
         fetchSystemOverview()
           .then((ov) => setActiveJobsCount(ov.active_cluster_jobs + ov.active_global_jobs))
@@ -99,7 +100,7 @@ function RouterRoot() {
 
   const handleLoginSuccess = useCallback(() => {
     void refreshSession().then(() => {
-      navigate("/overview", true);
+      navigate("/clusters", true);
     });
   }, [refreshSession, navigate]);
 
@@ -111,18 +112,8 @@ function RouterRoot() {
     }
     setAuthInfo(null);
     setActiveJobsCount(0);
-    setSelectedJobId(null);
-    setPendingHardenTags([]);
     navigate("/login", true);
   }, [navigate]);
-
-  const handleTriggerHarden = useCallback(
-    (tags: string[]) => {
-      setPendingHardenTags(tags);
-      navigate("/operations");
-    },
-    [navigate],
-  );
 
   if (checkingAuth) {
     return (
@@ -138,45 +129,42 @@ function RouterRoot() {
     );
   }
 
-  const route = resolveRouteByPath(pathname);
+  const resolved = resolveRoute(pathname);
 
-  if (!authInfo || route.key === "login") {
+  if (!authInfo || resolved.entry.key === "login") {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
   return (
     <ActiveClusterProvider>
       <AppShell
-        currentPath={route.path}
+        activeRouteKey={resolved.entry.key}
+        pageTitle={resolved.entry.label}
         authInfo={authInfo}
         activeJobsCount={activeJobsCount}
         onNavigate={(p) => navigate(p)}
+        onClusterCreatedOrImported={(cid) => navigate(buildClusterPath(cid, "config"))}
+        onClusterDeleted={(cid) => {
+          if (resolved.clusterId === cid) {
+            navigate("/clusters", true);
+          }
+        }}
         onLogout={() => void handleLogout()}
       >
-        {route.key === "overview" ? (
-          <OverviewPage
+        {resolved.entry.key === "clusters" ? (
+          <ClustersPage onNavigate={(p) => navigate(p)} />
+        ) : resolved.entry.key === "cluster_detail" && resolved.clusterId ? (
+          <ClusterWorkspacePage
+            clusterId={resolved.clusterId}
+            activeTab={resolved.clusterTab}
             onNavigate={(p) => navigate(p)}
-            onSelectJob={(jobId) => setSelectedJobId(jobId)}
-            onTriggerHarden={handleTriggerHarden}
           />
-        ) : route.key === "studio" ? (
-          <ClusterStudioPage />
-        ) : route.key === "templates" ? (
-          <TemplatesPage onNavigate={(p) => navigate(p)} />
-        ) : route.key === "artifacts" ? (
+        ) : resolved.entry.key === "artifacts" ? (
           <ArtifactsPage dataDir={authInfo.data_dir} onNavigate={(p) => navigate(p)} />
-        ) : route.key === "operations" ? (
-          <OperationsPage
-            selectedJobId={selectedJobId}
-            onSelectJob={setSelectedJobId}
-            initialHardenTags={pendingHardenTags}
-            onConsumeInitialHardenTags={() => setPendingHardenTags([])}
-          />
+        ) : resolved.entry.key === "job_detail" && resolved.jobId ? (
+          <JobDetailPage jobId={resolved.jobId} onNavigate={(p) => navigate(p)} />
         ) : (
-          <PkiPage
-            onNavigate={(p) => navigate(p)}
-            onSelectJob={(jobId) => setSelectedJobId(jobId)}
-          />
+          <JobsPage onNavigate={(p) => navigate(p)} />
         )}
       </AppShell>
     </ActiveClusterProvider>

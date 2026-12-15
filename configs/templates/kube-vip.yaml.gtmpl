@@ -13,7 +13,7 @@ spec:
         - name: port
           value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
         - name: vip_interface
-          value: "{{ .vip_interface }}"
+          value: "{{- $cfg := default "" .vip_interface -}}{{- if and (not (empty $cfg)) (ne $cfg "auto") -}}{{ $cfg }}{{- else if .detected_vip_interface -}}{{ .detected_vip_interface.stdout }}{{- end -}}"
         - name: vip_cidr
           value: "32"
         - name: vip_subnet

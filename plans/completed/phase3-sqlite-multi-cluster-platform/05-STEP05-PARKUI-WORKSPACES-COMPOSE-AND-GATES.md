@@ -8,14 +8,14 @@
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 修改 | [web/src/App.tsx](../../web/src/App.tsx) / [web/src/lib/api/enums.ts](../../web/src/lib/api/enums.ts) / [web/src/modules/registry.ts](../../web/src/modules/registry.ts) | 注入全局活跃集群上下文（`ActiveClusterProvider`），注册顶栏集群切换器与 6 大工作区导航路由，同步任务类型/巡检级别/修复类型强类型枚举 |
-| `orchestrator` | 修改 | [scripts/lint-guard.py](../../scripts/lint-guard.py) / [scripts/check-write-scope.sh](../../scripts/check-write-scope.sh) | `PRINT_WHITELIST` 清理已删除的 `src/cli.rs` 与 `src/logging/progress.rs`（仅保留 `src/main.rs`、`src/args.rs`、`src/logging/mod.rs`）；`check-write-scope.sh` 将 `orchestrator` 入口由 `src/cli.rs` 切换为 `src/args.rs` |
-| `orchestrator` | 修改 | [IRON_RULES.md](../../IRON_RULES.md) / [AGENTS.md](../../AGENTS.md) / [GEMINI.md](../../GEMINI.md) / [CLAUDE.md](../../CLAUDE.md) / [docs/QUALITY_GATES_AND_VERIFICATION.md](../../docs/QUALITY_GATES_AND_VERIFICATION.md) | 同步纯 Daemon 启动规范、分作用域读写锁规则、`<data_dir>` `0700`/`0600` 信封加密边界及 `step00`～`step09` 门禁矩阵（保持三份记忆文件第 4 行起字节级严格一致且 `< 24KB`） |
-| `orchestrator` | 修改 | [ .github/scripts/release/debian13-build.sh](../../.github/scripts/release/debian13-build.sh) / [scripts/gate/lib.sh](../../scripts/gate/lib.sh) / [scripts/gate/all.sh](../../scripts/gate/all.sh) | 沙盒启动参数统一改为 `rtkk -l <log> --listen ... --data-dir ... --token-file ...`；`ACTIVE_GATES` 激活 `step00` ～ `step09` |
+| `orchestrator` | 修改 | [web/src/App.tsx](../../../web/src/App.tsx) / [web/src/lib/api/enums.ts](../../../web/src/lib/api/enums.ts) / [web/src/modules/registry.ts](../../../web/src/modules/registry.ts) | 注入全局活跃集群上下文（`ActiveClusterProvider`），注册顶栏集群切换器与 6 大工作区导航路由，同步任务类型/巡检级别/修复类型强类型枚举 |
+| `orchestrator` | 修改 | [scripts/lint-guard.py](../../../scripts/lint-guard.py) / [scripts/check-write-scope.sh](../../../scripts/check-write-scope.sh) | `PRINT_WHITELIST` 清理已删除的 `src/cli.rs` 与 `src/logging/progress.rs`（仅保留 `src/main.rs`、`src/args.rs`、`src/logging/mod.rs`）；`check-write-scope.sh` 将 `orchestrator` 入口由 `src/cli.rs` 切换为 `src/args.rs` |
+| `orchestrator` | 修改 | [IRON_RULES.md](../../../IRON_RULES.md) / [AGENTS.md](../../../AGENTS.md) / [GEMINI.md](../../../GEMINI.md) / [CLAUDE.md](../../../CLAUDE.md) / [docs/QUALITY_GATES_AND_VERIFICATION.md](../../../docs/QUALITY_GATES_AND_VERIFICATION.md) | 同步纯 Daemon 启动规范、分作用域读写锁规则、`<data_dir>` `0700`/`0600` 信封加密边界及 `step00`～`step09` 门禁矩阵（保持三份记忆文件第 4 行起字节级严格一致且 `< 24KB`） |
+| `orchestrator` | 修改 | [ .github/scripts/release/debian13-build.sh](../../../.github/scripts/release/debian13-build.sh) / [scripts/gate/lib.sh](../../../scripts/gate/lib.sh) / [scripts/gate/all.sh](../../../scripts/gate/all.sh) | 沙盒启动参数统一改为 `rtkk -l <log> --listen ... --data-dir ... --token-file ...`；`ACTIVE_GATES` 激活 `step00` ～ `step09` |
 | `squad-web` | 新建 / 修改 | `web/src/components/ClusterSwitcher.tsx`、`web/src/lib/api/clusters.ts`、`web/src/hooks/useActiveCluster.ts` | 基于 `@ark-ui/react` `Select` / `Dialog` / `Menu` 实现顶栏多集群切换、新建集群、`.yaml` 导入创建、克隆集群与安全删除确认弹窗 |
-| `squad-web` | 修改 / 新建 | [web/src/pages/OverviewPage.tsx](../../web/src/pages/OverviewPage.tsx)、`web/src/pages/ClusterStudioPage.tsx`（替代旧 `InventoryPage.tsx`）、[web/src/pages/TemplatesPage.tsx](../../web/src/pages/TemplatesPage.tsx)、[web/src/pages/ArtifactsPage.tsx](../../web/src/pages/ArtifactsPage.tsx)、[web/src/pages/OperationsPage.tsx](../../web/src/pages/OperationsPage.tsx)、[web/src/pages/PkiPage.tsx](../../web/src/pages/PkiPage.tsx) | 交付 6 大多集群工作区界面，全量覆盖加载、空态、错误重试与正常四态，Light/Dark 对比度 `>= 4.5:1`，`<768px` 视口零横向溢出 |
-| `squad-ops-qa` | 修改 | [deploy/docker/Dockerfile](../../deploy/docker/Dockerfile) / [deploy/compose/config/compose.yml](../../deploy/compose/config/compose.yml) / [deploy/compose/lib/common.sh](../../deploy/compose/lib/common.sh) | 容器启动收敛为单数据卷 `/data`、`CMD ["--listen", "0.0.0.0:19912", "--data-dir", "/data"]`（可选挂载 `RTKK_MASTER_KEY_FILE`）与 `HEALTHCHECK CMD ["/usr/local/bin/rtkk", "--healthcheck", "http://127.0.0.1:19912/api/v1/health"]` |
-| `squad-ops-qa` | 修改 / 新建 | [web/e2e/parkui-and-journey.spec.ts](../../web/e2e/parkui-and-journey.spec.ts)、`scripts/gate/step00.sh` ～ `scripts/gate/step08.sh`、新建 `scripts/gate/step09.sh`、[scripts/gate/vps-cluster-e2e.sh](../../scripts/gate/vps-cluster-e2e.sh) | 适配纯 Daemon 与多集群 API，新增 `step09.sh` 专项验收多集群隔离、SQLite 密文落盘、滚动加固/扩缩容、12 探针巡检与 `v0.0.7` YAML 一键导入 |
+| `squad-web` | 修改 / 新建 | `web/src/pages/OverviewPage.tsx`、`web/src/pages/ClusterStudioPage.tsx`（替代旧 `InventoryPage.tsx`）、`web/src/pages/TemplatesPage.tsx`、[web/src/pages/ArtifactsPage.tsx](../../../web/src/pages/ArtifactsPage.tsx)、`web/src/pages/OperationsPage.tsx`、`web/src/pages/PkiPage.tsx` | 交付 6 大多集群工作区界面，全量覆盖加载、空态、错误重试与正常四态，Light/Dark 对比度 `>= 4.5:1`，`<768px` 视口零横向溢出 |
+| `squad-ops-qa` | 修改 | [deploy/docker/Dockerfile](../../../deploy/docker/Dockerfile) / [deploy/compose/config/compose.yml](../../../deploy/compose/config/compose.yml) / [deploy/compose/lib/common.sh](../../../deploy/compose/lib/common.sh) | 容器启动收敛为单数据卷 `/data`、`CMD ["--listen", "0.0.0.0:19912", "--data-dir", "/data"]`（可选挂载 `RTKK_MASTER_KEY_FILE`）与 `HEALTHCHECK CMD ["/usr/local/bin/rtkk", "--healthcheck", "http://127.0.0.1:19912/api/v1/health"]` |
+| `squad-ops-qa` | 修改 / 新建 | [web/e2e/parkui-and-journey.spec.ts](../../../web/e2e/parkui-and-journey.spec.ts)、`scripts/gate/step00.sh` ～ `scripts/gate/step08.sh`、新建 `scripts/gate/step09.sh`、[scripts/gate/vps-cluster-e2e.sh](../../../scripts/gate/vps-cluster-e2e.sh) | 适配纯 Daemon 与多集群 API，新增 `step09.sh` 专项验收多集群隔离、SQLite 密文落盘、滚动加固/扩缩容、12 探针巡检与 `v0.0.7` YAML 一键导入 |
 
 ---
 
@@ -43,7 +43,7 @@
 
 ## 3. G3 端到端门禁体系升级（`step00` ～ `step09` 全绿契约）
 
-Stage 3.4 同步升级全部门禁脚本以对齐纯 Daemon 启动参数与多集群 REST API，确保 [scripts/check_traceability.py](../../scripts/check_traceability.py) 对 `C01` ～ `C42` 的断言校验 100% 闭合：
+Stage 3.4 同步升级全部门禁脚本以对齐纯 Daemon 启动参数与多集群 REST API，确保 [scripts/check_traceability.py](../../../scripts/check_traceability.py) 对 `C01` ～ `C42` 的断言校验 100% 闭合：
 
 1. **存量门禁平滑升级（`step00.sh` ～ `step08.sh`）**：
    - `step00.sh`：验证纯 Daemon `rtkk --version`、`rtkk --healthcheck` 非运行态非零退出码、非法 `--listen` / 损坏 `--master-key-file` 快速失败，以及通过无盘 API + 本地 `localhost` 执行完成 99 年证书签发与双次幂等任务验证（保持 `C01`、`C07`、`C14` 断言名兼容）；

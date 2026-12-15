@@ -323,3 +323,134 @@ roles:
     }
     Ok(())
 }
+
+fn find_copy_content_by_dest(pb: &Playbook, dest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for play in &pb.0 {
+        if let Some(ref tasks) = play.tasks {
+            for t in tasks {
+                if let Some(copy) = t.copy.as_ref()
+                    && copy.get("dest").and_then(serde_json::Value::as_str) == Some(dest)
+                    && let Some(content) = copy.get("content").and_then(serde_json::Value::as_str)
+                {
+                    out.push(content.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assert_identical_copy_dest(
+    deploy_pb: &Playbook,
+    harden_pb: &Playbook,
+    scale_add_pb: &Playbook,
+    dest: &str,
+) -> Result<String, String> {
+    let deploy_items = find_copy_content_by_dest(deploy_pb, dest);
+    let harden_items = find_copy_content_by_dest(harden_pb, dest);
+    let scale_items = find_copy_content_by_dest(scale_add_pb, dest);
+    let canonical = deploy_items
+        .first()
+        .ok_or_else(|| format!("deploy.yaml missing {dest} task"))?
+        .clone();
+    if deploy_items.len() != 2 || harden_items.len() != 1 || scale_items.len() != 1 {
+        return Err(format!(
+            "unexpected {dest} task counts: deploy={}, harden={}, scale-add={}",
+            deploy_items.len(),
+            harden_items.len(),
+            scale_items.len()
+        ));
+    }
+    for item in deploy_items
+        .iter()
+        .chain(harden_items.iter())
+        .chain(scale_items.iter())
+    {
+        if item != &canonical {
+            return Err(format!("{dest} drifted across deploy/harden/scale-add"));
+        }
+    }
+    Ok(canonical)
+}
+
+#[tokio::test]
+async fn cross_playbook_idempotency_and_consistency_invariants() -> Result<(), String> {
+    let dir = TempDir::new("cross-pb-consistency")?;
+    let store = SqliteStore::open(DataDirLayout::new(dir.path().join("data")))
+        .map_err(|e| e.to_string())?;
+
+    let (deploy_pb, _) = compile_playbook_from_store(&store, "deploy").await?;
+    let (harden_pb, _) = compile_playbook_from_store(&store, "harden").await?;
+    let (scale_add_pb, _) = compile_playbook_from_store(&store, "scale-add").await?;
+
+    let canonical_unit = assert_identical_copy_dest(
+        &deploy_pb,
+        &harden_pb,
+        &scale_add_pb,
+        "/etc/systemd/system/kubelet.service",
+    )?;
+    if !canonical_unit.contains("ExecStart=/usr/bin/kubelet ")
+        || !canonical_unit.contains("kubeadm-flags.env")
+    {
+        return Err(
+            "canonical kubelet.service must use /usr/bin/kubelet and kubeadm-flags.env".to_owned(),
+        );
+    }
+
+    let _canonical_dropin = assert_identical_copy_dest(
+        &deploy_pb,
+        &harden_pb,
+        &scale_add_pb,
+        "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf",
+    )?;
+
+    let mut deploy_cmds = Vec::new();
+    for p in &deploy_pb.0 {
+        if let Some(ref tasks) = p.tasks {
+            collect_shell_commands(tasks, &mut deploy_cmds);
+        }
+    }
+    for cmd in &deploy_cmds {
+        if cmd.contains("tar -C /usr/local ") || cmd.contains("tar -C /opt/cni/bin ") {
+            return Err(format!(
+                "deploy.yaml must not extract directly into live binary directories: {cmd}"
+            ));
+        }
+    }
+    let has_serial_containerd_restart = deploy_pb.0.iter().any(|p| {
+        p.serial == Some(json!(1)) && p.name.as_deref().is_some_and(|n| n.contains("Containerd"))
+    });
+    if !has_serial_containerd_restart {
+        return Err(
+            "deploy.yaml must include a serial:1 rolling restart play for containerd".to_owned(),
+        );
+    }
+
+    let harden_raw = include_str!("../configs/harden.yaml");
+    if harden_raw.contains("sysctl_net_core_somaxconn")
+        || harden_raw.contains("\"openebs\")")
+        || harden_raw.contains("ntp.aliyun.com")
+        || !harden_raw.contains("require_time_sync")
+        || !harden_raw.contains("detected_vip_interface")
+    {
+        return Err(
+            "harden.yaml contains legacy variable names, hardcoded public NTP, or missing require_time_sync/detected_vip_interface"
+                .to_owned(),
+        );
+    }
+
+    let scale_raw = include_str!("../configs/scale-add.yaml");
+    if !scale_raw.contains("/etc/systemd/system/containerd.service")
+        || !scale_raw.contains("hosts.toml")
+        || !scale_raw.contains("dest: \"/usr/bin/{{ .item }}\"")
+        || !scale_raw.contains("# RTKK HOSTS START")
+    {
+        return Err(
+            "scale-add.yaml missing complete fresh-worker bootstrap or canonical hosts marker"
+                .to_owned(),
+        );
+    }
+
+    Ok(())
+}

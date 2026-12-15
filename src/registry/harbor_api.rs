@@ -84,7 +84,7 @@ pub struct HarborArtifactInfo {
 /// Reconciled project listing returned by [`list_harbor_projects_reconciled`].
 #[derive(Debug, Clone, Serialize)]
 pub struct HarborProjectsOverview {
-    /// Probed base URL of the target registry (e.g. `"https://192.168.26.3"`).
+    /// Probed base URL of the target registry (e.g. `"https://192.168.10.50"`).
     pub base_url: String,
     /// Registry host prefix extracted from `registry.url`.
     pub registry_host: String,

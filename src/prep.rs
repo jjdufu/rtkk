@@ -161,7 +161,9 @@ fn build_rewrite_hosts_block_cmd(host_block: &str) -> String {
     let awk_script = shell_single_quote(
         "/^# RTKK HOSTS START$/ { skip=1; next } \
          /^# RTKK HOSTS END$/ { skip=0; next } \
-         !skip { lines[++n] = $0 } \
+         /^# BEGIN RTKK HOSTS$/ { skip_legacy=1; next } \
+         /^# END RTKK HOSTS$/ { skip_legacy=0; next } \
+         !skip && !skip_legacy { lines[++n] = $0 } \
          END { \
            while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; \
            for (i = 1; i <= n; i++) print lines[i]; \

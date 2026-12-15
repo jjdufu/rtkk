@@ -140,6 +140,7 @@ export interface HostProbeResult {
   os_pretty: string;
   arch: string;
   nics: string[];
+  primary_nic?: string;
   latency_ms: number;
   missing_packages: string[];
   error: string | null;

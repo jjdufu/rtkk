@@ -44,7 +44,7 @@ vars:
   cni_version: "v1.10.0"
   helm_version: "v4.3.2"
   control_plane_endpoint: ""
-  # kube-vip ARP interface on control-plane nodes (must match primary NIC)
+  # kube-vip ARP interface on control-plane nodes (empty or "auto" detects per-node primary NIC by host IP)
   vip_interface: ""
   # Cluster networking (single source for kubeadm / Cilium / NodeLocalDNS)
   pod_subnet: "10.233.0.0/18"

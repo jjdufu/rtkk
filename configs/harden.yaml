@@ -64,6 +64,32 @@
       set_global: true
       changed_when: "false"
       tags: ["always", "kube-vip", "apiserver"]
+    - name: Detect or verify kube-vip network interface on control plane nodes
+      shell: |
+        set -eu
+        cfg='{{ default "" .vip_interface }}'
+        if [ -n "$cfg" ] && [ "$cfg" != "auto" ]; then
+          if ! ip link show dev "$cfg" >/dev/null 2>&1; then
+            avail="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+            echo "vip_interface '$cfg' does not exist on {{ .inventory_hostname }}; available interfaces: $avail" >&2
+            exit 1
+          fi
+          printf '%s' "$cfg"
+          exit 0
+        fi
+        iface="$(ip -o -4 addr show 2>/dev/null | awk -v ip='{{ .ip }}' '{split($4,a,"/"); if (a[1]==ip) {sub(/@.*/,"",$2); print $2; exit}}')"
+        if [ -z "$iface" ]; then
+          iface="$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+        fi
+        if [ -z "$iface" ]; then
+          avail="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+          echo "failed to auto-detect vip_interface for {{ .inventory_hostname }} ({{ .ip }}); available interfaces: $avail" >&2
+          exit 1
+        fi
+        printf '%s' "$iface"
+      register: detected_vip_interface
+      changed_when: "false"
+      tags: ["always", "kube-vip", "apiserver"]
 
 - name: Stage 1a - Converge NTP Time Sync and Kernel Sysctl Baseline Across All Nodes
   hosts: all
@@ -71,23 +97,80 @@
     - name: Converge chrony or systemd-timesyncd NTP configuration
       shell: |
         set -eu
-        ntp_servers='{{ default "ntp.aliyun.com" .ntp_servers }}'
-        if command -v chronyc >/dev/null 2>&1 || systemctl list-unit-files chrony.service >/dev/null 2>&1; then
-          mkdir -p /etc/chrony/conf.d
-          {
-            for srv in $ntp_servers; do
-              printf 'server %s iburst\n' "$srv"
-            done
-          } > /etc/chrony/conf.d/90-rtkk-ntp.conf
-          systemctl enable --now chrony
-          systemctl restart chrony
-        else
-          mkdir -p /etc/systemd/timesyncd.conf.d
-          printf '[Time]\nNTP=%s\n' "$ntp_servers" > /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf
-          systemctl enable --now systemd-timesyncd
-          systemctl restart systemd-timesyncd
+        servers="{{- range $i, $s := .ntp_servers }}{{ if $i }} {{ end }}{{ $s }}{{- end }}"
+        if [ -z "$servers" ]; then
+          exit 0
         fi
-        timedatectl show -p NTPSynchronized --value
+        if command -v chronyd >/dev/null 2>&1 || systemctl list-unit-files chrony.service chronyd.service 2>/dev/null | grep -qE '^chronyd?\.service'; then
+          mkdir -p /etc/chrony/sources.d
+          tmp_file="/tmp/.rtkk-ntp.sources.$$"
+          : > "$tmp_file"
+          for srv in $servers; do
+            printf 'server %s iburst\n' "$srv" >> "$tmp_file"
+          done
+          if [ ! -f /etc/chrony/sources.d/99-rtkk-ntp.sources ] || ! cmp -s "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources; then
+            install -m 0644 "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources
+            rm -f "$tmp_file"
+            rm -f /etc/chrony/conf.d/90-rtkk-ntp.conf
+            if systemctl list-unit-files chrony.service 2>/dev/null | grep -q '^chrony\.service'; then
+              systemctl enable --now chrony.service >/dev/null 2>&1 || true
+              systemctl restart chrony.service
+            else
+              systemctl enable --now chronyd.service >/dev/null 2>&1 || true
+              systemctl restart chronyd.service
+            fi
+            printf 'updated'
+          else
+            rm -f "$tmp_file"
+          fi
+        elif [ -x /lib/systemd/systemd-timesyncd ] || [ -x /usr/lib/systemd/systemd-timesyncd ]; then
+          mkdir -p /etc/systemd/timesyncd.conf.d
+          tmp_file="/tmp/.rtkk-ntp.conf.$$"
+          printf '[Time]\nNTP=%s\n' "$servers" > "$tmp_file"
+          if [ ! -f /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf ] || ! cmp -s "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf; then
+            install -m 0644 "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf
+            rm -f "$tmp_file"
+            rm -f /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf
+            timedatectl set-ntp true >/dev/null 2>&1 || true
+            systemctl enable --now systemd-timesyncd.service >/dev/null 2>&1 || true
+            systemctl restart systemd-timesyncd.service
+            printf 'updated'
+          else
+            rm -f "$tmp_file"
+          fi
+        else
+          echo "Neither chrony nor systemd-timesyncd is installed on {{ .inventory_hostname }}" >&2
+          exit 1
+        fi
+      when: "not (empty .ntp_servers)"
+      changed_when: 'eq .stdout "updated"'
+      tags: ["ntp"]
+    - name: Verify node clock NTP synchronization status
+      shell: |
+        set -eu
+        require_sync='{{ eq (printf "%v" (default false .require_time_sync)) "true" }}'
+        synced="no"
+        if [ "$require_sync" = "true" ]; then
+          i=1
+          while [ "$i" -le 5 ]; do
+            synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'no')"
+            if [ "$synced" = "yes" ]; then
+              printf 'synchronized'
+              exit 0
+            fi
+            if [ "$i" -lt 5 ]; then
+              sleep 3
+            fi
+            i=$((i + 1))
+          done
+          echo "Node {{ .inventory_hostname }} clock is not NTP synchronized (NTPSynchronized=$synced)" >&2
+          timedatectl status >&2 || true
+          exit 1
+        else
+          synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'unknown')"
+          printf 'NTPSynchronized=%s' "$synced"
+        fi
+      changed_when: "false"
       tags: ["ntp"]
     - name: Converge RTKK production kernel sysctl parameters
       copy:
@@ -96,9 +179,9 @@
           vm.dirty_background_ratio = 0
           vm.dirty_bytes = {{ int (default "268435456" .sysctl_vm_dirty_bytes) }}
           vm.dirty_background_bytes = {{ int (default "67108864" .sysctl_vm_dirty_background_bytes) }}
-          net.core.somaxconn = {{ int (default "32768" .sysctl_net_core_somaxconn) }}
+          net.core.somaxconn = {{ int (default "32768" .sysctl_net_somaxconn) }}
           net.ipv4.tcp_max_syn_backlog = {{ int (default "16384" .sysctl_tcp_max_syn_backlog) }}
-          net.netfilter.nf_conntrack_max = {{ int (default "524288" .sysctl_nf_conntrack_max) }}
+          net.netfilter.nf_conntrack_max = {{ int (default "262144" .sysctl_nf_conntrack_max) }}
         dest: "/etc/sysctl.d/99-rtkk-hardening.conf"
         mode: "0644"
       register: rtkk_sysctl_file
@@ -113,7 +196,7 @@
   roles:
     - role: addon-openebs
       tags: ["openebs"]
-      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "openebs"))) "false")'
+      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "openebs_localpv"))) "false")'
     - role: addon-metrics-server
       tags: ["metrics-server"]
       when: 'and (eq .inventory_hostname .first_control_plane) (eq (printf "%v" (default false (index . "addons" "metrics_server"))) "true")'
@@ -340,15 +423,6 @@
     - role: addon-nodelocaldns
       tags: ["nodelocaldns"]
       when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false")'
-  tasks:
-    - name: Rollout restart Cilium DaemonSet and Operator to apply converged values
-      shell: |
-        set -eu
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout restart ds/cilium deploy/cilium-operator
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium --timeout=180s
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator --timeout=180s
-      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
-      tags: ["cni"]
 
 - name: Stage 3b - Clean Residual kube-proxy Rules, NodeLocalDNS Dummy Links and VXLAN Interfaces
   hosts: k8s_cluster
@@ -396,15 +470,15 @@
           [Unit]
           Description=kubelet: The Kubernetes Node Agent
           Documentation=https://kubernetes.io/docs/
-          Wants=network-online.target
-          After=network-online.target
-
+          After=containerd.service
+          Requires=containerd.service
           [Service]
-          ExecStart=/usr/local/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --container-runtime-endpoint=unix:///run/containerd/containerd.sock
+          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+          EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
+          EnvironmentFile=-/etc/default/kubelet
           Restart=always
           StartLimitInterval=0
           RestartSec=10
-
           [Install]
           WantedBy=multi-user.target
         dest: "/etc/systemd/system/kubelet.service"
@@ -418,8 +492,8 @@
           kind: KubeletConfiguration
           systemReserved:
             cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
-            memory: "{{ default "512Mi" .kubelet_system_reserved_memory }}"
-            ephemeral-storage: "{{ default "2Gi" .kubelet_system_reserved_ephemeral_storage }}"
+            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
           kubeReserved:
             cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
             memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
@@ -429,6 +503,17 @@
             nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
             nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
             imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+          evictionSoft:
+            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+          evictionSoftGracePeriod:
+            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+          {{- end }}
+          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+          serializeImagePulls: {{ $serializePulls }}
+          {{- if not $serializePulls }}
+          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+          {{- end }}
           containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
           containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
         dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"

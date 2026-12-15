@@ -1,42 +1,24 @@
 import {
   ChevronsLeft,
   ChevronsRight,
-  FileCode2,
-  LayoutDashboard,
+  History,
   LogOut,
   Package,
-  Play,
   Server,
-  ShieldCheck,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import type { AuthMeResponse } from "../../lib/api/auth";
 import { SIDEBAR_ROUTES, type RouteKey } from "../../modules/registry";
 import { Button } from "../primitives/Button";
 
-const ROUTE_ICONS: Record<Exclude<RouteKey, "login">, ReactNode> = {
-  overview: <LayoutDashboard size={15} />,
-  studio: <Server size={15} />,
-  templates: <FileCode2 size={15} />,
+const ROUTE_ICONS: Partial<Record<RouteKey, ReactNode>> = {
+  clusters: <Server size={15} />,
   artifacts: <Package size={15} />,
-  operations: <Play size={15} />,
-  pki: <ShieldCheck size={15} />,
+  jobs: <History size={15} />,
 };
 
-interface NavGroup {
-  readonly key: string;
-  readonly title: string;
-  readonly routeKeys: readonly Exclude<RouteKey, "login">[];
-}
-
-const NAV_GROUPS: readonly NavGroup[] = [
-  { key: "cluster", title: "集群中心", routeKeys: ["overview", "studio", "templates"] },
-  { key: "delivery", title: "交付运维", routeKeys: ["artifacts", "operations"] },
-  { key: "security", title: "安全托管", routeKeys: ["pki"] },
-];
-
 export interface SidebarNavProps {
-  activePath: string;
+  activeRouteKey: RouteKey;
   authInfo: AuthMeResponse | null;
   collapsed?: boolean;
   showLogout?: boolean;
@@ -46,7 +28,7 @@ export interface SidebarNavProps {
 }
 
 export function SidebarNav({
-  activePath,
+  activeRouteKey,
   authInfo,
   collapsed = false,
   showLogout = false,
@@ -54,14 +36,13 @@ export function SidebarNav({
   onNavigate,
   onLogout,
 }: SidebarNavProps) {
-  const routeByKey = new Map(SIDEBAR_ROUTES.map((r) => [r.key, r]));
   const versionTitle = authInfo
     ? `RTKK v${authInfo.version} · ${authInfo.bind_addr} · ${authInfo.data_dir}`
     : "RTKK";
 
   return (
     <div className="h-full flex flex-col justify-between select-none">
-      <div className="space-y-3">
+      <div className="space-y-4">
         <div
           className={`flex h-9 items-center ${
             collapsed ? "justify-center" : "pl-1.5 pr-0.5"
@@ -69,7 +50,7 @@ export function SidebarNav({
         >
           <button
             type="button"
-            onClick={() => onNavigate("/overview")}
+            onClick={() => onNavigate("/clusters")}
             className={`flex items-center gap-2 min-w-0 rounded-md cursor-pointer ${
               collapsed ? "mx-auto justify-center" : ""
             }`}
@@ -97,90 +78,61 @@ export function SidebarNav({
           </button>
         </div>
 
-        <nav aria-label="主导航" className="space-y-0.5">
-          {NAV_GROUPS.map((group, groupIdx) => {
-            const items = group.routeKeys
-              .map((k) => routeByKey.get(k))
-              .filter((r): r is (typeof SIDEBAR_ROUTES)[number] => Boolean(r));
-            if (items.length === 0) {
-              return null;
-            }
-            return (
-              <div key={group.key} className={!collapsed && groupIdx > 0 ? "pt-3" : ""}>
-                {collapsed ? (
-                  groupIdx > 0 ? (
-                    <div
-                      aria-hidden="true"
-                      className="mx-1.5 my-2 border-t"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    />
-                  ) : null
-                ) : (
-                  <div
-                    className="px-2 pb-1 text-[11px] font-medium tracking-wide truncate"
-                    style={{ color: "var(--sidebar-muted)" }}
-                  >
-                    {group.title}
-                  </div>
-                )}
-
-                <ul className="space-y-0.5 list-none m-0 p-0">
-                  {items.map((route) => {
-                    const active =
-                      route.path === "/overview"
-                        ? activePath === "/" || activePath === "/overview"
-                        : activePath.startsWith(route.path);
-                    const iconNode = route.key !== "login" ? ROUTE_ICONS[route.key] : null;
-                    return (
-                      <li key={route.key}>
-                        <button
-                          type="button"
-                          aria-current={active ? "page" : undefined}
-                          aria-label={collapsed ? route.label : undefined}
-                          title={collapsed ? route.label : undefined}
-                          data-nav-item={route.key}
-                          onClick={() => onNavigate(route.path)}
-                          className={`group relative flex items-center rounded-lg text-[13px] transition-colors duration-150 ease-out cursor-pointer ${
-                            collapsed
-                              ? "h-9 w-9 mx-auto justify-center p-0"
-                              : "w-full gap-2 px-2 py-1.5"
-                          } ${active ? "font-semibold" : "font-medium rtkk-nav-item"}`}
-                          style={
-                            active
-                              ? {
-                                  backgroundColor: "var(--sidebar-active)",
-                                  color: "var(--xblue)",
-                                }
-                              : {
-                                  backgroundColor: "transparent",
-                                  color: "var(--text-muted)",
-                                }
+        <nav aria-label="主导航">
+          <ul className="space-y-1 list-none m-0 p-0">
+            {SIDEBAR_ROUTES.map((route) => {
+              const active =
+                route.key === activeRouteKey ||
+                (route.key === "clusters" && activeRouteKey === "cluster_detail") ||
+                (route.key === "jobs" && activeRouteKey === "job_detail");
+              const iconNode = ROUTE_ICONS[route.key] ?? null;
+              return (
+                <li key={route.key}>
+                  <button
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    aria-label={collapsed ? route.label : undefined}
+                    title={collapsed ? route.label : undefined}
+                    data-nav-item={route.key}
+                    onClick={() => onNavigate(route.path)}
+                    className={`group relative flex items-center rounded-lg text-[13px] transition-colors duration-150 ease-out cursor-pointer ${
+                      collapsed
+                        ? "h-9 w-9 mx-auto justify-center p-0"
+                        : "w-full gap-2.5 pl-3 pr-2 py-2"
+                    } ${active ? "font-semibold" : "font-medium rtkk-nav-item"}`}
+                    style={
+                      active
+                        ? {
+                            backgroundColor: "var(--sidebar-active)",
+                            color: "var(--xblue)",
                           }
-                        >
-                          {active ? (
-                            <span
-                              aria-hidden="true"
-                              className={`absolute top-2 bottom-2 w-[2.5px] rounded-full ${
-                                collapsed ? "-left-1.5" : "left-1"
-                              }`}
-                              style={{ backgroundColor: "var(--accent)" }}
-                            />
-                          ) : null}
-                          <span
-                            className="shrink-0 inline-flex items-center justify-center transition-colors duration-150"
-                            style={{ color: active ? "var(--xblue)" : undefined }}
-                          >
-                            {iconNode}
-                          </span>
-                          {!collapsed ? <span className="truncate">{route.label}</span> : null}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            );
-          })}
+                        : {
+                            backgroundColor: "transparent",
+                            color: "var(--text-muted)",
+                          }
+                    }
+                  >
+                    {active ? (
+                      <span
+                        aria-hidden="true"
+                        className={`absolute top-2 bottom-2 w-[2.5px] rounded-full ${
+                          collapsed ? "-left-1.5" : "left-1"
+                        }`}
+                        style={{ backgroundColor: "var(--accent)" }}
+                      />
+                    ) : null}
+                    <span
+                      className="shrink-0 inline-flex items-center justify-center transition-colors duration-150"
+                      style={{ color: active ? "var(--xblue)" : undefined }}
+                    >
+                      {iconNode}
+                    </span>
+                    {!collapsed ? <span className="truncate">{route.label}</span> : null}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </nav>
       </div>
 

@@ -21,17 +21,47 @@
       shell: |
         set -eu
         tmp="/tmp/.rtkk-hosts.$$"
-        awk 'BEGIN{skip=0} /^# BEGIN RTKK HOSTS/{skip=1;next} /^# END RTKK HOSTS/{skip=0;next} !skip{print}' /etc/hosts > "$tmp"
-        {
-          printf '# BEGIN RTKK HOSTS\n'
-          {{- range $h := .groups.k8s_cluster }}
-          {{- $hv := index $.hostvars $h }}
-          printf '%s %s\n' '{{ default $h $hv.ip }}' '{{ $h }}'
-          {{- end }}
-          printf '# END RTKK HOSTS\n'
-        } >> "$tmp"
-        install -m 0644 "$tmp" /etc/hosts
+        cat <<'EOF' | awk '
+          NR == FNR {
+            if ($0 != "") desired[++dm] = $0
+            next
+          }
+          /^# RTKK HOSTS START$/ { in_rtkk=1; next }
+          /^# RTKK HOSTS END$/ { in_rtkk=0; next }
+          /^# BEGIN RTKK HOSTS$/ { in_legacy=1; next }
+          /^# END RTKK HOSTS$/ { in_legacy=0; next }
+          in_rtkk {
+            if (NF >= 2) {
+              alias[$1 " " $2] = $0
+            }
+            next
+          }
+          !in_legacy { out[++n] = $0 }
+          END {
+            for (i = 1; i <= n; i++) print out[i]
+            print "# RTKK HOSTS START"
+            for (i = 1; i <= dm; i++) {
+              line = desired[i]
+              if (line in alias) {
+                print alias[line]
+              } else {
+                print line
+              }
+            }
+            print "# RTKK HOSTS END"
+          }
+        ' - /etc/hosts > "$tmp"
+        {{- range $h := .groups.all }}
+        {{- $hv := index $.hostvars $h }}
+        {{ default $h $hv.ip }} {{ $h }}
+        {{- end }}
+        EOF
+        if ! cmp -s /etc/hosts "$tmp" 2>/dev/null; then
+          install -m 0644 "$tmp" /etc/hosts
+          printf 'updated'
+        fi
         rm -f "$tmp"
+      changed_when: 'eq .stdout "updated"'
       tags: ["scale-add", "hosts"]
 
 - name: Scale-Add Stage 3 - Bootstrap and Join Newly Added Worker Nodes Only
@@ -57,37 +87,294 @@
       shell: |
         set -eu
         staging="/tmp/.rtkk-containerd-$$"
-        rm -rf "$staging" && mkdir -p "$staging"
+        rm -rf "$staging" && mkdir -p "$staging" /usr/local/bin
         tar -C "$staging" -xzf /tmp/containerd.tar.gz
+        changed="false"
         for b in "$staging"/bin/*; do
-          install -m 0755 "$b" "/usr/local/bin/$(basename "$b")"
+          [ -f "$b" ] || continue
+          name="$(basename "$b")"
+          dst="/usr/local/bin/$name"
+          if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
+            tmp="/usr/local/bin/.rtkk-tmp-${name}.$$"
+            install -m 0755 "$b" "$tmp"
+            mv -f "$tmp" "$dst"
+            changed="true"
+          fi
         done
         rm -rf "$staging" /tmp/containerd.tar.gz
+        if [ "$changed" = "true" ]; then printf 'updated'; fi
+      changed_when: 'eq .stdout "updated"'
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
-    - name: Upload runc and Kubernetes Worker binaries
+    - name: Upload runc binary to fresh Worker
+      copy:
+        src: "downloads://bin/runc"
+        dest: "/usr/local/bin/runc"
+        mode: "0755"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Upload Kubernetes Worker binaries
       copy:
         src: "downloads://bin/{{ .item }}"
-        dest: "/usr/local/bin/{{ .item }}"
+        dest: "/usr/bin/{{ .item }}"
         mode: "0755"
-      with_items: ["runc", "kubeadm", "kubelet", "kubectl"]
+      with_items: ["kubeadm", "kubelet", "kubectl"]
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
-    - name: Upload and extract CNI plugins on fresh Worker
+    - name: Upload CNI plugins archive to fresh Worker
       copy:
         src: "downloads://tar/cni-plugins.tgz"
         dest: "/tmp/cni-plugins.tgz"
         mode: "0644"
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
-    - name: Extract CNI plugins into /opt/cni/bin
-      shell: "mkdir -p /opt/cni/bin && tar -C /opt/cni/bin -xzf /tmp/cni-plugins.tgz && rm -f /tmp/cni-plugins.tgz"
+    - name: Extract CNI plugins atomically into /opt/cni/bin on fresh Worker
+      shell: |
+        set -eu
+        staging="/tmp/.rtkk-cni-$$"
+        rm -rf "$staging" && mkdir -p "$staging" /opt/cni/bin /etc/cni/net.d /etc/containerd
+        tar -C "$staging" -xzf /tmp/cni-plugins.tgz
+        changed="false"
+        for b in "$staging"/*; do
+          [ -f "$b" ] || continue
+          name="$(basename "$b")"
+          dst="/opt/cni/bin/$name"
+          if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
+            tmp="/opt/cni/bin/.rtkk-tmp-${name}.$$"
+            install -m 0755 "$b" "$tmp"
+            mv -f "$tmp" "$dst"
+            changed="true"
+          fi
+        done
+        rm -rf "$staging" /tmp/cni-plugins.tgz
+        if [ "$changed" = "true" ]; then printf 'updated'; fi
+      changed_when: 'eq .stdout "updated"'
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
     - name: Render containerd configuration on fresh Worker
       template:
         src: "templates/containerd-config.toml.gtmpl"
         dest: "/etc/containerd/config.toml"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Create certs.d directories for public registries on fresh Worker
+      command: "mkdir -p /etc/containerd/certs.d/{{ .item }}"
+      with_items: "{{ .public_registries }}"
+      when: 'and (eq .worker_join_state.stdout "fresh") (ne (printf "%v" (default false .enable_public_registry_mirrors)) "true")'
+      tags: ["scale-add"]
+    - name: Create certs.d directories for mirrored public registries on fresh Worker
+      command: "mkdir -p /etc/containerd/certs.d/{{ .item.host }}"
+      with_items: "{{ .public_registry_mirrors }}"
+      when: 'and (eq .worker_join_state.stdout "fresh") (eq (printf "%v" (default false .enable_public_registry_mirrors)) "true")'
+      tags: ["scale-add"]
+    - name: Create certs.d default fallback directory on fresh Worker
+      command: "mkdir -p /etc/containerd/certs.d/_default"
+      when: '{{- if and (eq .worker_join_state.stdout "fresh") (eq (printf "%v" (default false .enable_public_registry_mirrors)) "true") -}}{{ not (empty (default "" .public_registry_default_mirror_project)) }}{{- else -}}false{{- end -}}'
+      tags: ["scale-add"]
+    - name: Create certs.d directory for private registry on fresh Worker
+      command: 'mkdir -p /etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Copy private registry custom CA certificate to fresh Worker
+      copy:
+        src: "{{ .registry.ca_cert_file }}"
+        dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/ca.crt'
+        mode: "0644"
+      when: 'and (eq .worker_join_state.stdout "fresh") (not (empty (default "" (index . "registry" "ca_cert_file"))))'
+      tags: ["scale-add"]
+    - name: Write HTTPS hosts.toml for public registries on fresh Worker
+      copy:
+        content: |
+          {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" (default "" (index . "registry" "url"))))) 0 -}}
+          {{- $hasCa := and (not (empty $regHost)) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
+          {{- $insecure := ne (printf "%v" (default false .public_registries_insecure)) "false" -}}
+          {{- $authEnabled := ne (printf "%v" (default false .public_registries_auth)) "false" -}}
+          {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
+          {{- $useAuth := and $authEnabled (not (empty $authBasic)) -}}
+          {{- $mirrorDefault := default (default "" .public_registries_mirror) (index . "public_registries_mirrors" "default") -}}
+          {{- $rawMirror := default $mirrorDefault (index . "public_registries_mirrors" .item) -}}
+          {{- $primary := ternary (ternary $rawMirror (printf "https://%s" $rawMirror) (regexMatch "^https?://" $rawMirror)) (printf "https://%s" .item) (not (empty $rawMirror)) -}}
+          {{- $overridePath := regexMatch "/v2(/|$)" $primary -}}
+          {{- $allowFallback := and (ne .public_registries_fallback false) (ne .public_registries_fallback "false") -}}
+          {{- if $allowFallback }}
+          server = "https://{{ .item }}"
+          {{- end }}
+          [host."{{ $primary }}"]
+            capabilities = ["pull", "resolve"]
+          {{- if $overridePath }}
+            override_path = true
+          {{- end }}
+          {{- if and $hasCa (regexMatch "^https://" $primary) }}
+            ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- end }}
+          {{- if $insecure }}
+            skip_verify = true
+          {{- end }}
+          {{- if $useAuth }}
+            [host."{{ $primary }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- if and $insecure (regexMatch "^https://" $primary) }}
+          {{- $httpFallback := printf "http://%s" (trimPrefix "https://" $primary) }}
+          [host."{{ $httpFallback }}"]
+            capabilities = ["pull", "resolve"]
+          {{- if $overridePath }}
+            override_path = true
+          {{- end }}
+            skip_verify = true
+          {{- if $useAuth }}
+            [host."{{ $httpFallback }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- end }}
+        dest: "/etc/containerd/certs.d/{{ .item }}/hosts.toml"
+        mode: "0600"
+      with_items: "{{ .public_registries }}"
+      when: 'and (eq .worker_join_state.stdout "fresh") (ne (printf "%v" (default false .enable_public_registry_mirrors)) "true")'
+      tags: ["scale-add"]
+    - name: Write override_path hosts.toml for mirrored public registries on fresh Worker
+      copy:
+        content: |
+          {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
+          {{- $rawScheme := default "auto" .registry.scheme -}}
+          {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
+          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
+          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
+          {{- $allowFallback := eq (printf "%v" (default false .public_registry_mirrors_fallback)) "true" -}}
+          {{- if $allowFallback }}
+          server = "https://{{ .item.host }}"
+          {{- end }}
+          [host."{{ $scheme }}://{{ $regHost }}/v2/{{ .item.project }}"]
+            capabilities = ["pull", "resolve"]
+            override_path = true
+          {{- if and (eq $scheme "https") $hasCa }}
+            ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- end }}
+            skip_verify = {{ $skipVerify }}
+          {{- if not (empty $authBasic) }}
+            [host."{{ $scheme }}://{{ $regHost }}/v2/{{ .item.project }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- if and (eq $rawScheme "auto") $insecure }}
+          [host."http://{{ $regHost }}/v2/{{ .item.project }}"]
+            capabilities = ["pull", "resolve"]
+            override_path = true
+            skip_verify = true
+          {{- if not (empty $authBasic) }}
+            [host."http://{{ $regHost }}/v2/{{ .item.project }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- end }}
+        dest: "/etc/containerd/certs.d/{{ .item.host }}/hosts.toml"
+        mode: "0600"
+      with_items: "{{ .public_registry_mirrors }}"
+      when: 'and (eq .worker_join_state.stdout "fresh") (eq (printf "%v" (default false .enable_public_registry_mirrors)) "true")'
+      tags: ["scale-add"]
+    - name: Write override_path _default hosts.toml for unlisted registries on fresh Worker
+      copy:
+        content: |
+          {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
+          {{- $rawScheme := default "auto" .registry.scheme -}}
+          {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
+          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
+          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
+          {{- $defaultProj := default "external" .public_registry_default_mirror_project -}}
+          [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}"]
+            capabilities = ["pull", "resolve"]
+            override_path = true
+          {{- if and (eq $scheme "https") $hasCa }}
+            ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- end }}
+            skip_verify = {{ $skipVerify }}
+          {{- if not (empty $authBasic) }}
+            [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- if and (eq $rawScheme "auto") $insecure }}
+          [host."http://{{ $regHost }}/v2/{{ $defaultProj }}"]
+            capabilities = ["pull", "resolve"]
+            override_path = true
+            skip_verify = true
+          {{- if not (empty $authBasic) }}
+            [host."http://{{ $regHost }}/v2/{{ $defaultProj }}".header]
+              authorization = "Basic {{ $authBasic }}"
+          {{- end }}
+          {{- end }}
+        dest: "/etc/containerd/certs.d/_default/hosts.toml"
+        mode: "0600"
+      when: '{{- if and (eq .worker_join_state.stdout "fresh") (eq (printf "%v" (default false .enable_public_registry_mirrors)) "true") -}}{{ not (empty (default "" .public_registry_default_mirror_project)) }}{{- else -}}false{{- end -}}'
+      tags: ["scale-add"]
+    - name: Write access-restricted hosts.toml for private registry on fresh Worker
+      copy:
+        content: |
+          {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
+          {{- $scheme := default "auto" .registry.scheme -}}
+          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- if eq $scheme "http" }}
+          server = "http://{{ $regHost }}"
+          [host."http://{{ $regHost }}"]
+            capabilities = ["pull", "resolve"]
+            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
+            [host."http://{{ $regHost }}".header]
+              authorization = "Basic {{ .registry.auth_basic }}"
+          {{- else if eq $scheme "https" }}
+          server = "https://{{ $regHost }}"
+          [host."https://{{ $regHost }}"]
+            capabilities = ["pull", "resolve"]
+          {{- if $hasCa }}
+            ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- end }}
+            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
+            [host."https://{{ $regHost }}".header]
+              authorization = "Basic {{ .registry.auth_basic }}"
+          {{- else }}
+          server = "https://{{ $regHost }}"
+          [host."https://{{ $regHost }}"]
+            capabilities = ["pull", "resolve"]
+          {{- if $hasCa }}
+            ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- end }}
+            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
+            [host."https://{{ $regHost }}".header]
+              authorization = "Basic {{ .registry.auth_basic }}"
+          [host."http://{{ $regHost }}"]
+            capabilities = ["pull", "resolve"]
+            skip_verify = true
+            [host."http://{{ $regHost }}".header]
+              authorization = "Basic {{ .registry.auth_basic }}"
+          {{- end }}
+        dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/hosts.toml'
+        mode: "0600"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Setup containerd systemd service on fresh Worker
+      copy:
+        content: |
+          [Unit]
+          Description=containerd container runtime
+          Documentation=https://containerd.io
+          After=network.target local-fs.target dbus.service
+          [Service]
+          ExecStartPre=-/sbin/modprobe overlay
+          ExecStart=/usr/local/bin/containerd
+          Type=notify
+          Delegate=yes
+          KillMode=process
+          Restart=always
+          RestartSec=5
+          LimitNPROC=infinity
+          LimitCORE=infinity
+          LimitNOFILE=1048576
+          TasksMax=infinity
+          OOMScoreAdjust=-999
+          [Install]
+          WantedBy=multi-user.target
+        dest: "/etc/systemd/system/containerd.service"
         mode: "0644"
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
@@ -99,6 +386,38 @@
         daemon_reload: true
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
+    - name: Create kubelet systemd service file on fresh Worker
+      copy:
+        content: |
+          [Unit]
+          Description=kubelet: The Kubernetes Node Agent
+          Documentation=https://kubernetes.io/docs/
+          After=containerd.service
+          Requires=containerd.service
+          [Service]
+          ExecStart=/usr/bin/kubelet --config=/var/lib/kubelet/config.yaml --config-dir=/etc/kubernetes/kubelet.conf.d --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+          EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
+          EnvironmentFile=-/etc/default/kubelet
+          Restart=always
+          StartLimitInterval=0
+          RestartSec=10
+          [Install]
+          WantedBy=multi-user.target
+        dest: "/etc/systemd/system/kubelet.service"
+        mode: "0644"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Enable kubelet service on fresh Worker
+      systemd:
+        name: kubelet
+        enabled: true
+        daemon_reload: true
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Create kubelet drop-in config directory on fresh Worker
+      command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
+      when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
     - name: Write role-tiered kubelet tuning drop-in on fresh Worker
       copy:
         content: |
@@ -106,8 +425,8 @@
           kind: KubeletConfiguration
           systemReserved:
             cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
-            memory: "{{ default "512Mi" .kubelet_system_reserved_memory }}"
-            ephemeral-storage: "{{ default "2Gi" .kubelet_system_reserved_ephemeral_storage }}"
+            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
           kubeReserved:
             cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
             memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
@@ -117,12 +436,25 @@
             nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
             nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
             imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+          evictionSoft:
+            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+          evictionSoftGracePeriod:
+            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+          {{- end }}
+          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+          serializeImagePulls: {{ $serializePulls }}
+          {{- if not $serializePulls }}
+          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+          {{- end }}
+          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
         dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
         mode: "0644"
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
     - name: Join fresh Worker node into cluster
-      shell: "{{ .global.worker_join_cmd.stdout }} --cri-socket unix:///run/containerd/containerd.sock"
+      shell: "{{ .global.worker_join_cmd.stdout }} --cri-socket=unix:///var/run/containerd/containerd.sock"
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
     - name: Wait for newly joined Worker node to report Ready

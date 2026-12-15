@@ -50,7 +50,16 @@
         for iface in cilium_host cilium_net cilium_vxlan nodelocaldns; do
           ip link delete "$iface" 2>/dev/null || true
         done
-        ip addr del {{ index (splitList ":" .control_plane_endpoint) 0 }}/32 dev {{ .vip_interface }} 2>/dev/null || true
+        vip='{{ index (splitList ":" .control_plane_endpoint) 0 }}'
+        if [ -n "$vip" ]; then
+          iface='{{ default "" .vip_interface }}'
+          if [ -z "$iface" ] || [ "$iface" = "auto" ]; then
+            iface="$(ip -o -4 addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) {sub(/@.*/,"",$2); print $2; exit}}')"
+          fi
+          if [ -n "$iface" ]; then
+            ip addr del "${vip}/32" dev "$iface" 2>/dev/null || true
+          fi
+        fi
       when: 'eq (printf "%v" (default false .force_reinstall)) "true"'
       ignore_errors: true
     - name: Reset iptables rules including raw table
@@ -79,17 +88,47 @@
       tags: ["preflight", "baseline"]
     - name: Synchronize cluster hosts entries in /etc/hosts when not already prepared
       shell: |
-        if ! grep -q '^# RTKK HOSTS START$' /etc/hosts 2>/dev/null || [ '{{ default "false" .force_hosts_sync }}' = 'true' ]; then
-        awk '/^# RTKK HOSTS START$/ { skip=1; next } /^# RTKK HOSTS END$/ { skip=0; next } !skip { print }' /etc/hosts > /tmp/.rtkk_deploy_hosts && cat /tmp/.rtkk_deploy_hosts > /etc/hosts && rm -f /tmp/.rtkk_deploy_hosts
-        cat <<'EOF' >> /etc/hosts
-        # RTKK HOSTS START
+        set -eu
+        force='{{ default "false" .force_hosts_sync }}'
+        cat <<'EOF' | awk -v force="$force" '
+          NR == FNR {
+            if ($0 != "") desired[++dm] = $0
+            next
+          }
+          /^# RTKK HOSTS START$/ { in_rtkk=1; next }
+          /^# RTKK HOSTS END$/ { in_rtkk=0; next }
+          /^# BEGIN RTKK HOSTS$/ { in_legacy=1; next }
+          /^# END RTKK HOSTS$/ { in_legacy=0; next }
+          in_rtkk {
+            if (force != "true" && NF >= 2) {
+              alias[$1 " " $2] = $0
+            }
+            next
+          }
+          !in_legacy { out[++n] = $0 }
+          END {
+            for (i = 1; i <= n; i++) print out[i]
+            print "# RTKK HOSTS START"
+            for (i = 1; i <= dm; i++) {
+              line = desired[i]
+              if (line in alias) {
+                print alias[line]
+              } else {
+                print line
+              }
+            }
+            print "# RTKK HOSTS END"
+          }
+        ' - /etc/hosts > /tmp/.rtkk_deploy_hosts
         {{- range $h := .groups.all }}
         {{ index $.hostvars $h "ip" }} {{ $h }}
         {{- end }}
-        # RTKK HOSTS END
         EOF
-        printf 'updated'
+        if ! cmp -s /etc/hosts /tmp/.rtkk_deploy_hosts 2>/dev/null; then
+          cat /tmp/.rtkk_deploy_hosts > /etc/hosts
+          printf 'updated'
         fi
+        rm -f /tmp/.rtkk_deploy_hosts
       changed_when: 'eq .stdout "updated"'
       tags: ["preflight", "baseline"]
     - name: Load bridge netfilter module
@@ -186,7 +225,26 @@
         dest: "/tmp/containerd.tar.gz"
         mode: "0644"
     - name: Extract containerd binary package
-      shell: "tar -C /usr/local -xzf /tmp/containerd.tar.gz && rm -f /tmp/containerd.tar.gz"
+      shell: |
+        set -eu
+        staging="/tmp/.rtkk-containerd-$$"
+        rm -rf "$staging" && mkdir -p "$staging" /usr/local/bin
+        tar -C "$staging" -xzf /tmp/containerd.tar.gz
+        changed="false"
+        for b in "$staging"/bin/*; do
+          [ -f "$b" ] || continue
+          name="$(basename "$b")"
+          dst="/usr/local/bin/$name"
+          if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
+            tmp="/usr/local/bin/.rtkk-tmp-${name}.$$"
+            install -m 0755 "$b" "$tmp"
+            mv -f "$tmp" "$dst"
+            changed="true"
+          fi
+        done
+        rm -rf "$staging" /tmp/containerd.tar.gz
+        if [ "$changed" = "true" ]; then printf 'updated'; fi
+      changed_when: 'eq .stdout "updated"'
     - name: Copy runc binary
       copy:
         src: "./downloads/bin/runc"
@@ -200,12 +258,32 @@
         dest: "/tmp/cni-plugins.tgz"
         mode: "0644"
     - name: Extract CNI plugins package
-      shell: "tar -C /opt/cni/bin -xzf /tmp/cni-plugins.tgz && rm -f /tmp/cni-plugins.tgz"
+      shell: |
+        set -eu
+        staging="/tmp/.rtkk-cni-$$"
+        rm -rf "$staging" && mkdir -p "$staging" /opt/cni/bin
+        tar -C "$staging" -xzf /tmp/cni-plugins.tgz
+        changed="false"
+        for b in "$staging"/*; do
+          [ -f "$b" ] || continue
+          name="$(basename "$b")"
+          dst="/opt/cni/bin/$name"
+          if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
+            tmp="/opt/cni/bin/.rtkk-tmp-${name}.$$"
+            install -m 0755 "$b" "$tmp"
+            mv -f "$tmp" "$dst"
+            changed="true"
+          fi
+        done
+        rm -rf "$staging" /tmp/cni-plugins.tgz
+        if [ "$changed" = "true" ]; then printf 'updated'; fi
+      changed_when: 'eq .stdout "updated"'
     - name: Generate containerd configuration
       template:
         src: "templates/containerd-config.toml.gtmpl"
         dest: "/etc/containerd/config.toml"
         mode: "0644"
+      register: containerd_config
       tags: ["containerd", "registry"]
     - name: Ensure Harbor mirror projects exist for public registries
       ensure_harbor_projects:
@@ -433,6 +511,7 @@
           WantedBy=multi-user.target
         dest: "/etc/systemd/system/containerd.service"
         mode: "0644"
+      register: containerd_unit
     - name: Enable and start containerd service
       systemd:
         name: containerd
@@ -450,6 +529,19 @@
         - kubectl
         - helm
 
+- name: Play 2b - Rolling Restart Containerd When Configuration Changed
+  hosts: k8s_cluster
+  serial: 1
+  tasks:
+    - name: Restart containerd sequentially when config.toml or unit changed
+      systemd:
+        name: containerd
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      when: '{{- if .containerd_config -}}{{- if eq (printf "%v" .containerd_config.changed) "true" -}}true{{- else if .containerd_unit -}}{{ eq (printf "%v" .containerd_unit.changed) "true" }}{{- else -}}false{{- end -}}{{- else if .containerd_unit -}}{{ eq (printf "%v" .containerd_unit.changed) "true" }}{{- else -}}false{{- end -}}'
+      tags: ["containerd", "registry"]
+
 - name: Play 3 - Deploy High Availability Etcd Cluster
   hosts: etcd
   tasks:
@@ -461,7 +553,25 @@
         dest: "/tmp/etcd.tar.gz"
         mode: "0644"
     - name: Extract Etcd binaries
-      shell: "mkdir -p /tmp/etcd-bin && tar -C /tmp/etcd-bin --strip-components=1 -xzf /tmp/etcd.tar.gz && install -m 0755 /tmp/etcd-bin/etcd /tmp/etcd-bin/etcdctl /usr/local/bin/ && rm -rf /tmp/etcd-bin /tmp/etcd.tar.gz"
+      shell: |
+        set -eu
+        staging="/tmp/.rtkk-etcd-$$"
+        rm -rf "$staging" && mkdir -p "$staging" /usr/local/bin
+        tar -C "$staging" --strip-components=1 -xzf /tmp/etcd.tar.gz
+        changed="false"
+        for name in etcd etcdctl; do
+          b="$staging/$name"
+          dst="/usr/local/bin/$name"
+          if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
+            tmp="/usr/local/bin/.rtkk-tmp-${name}.$$"
+            install -m 0755 "$b" "$tmp"
+            mv -f "$tmp" "$dst"
+            changed="true"
+          fi
+        done
+        rm -rf "$staging" /tmp/etcd.tar.gz
+        if [ "$changed" = "true" ]; then printf 'updated'; fi
+      changed_when: 'eq .stdout "updated"'
     - name: Generate Etcd CA certificate and private key
       gen_cert:
         cn: "etcd-ca"
@@ -650,7 +760,7 @@
       template:
         src: "templates/kube-vip.yaml.gtmpl"
         dest: "/etc/kubernetes/manifests/kube-vip.yaml"
-        mode: "0644"
+        mode: "0600"
       when: 'eq .inventory_hostname .first_control_plane'
     - name: Render kubeadm configuration file on first control plane node
       template:
@@ -670,9 +780,24 @@
       when: 'eq .inventory_hostname .first_control_plane'
       retries: 30
       delay: 5
-    - name: Generate cluster join command on first control plane node
-      shell: "kubeadm token create --print-join-command"
+    - name: Detect whether any cluster node still needs to join
+      shell: |
+        set -eu
+        needed="false"
+        {{- range $h := .groups.k8s_cluster }}
+        {{- if ne $h $.first_control_plane }}
+        if [ "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node '{{ $h }}' -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" != "True" ]; then
+          needed="true"
+        fi
+        {{- end }}
+        {{- end }}
+        printf '%s' "$needed"
       when: 'eq .inventory_hostname .first_control_plane'
+      register: cluster_nodes_need_join
+      changed_when: "false"
+    - name: Generate cluster join command on first control plane node
+      shell: "kubeadm token create --print-join-command --ttl 30m"
+      when: '{{- if eq .inventory_hostname .first_control_plane -}}{{- if .cluster_nodes_need_join -}}{{ eq .cluster_nodes_need_join.stdout "true" }}{{- else -}}true{{- end -}}{{- else -}}false{{- end -}}'
       register: join_cmd
     - name: Fetch Kubernetes CA certificate from first control plane
       fetch:
@@ -754,7 +879,7 @@
       template:
         src: "templates/kube-vip.yaml.gtmpl"
         dest: "/etc/kubernetes/manifests/kube-vip.yaml"
-        mode: "0644"
+        mode: "0600"
       when: 'ne .inventory_hostname .first_control_plane'
     - name: Create kubelet drop-in config directory on control plane nodes
       command: "mkdir -p /etc/kubernetes/kubelet.conf.d"

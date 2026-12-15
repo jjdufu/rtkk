@@ -90,14 +90,7 @@ pub struct SystemOverviewResponse {
     pub recent_jobs: Vec<JobSummary>,
 }
 
-const CORE_BINARIES: &[&str] = &["kubeadm", "kubelet", "kubectl", "runc", "helm"];
-const CORE_ARCHIVES: &[&str] = &[
-    "containerd.tar.gz",
-    "etcd.tar.gz",
-    "cni-plugins.tgz",
-    "helm.tar.gz",
-    "cilium-chart.tgz",
-];
+use super::artifacts::{CORE_ARCHIVE_SPECS, CORE_BINARY_SPECS, OPTIONAL_DEBS_ARCHIVE};
 
 fn scan_dir_stats(dir: &Path, ext: Option<&str>) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -132,13 +125,13 @@ fn scan_dir_stats(dir: &Path, ext: Option<&str>) -> (usize, u64) {
 
 fn scan_shared_downloads(downloads_dir: &Path) -> SharedDownloadsSummary {
     let mut summary = SharedDownloadsSummary {
-        binaries_total: CORE_BINARIES.len(),
-        archives_total: CORE_ARCHIVES.len(),
+        binaries_total: CORE_BINARY_SPECS.len(),
+        archives_total: CORE_ARCHIVE_SPECS.len(),
         ..SharedDownloadsSummary::default()
     };
 
     let bin_dir = downloads_dir.join("bin");
-    for bin in CORE_BINARIES {
+    for (bin, _) in CORE_BINARY_SPECS {
         if let Ok(meta) = std::fs::metadata(bin_dir.join(bin))
             && meta.is_file()
         {
@@ -148,7 +141,7 @@ fn scan_shared_downloads(downloads_dir: &Path) -> SharedDownloadsSummary {
     }
 
     let tar_dir = downloads_dir.join("tar");
-    for arc in CORE_ARCHIVES {
+    for (arc, _) in CORE_ARCHIVE_SPECS {
         if let Ok(meta) = std::fs::metadata(tar_dir.join(arc))
             && meta.is_file()
         {
@@ -156,7 +149,7 @@ fn scan_shared_downloads(downloads_dir: &Path) -> SharedDownloadsSummary {
             summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
         }
     }
-    if let Ok(meta) = std::fs::metadata(tar_dir.join("debian13-deps.tar.gz"))
+    if let Ok(meta) = std::fs::metadata(tar_dir.join(OPTIONAL_DEBS_ARCHIVE))
         && meta.is_file()
     {
         summary.debs_bundle_ready = true;

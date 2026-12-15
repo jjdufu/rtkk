@@ -8,11 +8,11 @@
 
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
-| `orchestrator` | 修改 | [docs/standards/A6-DEPENDENCY-BASELINE.md](../../docs/standards/A6-DEPENDENCY-BASELINE.md) | 增设「Phase 3（`v1.0`）新增依赖基线」小节，登记 `rusqlite`（`0.34`，`features = ["bundled"]`，`MIT`）与 `aes-gcm`（`0.10`，默认最小集，`MIT OR Apache-2.0`）准入理由与许可证核验结论 |
-| `orchestrator` | 修改 | [Cargo.toml](../../Cargo.toml) / `Cargo.lock` | 引入 `rusqlite`（`default-features = false, features = ["bundled"]`）与 `aes-gcm`；注册 `[[test]] name = "db_store_tests"` |
-| `orchestrator` | 修改 | [docs/MULTI_AGENT_TEAM_WORKFLOW.md](../../docs/MULTI_AGENT_TEAM_WORKFLOW.md) | 在 `squad-engine` 独占写入路径白名单增补 `src/db/` 与 `src/monitor/` |
-| `orchestrator` | 修改 | [scripts/check-write-scope.sh](../../scripts/check-write-scope.sh) | `squad-engine` 分支增补 `src/db/*|src/monitor/*`，并在 `run_self_test` 增加对应正反例自检 |
-| `orchestrator` | 修改 | [src/error.rs](../../src/error.rs) / [src/lib.rs](../../src/lib.rs) | `RtkkError` 新增结构化 `Storage(String)` 与 `Crypto(String)` 变体；导出 `pub mod db;` |
+| `orchestrator` | 修改 | [docs/standards/A6-DEPENDENCY-BASELINE.md](../../../docs/standards/A6-DEPENDENCY-BASELINE.md) | 增设「Phase 3（`v1.0`）新增依赖基线」小节，登记 `rusqlite`（`0.34`，`features = ["bundled"]`，`MIT`）与 `aes-gcm`（`0.10`，默认最小集，`MIT OR Apache-2.0`）准入理由与许可证核验结论 |
+| `orchestrator` | 修改 | [Cargo.toml](../../../Cargo.toml) / `Cargo.lock` | 引入 `rusqlite`（`default-features = false, features = ["bundled"]`）与 `aes-gcm`；注册 `[[test]] name = "db_store_tests"` |
+| `orchestrator` | 修改 | [docs/MULTI_AGENT_TEAM_WORKFLOW.md](../../../docs/MULTI_AGENT_TEAM_WORKFLOW.md) | 在 `squad-engine` 独占写入路径白名单增补 `src/db/` 与 `src/monitor/` |
+| `orchestrator` | 修改 | [scripts/check-write-scope.sh](../../../scripts/check-write-scope.sh) | `squad-engine` 分支增补 `src/db/*|src/monitor/*`，并在 `run_self_test` 增加对应正反例自检 |
+| `orchestrator` | 修改 | [src/error.rs](../../../src/error.rs) / [src/lib.rs](../../../src/lib.rs) | `RtkkError` 新增结构化 `Storage(String)` 与 `Crypto(String)` 变体；导出 `pub mod db;` |
 | `squad-engine` | 新建 | `src/db/mod.rs` | `DataDirLayout`（`<data_dir>` `0700`、`rtkk.db` / `admin.token` / `master.key` / `known_hosts` `0600` 强校验）、`SqliteStore` 门面与 `AssetStore` Trait 定义 |
 | `squad-engine` | 新建 | `src/db/schema.rs` | 连接级 `PRAGMA` 初始化器、12 张核心表与索引幂等迁移执行器、启动崩溃任务状态恢复 |
 | `squad-engine` | 新建 | `src/db/cipher.rs` | `SecretCipher`：32 字节主密钥自举/独立路径加载（`0600`）、CSPRNG 12B 随机 Nonce `AES-256-GCM` 加解密、明文 SHA256 前 12 位指纹计算 |
@@ -102,7 +102,7 @@
 
 ### 4.1 规范化 `asset_path` 映射规则
 
-将当前 [src/workspace.rs](../../src/workspace.rs) 内嵌的 25 份资产（Stage 3.3 扩充至 28 份）统一映射至 `builtin_assets` 表，彻底消除不同目录下同名 `main.yaml` 冲突：
+将当前 [src/workspace.rs](../../../src/workspace.rs) 内嵌的 25 份资产（Stage 3.3 扩充至 28 份）统一映射至 `builtin_assets` 表，彻底消除不同目录下同名 `main.yaml` 冲突：
 
 | 仓库源路径 | `asset_path`（主键） | `kind` | `logical_name` | `format` |
 | :--- | :--- | :--- | :--- | :--- |

@@ -9,15 +9,15 @@
 | 负责角色 | 动作 | 文件路径 | 变更内容说明 |
 | :--- | :---: | :--- | :--- |
 | `orchestrator` | 修改 | `src/cli.rs` | 移除内聚在 CLI 模块的 `load_inventory`、`load_inventory_with_overrides`、`build_target_configs_for_flat`，改为委托 `crate::inventory` 公开函数 |
-| `orchestrator` | 修改 | [src/daemon/state.rs](../../src/daemon/state.rs) / [src/daemon/mod.rs](../../src/daemon/mod.rs) | `DaemonState` 挂载 `Arc<SqliteStore>`，启动时执行 SQLite 迁移、内置资产对账与 `known_hosts` 路径绑定 |
-| `orchestrator` | 修改 | [Cargo.toml](../../Cargo.toml) | 注册集成测试 `[[test]] name = "diskless_engine_tests"` |
+| `orchestrator` | 修改 | [src/daemon/state.rs](../../../src/daemon/state.rs) / [src/daemon/mod.rs](../../../src/daemon/mod.rs) | `DaemonState` 挂载 `Arc<SqliteStore>`，启动时执行 SQLite 迁移、内置资产对账与 `known_hosts` 路径绑定 |
+| `orchestrator` | 修改 | [Cargo.toml](../../../Cargo.toml) | 注册集成测试 `[[test]] name = "diskless_engine_tests"` |
 | `squad-engine` | 修改 | `src/inventory/mod.rs`（及新建 `src/inventory/loader.rs`） | 承接 YAML 字符串/结构体双源 Inventory 解析、变量合并、内存 `cluster_secrets` 解密注入 `TargetConfig` 及 `.cluster_manifests` 运行时列表合成 |
-| `squad-engine` | 修改 | `src/connector/mod.rs` / [src/connector/ssh.rs](../../src/connector/ssh.rs) | `SshConfig` 新增 `private_key_passphrase: Option<String>`，透传至 `userauth_pubkey_memory` 第 4 参数；支持显式传入 `<data_dir>/known_hosts`（自动 `0600` 落盘） |
-| `squad-engine` | 修改 | [src/playbook/parser.rs](../../src/playbook/parser.rs) / [src/playbook/engine.rs](../../src/playbook/engine.rs) | 新增 `compile_playbook_from_store(&dyn AssetStore, playbook_name)`（返回 `(Playbook, TemplateRegistry)`）；`ExecutionEngine` 新增 `asset_store` 与 `cluster_id` 上下文 |
-| `squad-engine` | 修改 | [src/tasks/mod.rs](../../src/tasks/mod.rs) / `src/tasks/{template,copy,fetch,gen_cert}.rs` | 四大文件类任务全面接入 `AssetStore` 与受控 URI 协议（`downloads://`、`cert://`、`secret://`、`manifest://`、`pki://`、`backup://`）；`gen_cert` 升级为 `(cluster_id, logical_path)` 作用域异步锁 |
+| `squad-engine` | 修改 | `src/connector/mod.rs` / [src/connector/ssh.rs](../../../src/connector/ssh.rs) | `SshConfig` 新增 `private_key_passphrase: Option<String>`，透传至 `userauth_pubkey_memory` 第 4 参数；支持显式传入 `<data_dir>/known_hosts`（自动 `0600` 落盘） |
+| `squad-engine` | 修改 | [src/playbook/parser.rs](../../../src/playbook/parser.rs) / [src/playbook/engine.rs](../../../src/playbook/engine.rs) | 新增 `compile_playbook_from_store(&dyn AssetStore, playbook_name)`（返回 `(Playbook, TemplateRegistry)`）；`ExecutionEngine` 新增 `asset_store` 与 `cluster_id` 上下文 |
+| `squad-engine` | 修改 | [src/tasks/mod.rs](../../../src/tasks/mod.rs) / `src/tasks/{template,copy,fetch,gen_cert}.rs` | 四大文件类任务全面接入 `AssetStore` 与受控 URI 协议（`downloads://`、`cert://`、`secret://`、`manifest://`、`pki://`、`backup://`）；`gen_cert` 升级为 `(cluster_id, logical_path)` 作用域异步锁 |
 | `squad-engine` | 新建 | `src/tasks/registry_sync.rs` | 新增进程内原生任务 `pull_images` 与 `push_images`，直接调用 `crate::registry` 并向当前任务 `EventSink` 实时发射 `ArtifactProgress` |
-| `squad-daemon` | 修改 | [src/daemon/jobs.rs](../../src/daemon/jobs.rs) / `src/daemon/sse.rs` | 升级为 `ClusterLock(cid)` + `GlobalArtifactsRwLock` 双层作用域锁协调器；任务元数据与事件流改写至 SQLite `jobs` + `job_events` 并集成保留期裁剪与 SSE 历史回放 |
-| `squad-ops-qa` | 修改 | [configs/download.yaml](../../configs/download.yaml) / [configs/roles/custom-manifests/tasks/main.yaml](../../configs/roles/custom-manifests/tasks/main.yaml) | `download.yaml` 改用原生 `pull_images` 任务替代反向回调自身 CLI、`helm` 等归档解压先入同目录隐藏暂存文件再原子 `mv`、非 root 环境适配用户态 `apt` 状态目录；`custom-manifests` 支持消费 `.cluster_manifests`（`manifest://`） |
+| `squad-daemon` | 修改 | [src/daemon/jobs.rs](../../../src/daemon/jobs.rs) / `src/daemon/sse.rs` | 升级为 `ClusterLock(cid)` + `GlobalArtifactsRwLock` 双层作用域锁协调器；任务元数据与事件流改写至 SQLite `jobs` + `job_events` 并集成保留期裁剪与 SSE 历史回放 |
+| `squad-ops-qa` | 修改 | [configs/download.yaml](../../../configs/download.yaml) / [configs/roles/custom-manifests/tasks/main.yaml](../../../configs/roles/custom-manifests/tasks/main.yaml) | `download.yaml` 改用原生 `pull_images` 任务替代反向回调自身 CLI、`helm` 等归档解压先入同目录隐藏暂存文件再原子 `mv`、非 root 环境适配用户态 `apt` 状态目录；`custom-manifests` 支持消费 `.cluster_manifests`（`manifest://`） |
 | `squad-ops-qa` | 新建 | `test/diskless_engine_tests.rs` | 验证无磁盘 `configs/`、`pki/`、`rtkk_bak/` 条件下完整编译并运行本地 Playbook、签发/复用加密证书、回收加密备份、拦截 `downloads://..` 路径逃逸及双层锁并发隔离 |
 
 ---
@@ -43,10 +43,10 @@
 
 ### 2.3 进程内原生 OCI 同步任务（`pull_images` / `push_images`）与非特权离线构建
 
-- 在 [src/tasks/mod.rs](../../src/tasks/mod.rs) 的 `Task` 结构体新增 `pub pull_images: Option<Value>` 与 `pub push_images: Option<Value>`：
+- 在 [src/tasks/mod.rs](../../../src/tasks/mod.rs) 的 `Task` 结构体新增 `pub pull_images: Option<Value>` 与 `pub push_images: Option<Value>`：
   - `pull_images`：在进程内直接渲染 `specs/images.yaml`，复用 `crate::registry::pull` 并发拉取缺失镜像至 `<data_dir>/downloads/images/`，每完成一个 Blob 分块或镜像层即向当前 `EventSink` 发送 `ExecutionEvent::ArtifactProgress`（实时写入 `job_events` 并推送到前端 SSE）；
   - `push_images`：在进程内校验本地镜像 `.tar`、幂等创建 Harbor 项目并推送至当前集群配置的私库（支持内存注入 `registry_ca_crt` 自定义根证书与凭据）。
-- [configs/download.yaml](../../configs/download.yaml) 改造：
+- [configs/download.yaml](../../../configs/download.yaml) 改造：
   - 移除反向调用 `{{ .rtkk_exe }} pull-images` 的外部子进程任务，切换为原生 `pull_images` 模块；
   - 所有二进制/Chart 归档解压（如 `helm`、`cni-plugins`、`etcd`）统一解压至 `<downloads_dir>/.staging-<item>-$$` 临时目录，校验目标可执行文件非空后再 `mv -f` 原子就位；
   - Debian 13 `.deb` 离线包拉取任务检测当前 `id -u`：非 root（如容器 `uid=10001`）且宿主机无 `/var/lib/apt/lists` 缓存时，自动使用 `<downloads_dir>/.apt-state/` 用户态独立 `Dir::State::lists` 与 `Dir::Cache::archives` 参数，若容器基础镜像未带 `apt` 或处于纯断网环境且 `debian13-deps.tar.gz` 已由上传接口就位，则直接幂等跳过。
@@ -63,7 +63,7 @@
        pub private_key_passphrase: Option<String>,
    }
    ```
-2. **零落盘认证调用**（[src/connector/ssh.rs](../../src/connector/ssh.rs)）：
+2. **零落盘认证调用**（[src/connector/ssh.rs](../../../src/connector/ssh.rs)）：
    ```rust
    let pass = self
        .config
@@ -80,7 +80,7 @@
 
 ## 4. 双层作用域并发锁模型（`ClusterLock` + `GlobalArtifactsRwLock`）
 
-重构 [src/daemon/jobs.rs](../../src/daemon/jobs.rs)，以立即失败（HTTP `409 CONFLICT_ACTIVE_JOB`，零隐式排队阻塞）语义实现精细化并发隔离：
+重构 [src/daemon/jobs.rs](../../../src/daemon/jobs.rs)，以立即失败（HTTP `409 CONFLICT_ACTIVE_JOB`，零隐式排队阻塞）语义实现精细化并发隔离：
 
 | 操作类型 | `ClusterLock(cid)` | `GlobalArtifactsRwLock` | 并发隔离效果 |
 | :--- | :---: | :---: | :--- |

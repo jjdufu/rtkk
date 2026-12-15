@@ -169,7 +169,8 @@ pub(crate) fn task_matches_tags_direct(task: &Task, filter: &[String]) -> bool {
     let Some(ref tags) = task.tags else {
         return false;
     };
-    tags.iter().any(|t| filter.iter().any(|f| f == t))
+    tags.iter()
+        .any(|t| t == "always" || filter.iter().any(|f| f == t))
 }
 
 #[must_use]
@@ -393,8 +394,11 @@ pub(crate) fn calculate_backoff(
 
 #[cfg(test)]
 mod tests {
-    use super::{LoopItemOutcome, build_loop_register_value, eval_condition, partition_hosts};
-    use crate::tasks::TaskResult;
+    use super::{
+        LoopItemOutcome, build_loop_register_value, eval_condition, partition_hosts,
+        task_matches_tags,
+    };
+    use crate::tasks::{Task, TaskResult};
     use serde_json::json;
 
     #[test]
@@ -464,6 +468,34 @@ mod tests {
             .map_or(0, Vec::len);
         if len != 2 {
             return Err(format!("expected 2 loop results, got {len}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn always_tag_matches_any_non_empty_tag_filter() -> Result<(), String> {
+        let always_task = Task {
+            tags: Some(vec!["always".to_string(), "etcd".to_string()]),
+            ..Task::default()
+        };
+        let plain_task = Task {
+            tags: Some(vec!["etcd".to_string()]),
+            ..Task::default()
+        };
+        let untagged_task = Task::default();
+
+        let cni_filter = vec!["cni".to_string()];
+        if !task_matches_tags(&always_task, &cni_filter) {
+            return Err("expected task tagged 'always' to match non-empty tag filter".to_string());
+        }
+        if task_matches_tags(&plain_task, &cni_filter) {
+            return Err("expected task tagged only 'etcd' not to match 'cni' filter".to_string());
+        }
+        if task_matches_tags(&untagged_task, &cni_filter) {
+            return Err("expected untagged task not to match non-empty filter".to_string());
+        }
+        if !task_matches_tags(&untagged_task, &[]) {
+            return Err("expected untagged task to match empty filter".to_string());
         }
         Ok(())
     }

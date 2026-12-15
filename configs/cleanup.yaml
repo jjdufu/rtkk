@@ -53,10 +53,20 @@
         done
       ignore_errors: true
     - name: Remove control plane VIP from network interface
-      shell: 'ip addr del {{ index (splitList ":" .control_plane_endpoint) 0 }}/32 dev {{ .vip_interface }} 2>/dev/null || true'
+      shell: |
+        vip='{{ index (splitList ":" .control_plane_endpoint) 0 }}'
+        if [ -n "$vip" ]; then
+          iface='{{ default "" .vip_interface }}'
+          if [ -z "$iface" ] || [ "$iface" = "auto" ]; then
+            iface="$(ip -o -4 addr show 2>/dev/null | awk -v vip="$vip" '{split($4,a,"/"); if (a[1]==vip) {sub(/@.*/,"",$2); print $2; exit}}')"
+          fi
+          if [ -n "$iface" ]; then
+            ip addr del "${vip}/32" dev "$iface" 2>/dev/null || true
+          fi
+        fi
       ignore_errors: true
     - name: Remove managed hosts block from /etc/hosts
-      shell: "sed -i '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' /etc/hosts || true"
+      shell: "sed -i -e '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' -e '/# BEGIN RTKK HOSTS/,/# END RTKK HOSTS/d' /etc/hosts || true"
       ignore_errors: true
     - name: Remove temporary images upload tars
       shell: "rm -f /tmp/rtkk_img_*.tar"
@@ -86,5 +96,5 @@
       shell: "rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /usr/local/bin/etcd* && rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd && systemctl daemon-reload"
       ignore_errors: true
     - name: Remove managed hosts block from /etc/hosts on etcd nodes
-      shell: "sed -i '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' /etc/hosts || true"
+      shell: "sed -i -e '/# RTKK HOSTS START/,/# RTKK HOSTS END/d' -e '/# BEGIN RTKK HOSTS/,/# END RTKK HOSTS/d' /etc/hosts || true"
       ignore_errors: true

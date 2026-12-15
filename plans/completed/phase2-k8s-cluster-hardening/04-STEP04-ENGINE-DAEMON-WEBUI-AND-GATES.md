@@ -26,7 +26,7 @@
 | `squad-daemon` | 修改 | [src/daemon/routes/templates.rs](../../../src/daemon/routes/templates.rs) | `PREVIEW_TEMPLATES` 增补 `kube-vip.yaml` 与 `metrics-server.yaml`（共 9 项实时渲染预览）并同步文档注释 |
 | `squad-web` | 修改 | [web/src/lib/api/auth.ts](../../../web/src/lib/api/auth.ts) | `SystemOverviewResponse` 同步 `configured: boolean` 强类型字段 |
 | `squad-web` | 修改 | `web/src/lib/api/inventory.ts` | `GetInventoryResponse` / `PutInventoryResponse` 同步 `configured`、`hosts_count`、`warnings` 类型定义 |
-| `squad-web` | 修改 | [web/src/pages/OverviewPage.tsx](../../../web/src/pages/OverviewPage.tsx) | `configured === false` 时渲染干净的「未配置集群」空态提示与跳转「集群配置」主操作入口 |
+| `squad-web` | 修改 | `web/src/pages/OverviewPage.tsx` | `configured === false` 时渲染干净的「未配置集群」空态提示与跳转「集群配置」主操作入口 |
 | `squad-web` | 修改 | `web/src/pages/InventoryPage.tsx` | 清除 `batchPrefix` 预填的 `"c23-p"` 测试前缀（改为空串 `""`）；在各 `@ark-ui/react` 标签页暴露 Phase 2 新增结构化表单控件 |
 | `squad-ops-qa` | 新建 | `test/fixtures/inventory-ha-sample.yaml` | 承载 6 节点 3M+3W 高可用测试夹具，彻底将单测样本与生产内嵌 `configs/inventory.yaml` 解耦 |
 | `squad-ops-qa` | 修改 | [test/inventory_tests.rs](../../../test/inventory_tests.rs) | 新增扁平 `hosts`/`roles` 拓扑下 `vars` < `<role>.vars` < `hosts.<host>` 变量优先级单测 |
@@ -129,14 +129,14 @@ umask 0077 && curl -fsS -H "$AUTH" "$BASE/backups/kubeconfig" > ~/.kube/config
 - `("metrics-server.yaml", "templates/metrics-server.yaml.gtmpl", "yaml")`
 - `("images.yaml", "images.yaml", "yaml")`
 
-[web/src/pages/TemplatesPage.tsx](../../../web/src/pages/TemplatesPage.tsx) 已内置 `hosts.length === 0` 空态视图（「暂无可渲染节点」→ 跳转「集群配置」）并动态渲染 `res.files`，无需硬编码改动即可兼容干净初始空态及 9 项模板实时预览。
+`web/src/pages/TemplatesPage.tsx` 已内置 `hosts.length === 0` 空态视图（「暂无可渲染节点」→ 跳转「集群配置」）并动态渲染 `res.files`，无需硬编码改动即可兼容干净初始空态及 9 项模板实时预览。
 
 ---
 
 ## 3. Park UI 前端空态与配置台扩展契约（`OverviewPage.tsx` / `InventoryPage.tsx`）
 
 1. **干净初始空态交互**：
-   - [web/src/pages/OverviewPage.tsx](../../../web/src/pages/OverviewPage.tsx)：当 `data.configured === false` 时，顶部状态徽标显示 `待创建配置`，并展示空态卡片（标题 `未配置集群`，主操作按钮 `创建配置` 导航至 `/inventory`）；
+   - `web/src/pages/OverviewPage.tsx`：当 `data.configured === false` 时，顶部状态徽标显示 `待创建配置`，并展示空态卡片（标题 `未配置集群`，主操作按钮 `创建配置` 导航至 `/inventory`）；
    - `web/src/pages/InventoryPage.tsx`：移除 `batchPrefix` 默认硬编码的实验室前缀 `"c23-p"`（初始值设为 `""`，仅以 `placeholder="node-"` 展示格式示例）。
 2. **新增结构化参数控件**（严格遵守铁律三与 Clean Craft 微文案标准：零原生 `<select>`、零 `any`、简练领域名词标签、纯字面量格式占位符、全数值输入框附加 `tabular-nums`）：
 

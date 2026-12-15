@@ -244,6 +244,8 @@ pub struct HostProbeResult {
     pub arch: String,
     /// Detected network interface names.
     pub nics: Vec<String>,
+    /// Detected primary network interface matching the host IP (or default route).
+    pub primary_nic: String,
     /// Round-trip probe latency in milliseconds.
     pub latency_ms: u64,
     /// Missing required Debian 13 packages if detected.
@@ -1831,20 +1833,27 @@ pub async fn validate_cluster_config(
 async fn probe_single_host(host: String, tc: crate::connector::TargetConfig) -> HostProbeResult {
     let ip = tc.host.clone();
     let started = Instant::now();
-    let probe_cmd = concat!(
-        "printf 'UID=%s\\n' \"$(id -u)\"; ",
-        "printf 'ARCH=%s\\n' \"$(uname -m)\"; ",
-        "printf 'OS=%s\\n' \"$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '\"')\"; ",
-        "printf 'NICS=%s\\n' \"$(ls /sys/class/net 2>/dev/null | grep -vx lo | tr '\\n' ',')\"; ",
-        "MISSING=''; for pkg in conntrack socat ipset ebtables curl tar; do ",
-        "command -v \"$pkg\" >/dev/null 2>&1 || MISSING=\"${MISSING}${pkg},\"; done; ",
-        "printf 'MISSING=%s\\n' \"$MISSING\""
+    let ip_q = ip.replace('\'', "'\"'\"'");
+    let probe_cmd = format!(
+        concat!(
+            "printf 'UID=%s\\n' \"$(id -u)\"; ",
+            "printf 'ARCH=%s\\n' \"$(uname -m)\"; ",
+            "printf 'OS=%s\\n' \"$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '\"')\"; ",
+            "printf 'NICS=%s\\n' \"$(ls /sys/class/net 2>/dev/null | grep -vx lo | tr '\\n' ',')\"; ",
+            "PNIC=\"$(ip -o -4 addr show 2>/dev/null | awk -v ip='{ip_q}' '{{split($4,a,\"/\"); if (a[1]==ip) {{sub(/@.*/,\"\",$2); print $2; exit}}}}')\"; ",
+            "if [ -z \"$PNIC\" ]; then PNIC=\"$(ip -o route show default 2>/dev/null | awk '{{for(i=1;i<=NF;i++) if($i==\"dev\") {{print $(i+1); exit}}}}')\"; fi; ",
+            "printf 'PRIMARY_NIC=%s\\n' \"$PNIC\"; ",
+            "MISSING=''; for pkg in conntrack socat ipset ebtables curl tar; do ",
+            "command -v \"$pkg\" >/dev/null 2>&1 || MISSING=\"${{MISSING}}${{pkg}},\"; done; ",
+            "printf 'MISSING=%s\\n' \"$MISSING\""
+        ),
+        ip_q = ip_q
     );
 
     let fut = async move {
         let conn = create_connector(&tc).await.map_err(|e| e.to_string())?;
         let res = conn
-            .execute_shell(probe_cmd)
+            .execute_shell(&probe_cmd)
             .await
             .map_err(|e| e.to_string())?;
         let _ = conn.close().await;
@@ -1864,6 +1873,7 @@ async fn probe_single_host(host: String, tc: crate::connector::TargetConfig) -> 
             os_pretty: String::new(),
             arch: String::new(),
             nics: Vec::new(),
+            primary_nic: String::new(),
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             missing_packages: Vec::new(),
             error: Some(format!(
@@ -1880,6 +1890,7 @@ async fn probe_single_host(host: String, tc: crate::connector::TargetConfig) -> 
             os_pretty: String::new(),
             arch: String::new(),
             nics: Vec::new(),
+            primary_nic: String::new(),
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             missing_packages: Vec::new(),
             error: Some(err),
@@ -1892,6 +1903,7 @@ async fn probe_single_host(host: String, tc: crate::connector::TargetConfig) -> 
             os_pretty: String::new(),
             arch: String::new(),
             nics: Vec::new(),
+            primary_nic: String::new(),
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             missing_packages: Vec::new(),
             error: Some("Host probe timed out after 10s".to_owned()),
@@ -1904,6 +1916,7 @@ fn parse_probe_stdout(host: String, ip: String, stdout: &str, started: Instant) 
     let mut arch = String::new();
     let mut os_pretty = String::new();
     let mut nics = Vec::new();
+    let mut primary_nic = String::new();
     let mut missing_packages = Vec::new();
 
     for line in stdout.lines() {
@@ -1920,6 +1933,8 @@ fn parse_probe_stdout(host: String, ip: String, stdout: &str, started: Instant) 
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
+        } else if let Some(v) = line.strip_prefix("PRIMARY_NIC=") {
+            v.trim().clone_into(&mut primary_nic);
         } else if let Some(v) = line.strip_prefix("MISSING=") {
             missing_packages = v
                 .split(',')
@@ -1938,6 +1953,7 @@ fn parse_probe_stdout(host: String, ip: String, stdout: &str, started: Instant) 
         os_pretty,
         arch,
         nics,
+        primary_nic,
         latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         missing_packages,
         error: None,

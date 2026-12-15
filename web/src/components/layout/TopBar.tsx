@@ -1,6 +1,5 @@
 import { LogOut, Menu, Moon, Search, Sun } from "lucide-react";
 import { formatThemeLabel, useTheme } from "../../lib/theme";
-import { ClusterSwitcher } from "../ClusterSwitcher";
 
 export function AutoThemeIcon() {
   return (
@@ -27,7 +26,7 @@ export interface TopBarProps {
   scrolled: boolean;
   onOpenMobileMenu: () => void;
   onOpenCommandPalette: () => void;
-  onNavigateToOperations: () => void;
+  onNavigateToJobs: () => void;
   onLogout: () => void;
 }
 
@@ -37,7 +36,7 @@ export function TopBar({
   scrolled,
   onOpenMobileMenu,
   onOpenCommandPalette,
-  onNavigateToOperations,
+  onNavigateToJobs,
   onLogout,
 }: TopBarProps) {
   const { mode, toggleTheme } = useTheme();
@@ -47,9 +46,9 @@ export function TopBar({
     <header
       data-testid="app-topbar"
       data-scrolled={scrolled ? "true" : "false"}
-      className="absolute inset-x-0 top-0 z-30 h-12 rtkk-glass-topbar md:rounded-t-xl px-3 md:px-6 flex items-center justify-between gap-2.5 shrink-0"
+      className="absolute inset-x-0 top-0 z-30 h-12 rtkk-glass-topbar md:rounded-t-xl px-4 md:px-6 flex items-center justify-between md:grid md:grid-cols-[1fr_minmax(220px,400px)_1fr] gap-3 shrink-0"
     >
-      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           aria-label="导航菜单"
@@ -61,38 +60,20 @@ export function TopBar({
 
         <h1
           key={pageTitle}
-          className="text-[15px] font-semibold tracking-tight truncate m-0 shrink-0 rtkk-title-enter"
+          className="text-[15px] font-semibold tracking-tight truncate m-0 rtkk-title-enter"
           style={{ color: "var(--text)" }}
         >
           {pageTitle}
         </h1>
-
-        <div className="min-w-0">
-          <ClusterSwitcher />
-        </div>
-
-        {activeJobsCount > 0 ? (
-          <button
-            type="button"
-            onClick={onNavigateToOperations}
-            className="park-badge park-badge-warn tabular-nums font-mono-code cursor-pointer shrink-0 hidden sm:inline-flex"
-          >
-            <span
-              className="w-1.5 h-1.5 rounded-full inline-block shrink-0"
-              style={{ backgroundColor: "var(--status-warn-fg)" }}
-            />
-            <span>运行中 · {activeJobsCount}</span>
-          </button>
-        ) : null}
       </div>
 
-      <div className="flex items-center justify-end gap-1.5 shrink-0">
+      <div className="flex flex-1 md:flex-none justify-center min-w-0">
         <button
           type="button"
           data-testid="global-cmdk-trigger"
           onClick={onOpenCommandPalette}
           aria-label="快捷导航"
-          className="inline-flex h-8 w-8 sm:w-44 lg:w-56 items-center justify-center sm:justify-between gap-2 rounded-md border px-2 sm:px-3 text-xs transition-colors duration-150 cursor-pointer"
+          className="inline-flex h-8 w-8 sm:w-full max-w-[400px] items-center justify-center sm:justify-between gap-2 rounded-md border px-2 sm:px-3 text-xs transition-[background-color,border-color,color] duration-150 cursor-pointer"
           style={{
             backgroundColor: "color-mix(in srgb, var(--control-bg) 78%, transparent)",
             borderColor: "var(--border-subtle)",
@@ -101,7 +82,7 @@ export function TopBar({
         >
           <span className="inline-flex items-center gap-2 min-w-0">
             <Search size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
-            <span className="hidden sm:inline truncate">搜索…</span>
+            <span className="hidden sm:inline truncate">搜索集群或页面…</span>
           </span>
           <kbd
             className="hidden sm:inline-block rounded px-1.5 py-0.5 text-[10px] font-mono-code shrink-0"
@@ -113,6 +94,22 @@ export function TopBar({
             ⌘K
           </kbd>
         </button>
+      </div>
+
+      <div className="flex items-center justify-end gap-1.5 shrink-0 md:justify-self-end">
+        {activeJobsCount > 0 ? (
+          <button
+            type="button"
+            onClick={onNavigateToJobs}
+            className="park-badge park-badge-warn tabular-nums font-mono-code cursor-pointer shrink-0 hidden sm:inline-flex"
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full inline-block shrink-0"
+              style={{ backgroundColor: "var(--status-warn-fg)" }}
+            />
+            <span>运行中 {activeJobsCount}</span>
+          </button>
+        ) : null}
 
         <button
           type="button"

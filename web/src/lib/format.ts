@@ -64,8 +64,8 @@ export interface ExpandedHostEntry {
 }
 
 /**
- * Expands an IPv4 range specification such as `192.168.26.61-66` with prefix `c23-p`
- * into deterministic `{ hostname: "c23-p61", ip: "192.168.26.61" }` entries.
+ * Expands an IPv4 range specification such as `192.168.10.21-26` with prefix `node-`
+ * into deterministic `{ hostname: "node-21", ip: "192.168.10.21" }` entries.
  */
 export function expandIpv4Range(prefix: string, rangeSpec: string): { items: ExpandedHostEntry[]; error: string | null } {
   const trimmedPrefix = prefix.trim();
@@ -75,7 +75,7 @@ export function expandIpv4Range(prefix: string, rangeSpec: string): { items: Exp
   }
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:-(\d{1,3}))?$/.exec(trimmedSpec);
   if (!match) {
-    return { items: [], error: "IP 段格式示例：192.168.26.61-66" };
+    return { items: [], error: "IP 段格式示例：192.168.10.21-26" };
   }
   const o1 = Number.parseInt(match[1] ?? "", 10);
   const o2 = Number.parseInt(match[2] ?? "", 10);

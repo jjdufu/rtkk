@@ -93,7 +93,13 @@ export function DataTable<T>({
 
   if (rows.length === 0) {
     return (
-      <div className="park-card py-12 px-4 text-center space-y-3">
+      <div
+        className="py-10 px-4 text-center space-y-2.5 rounded-lg border border-dashed"
+        style={{
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "color-mix(in srgb, var(--muted) 22%, transparent)",
+        }}
+      >
         <p className="text-xs m-0" style={{ color: "var(--text-muted)" }}>
           {emptyText}
         </p>

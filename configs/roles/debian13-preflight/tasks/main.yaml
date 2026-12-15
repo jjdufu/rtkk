@@ -24,14 +24,31 @@
   changed_when: "false"
   tags: ["preflight", "check"]
 
-- name: Verify kube-vip network interface exists on control plane nodes
+- name: Detect or verify kube-vip network interface on control plane nodes
   shell: |
-    if ! ip link show dev '{{ .vip_interface }}' >/dev/null 2>&1; then
+    set -eu
+    cfg='{{ default "" .vip_interface }}'
+    if [ -n "$cfg" ] && [ "$cfg" != "auto" ]; then
+      if ! ip link show dev "$cfg" >/dev/null 2>&1; then
+        avail="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+        echo "vip_interface '$cfg' does not exist on {{ .inventory_hostname }}; available interfaces: $avail" >&2
+        exit 1
+      fi
+      printf '%s' "$cfg"
+      exit 0
+    fi
+    iface="$(ip -o -4 addr show 2>/dev/null | awk -v ip='{{ .ip }}' '{split($4,a,"/"); if (a[1]==ip) {sub(/@.*/,"",$2); print $2; exit}}')"
+    if [ -z "$iface" ]; then
+      iface="$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+    fi
+    if [ -z "$iface" ]; then
       avail="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
-      echo "vip_interface '{{ .vip_interface }}' does not exist on {{ .inventory_hostname }}; available interfaces: $avail" >&2
+      echo "failed to auto-detect vip_interface for {{ .inventory_hostname }} ({{ .ip }}); available interfaces: $avail" >&2
       exit 1
     fi
+    printf '%s' "$iface"
   when: 'has .inventory_hostname .groups.kube_control_plane'
+  register: detected_vip_interface
   changed_when: "false"
   tags: ["preflight", "check"]
 

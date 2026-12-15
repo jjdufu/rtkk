@@ -37,7 +37,7 @@
 | `C20` | H Park UI | Park UI Light/Dark 双色对比度、在线 Theme Editor 与纯离线单二进制内嵌 SPA（Gzip + ETag `304`） | 已交付（Step 03） | `build.rs`、`src/daemon/embed.rs`、`web/` | step03 `"spa-embedded-index"`、step03 `"spa-gzip-etag"` |
 | `C21` | C 安全与配置 | 集群配置 API 敏感字段 `********` 脱敏与 12 位指纹标识、未改密文无损保留与加密入库 | 已交付（Step 04） | `src/daemon/mask.rs`、`src/daemon/routes/clusters.rs` | step04 `"inventory-secret-masked"`、step04 `"inventory-preserve-unmodified-secret"` |
 | `C22` | E 集群交付 | 公网域名 DNS 劫持免证书开关（`public_registries_insecure`）双栈 `hosts.toml` 渲染 | 已交付（Step 04） | `configs/deploy.yaml`、`configs/inventory.yaml` | step04 `"public-registries-hijack-hosts-toml"` |
-| `C23` | H 工作台 | 指定集群节点 8 份内置 `.gtmpl`、`specs/images.yaml` 与已启用自定义清单实时预览与语法核验 | 已交付（Step 04） | `src/daemon/routes/templates.rs`、`web/src/pages/TemplatesPage.tsx` | step04 `"template-preview-render-ok"` |
+| `C23` | H 工作台 | 指定集群节点 8 份内置 `.gtmpl`、`specs/images.yaml` 与已启用自定义清单实时预览与语法核验 | 已交付（Step 04） | `src/daemon/routes/templates.rs`、`web/src/components/cluster/TemplatePreviewDrawer.tsx` | step04 `"template-preview-render-ok"` |
 | `C24` | D 离线与私库 | 全局共享 `<data_dir>/downloads/` 状态盘点并与集群 `specs/images.yaml` 精确对齐 | 已交付（Step 05） | `src/daemon/routes/artifacts.rs`、`web/src/pages/ArtifactsPage.tsx` | step05 `"artifacts-status-inventory-aligned"` |
 | `C25` | D 离线与私库 | 集群级私库连通性探测与进程内 OCI 拉取、建项与批量推送闭环 | 已交付（Step 05） | `src/daemon/routes/artifacts.rs`、`src/registry/` | step05 `"daemon-registry-ping-and-sync"` |
 | `C26` | B 编排控制台 | 官方内置剧本大纲静态解析与通过多集群 API 触发带 `tags` 过滤的异步编排闭环 | 已交付（Step 06） | `src/daemon/routes/operations.rs`、`web/src/pages/OperationsPage.tsx` | step06 `"playbook-outline-and-tagged-run"` |

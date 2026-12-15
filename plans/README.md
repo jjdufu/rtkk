@@ -14,17 +14,23 @@
 
 ## 2. 活跃演进阶段索引
 
-- **[Phase 3（`v1.0`）· 嵌入式 SQLite 多集群部署、滚动加固与基础设施健康监测平台（去 CLI / 零外部配置）](./phase3-sqlite-multi-cluster-platform/00-PHASE3-MASTER-INDEX.md)**：
-  - 将 `rtkk` 升级为纯 Daemon 单二进制（默认 `:19912`）+ 嵌入式 SQLite（`WAL` 12 表 + 随机 12B Nonce `AES-256-GCM` 信封加密）+ Park UI 的多集群全生命周期平台，按每次合入 `main` 均保持 `scripts/gate/all.sh` 全绿的 4 个波次（`C35`～`C42`）推进：
-    - [01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md](./phase3-sqlite-multi-cluster-platform/01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md)（Stage 3.1：`rusqlite(bundled)` 与 `aes-gcm` 准入、12 表 SQLite 单写微批队列 + 读池、`master.key` 信封加密、`AssetStore` 与内置资产启动事务对账）
-    - [02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md](./phase3-sqlite-multi-cluster-platform/02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md)（Stage 3.2：无盘 Playbook 编译、`downloads://`/`cert://`/`secret://`/`manifest://` 受控源、进程内原生 `pull_images`/`push_images`、内存私钥口令与 `ClusterLock` + `GlobalArtifactsRwLock` 双层并发锁）
-    - [03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md](./phase3-sqlite-multi-cluster-platform/03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md)（Stage 3.3：存量集群四阶段带健康门滚动加固 `harden.yaml`、Worker 在线扩缩容 `scale-add`/`scale-remove`、12 项黄金只读探针与写锁避让监测调度器）
-    - [04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md](./phase3-sqlite-multi-cluster-platform/04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md)（Stage 3.4 Track A：移除 CLI 子命令收敛为纯 Daemon 根参数、`/api/v1/clusters/{cid}/*` 全量路由、大文件原子流式上传、`v0.0.7` YAML 一键导入与 Agent 纯 `curl` 闭环）
-    - [05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md](./phase3-sqlite-multi-cluster-platform/05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md)（Stage 3.4 Track B：Park UI 顶栏集群切换器与 6 大零文件托管工作区、单卷 `/data` 容器探活与 `step00`～`step09` 三级门禁原子收口）
+- **[Phase 4（`v1.2`）· 节点零残留彻底还原与通用全栈深度清理（RTKK + 非 RTKK 发行版）](./phase4-node-deep-cleanup/00-PHASE4-MASTER-INDEX.md)**：
+  - 根治孤儿 `k8s.io` shim 锁挂载、Debian 13（Linux 6.12）Cilium TCX/cgroup eBPF 与策略路由残留、共享 `containerd` 与宿主机自有 Docker 耦合、裸 `iptables -F` 断网、无盘 PKI 分发与命名空间隔离及独立外部 `etcd` 漏清等隐患，提供 `rtkk` 标准档案与 `universal` 通用深度清理档案（`C43`～`C45`）：
+    - [01-STEP01-CONTRACT-DB-CLEANUP-AND-API-GUARD.md](./phase4-node-deep-cleanup/01-STEP01-CONTRACT-DB-CLEANUP-AND-API-GUARD.md)（`k8s_cluster` 底层合成、`./pki/*` 无盘受控桥接、巡检/写锁双向互斥、`cleanup` 5 参数强类型白名单与保留 `custom/*` 证书的全量锁内状态收敛）
+    - [02-STEP02-SIX-STAGE-CLEANUP-AND-PLAYBOOK-CONVERGENCE.md](./phase4-node-deep-cleanup/02-STEP02-SIX-STAGE-CLEANUP-AND-PLAYBOOK-CONVERGENCE.md)（角色隔离三段式 `cleanup.yaml` Stage 1~6、9 类外部 K8s 栈防误伤卸载、`safe_rm_dir` 路径守门、`CLEAN` 验收、`systemd-run` 延迟重启及 `deploy.yaml`、`cni-cilium`、`renew-certs.yaml`、`scale-remove.yaml` 全链路收敛）
+    - [03-STEP03-PARKUI-CLEANUP-DIALOG-AND-GATE-VERIFICATION.md](./phase4-node-deep-cleanup/03-STEP03-PARKUI-CLEANUP-DIALOG-AND-GATE-VERIFICATION.md)（Park UI 独立 `清理集群` 配置弹窗、用户态 `/bin/sh` 防火墙/路径守门夹具单测、`step06.sh` 正负例门禁及 Debian 13 实机双场景验收矩阵）
 
 ---
 
 ## 3. 已完成历史归档索引（`plans/completed/`）
+
+- **[Phase 3（`v1.0`）· 嵌入式 SQLite 多集群部署、滚动加固与基础设施健康监测平台（去 CLI / 零外部配置）归档](./completed/phase3-sqlite-multi-cluster-platform/00-PHASE3-MASTER-INDEX.md)**：
+  - 封存 `C35` ～ `C42`（纯 Daemon 单二进制 `:19912`、12 表 SQLite WAL + 12B 随机 Nonce `AES-256-GCM` 信封加密、无盘编排引擎与双层作用域锁、滚动加固/扩缩容、12 项基础设施探针、多集群 Park UI 工作台与 [step09.sh](../scripts/gate/step09.sh) 门禁）：
+    - [01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md](./completed/phase3-sqlite-multi-cluster-platform/01-STEP01-SQLITE-STORE-CRYPTO-AND-ASSET-SEED.md)
+    - [02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md](./completed/phase3-sqlite-multi-cluster-platform/02-STEP02-DISKLESS-ENGINE-OCI-TASKS-AND-SCOPED-LOCKS.md)
+    - [03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md](./completed/phase3-sqlite-multi-cluster-platform/03-STEP03-ROLLING-HARDEN-WORKER-SCALE-AND-MONITOR.md)
+    - [04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md](./completed/phase3-sqlite-multi-cluster-platform/04-STEP04-MULTICLUSTER-API-AND-PURE-DAEMON.md)
+    - [05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md](./completed/phase3-sqlite-multi-cluster-platform/05-STEP05-PARKUI-WORKSPACES-COMPOSE-AND-GATES.md)（[step09.sh](../scripts/gate/step09.sh)）
 
 - **[Phase 2 · Kubernetes `v1.37.2` 集群审计根治、Cilium KPR/LRP 数据面收敛、干净空态与 Agent cURL 自动化归档](./completed/phase2-k8s-cluster-hardening/00-PHASE2-MASTER-INDEX.md)**：
   - 封存 `C30` ～ `C34`（13 项生产集群审计缺陷根治、干净空态自举、Agent 全链路 `curl` 接口与 [step08.sh](../scripts/gate/step08.sh) 门禁）：

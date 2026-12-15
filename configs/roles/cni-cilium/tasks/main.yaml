@@ -45,9 +45,35 @@
     dest: "/tmp/cilium-chart.tgz"
     mode: "0644"
 - name: Render Cilium manifest from offline Helm chart
-  shell: 'helm template cilium /tmp/cilium-chart.tgz --namespace kube-system --kube-version {{ trimPrefix "v" (trimPrefix "V" .kube_version) }} -f /etc/kubernetes/addons/cilium-values.yaml > /etc/kubernetes/addons/cilium.yaml && chmod 0600 /etc/kubernetes/addons/cilium.yaml && rm -f /tmp/cilium-chart.tgz'
+  shell: |
+    set -eu
+    had_prev="false"
+    if [ -f /etc/kubernetes/addons/cilium.yaml ]; then had_prev="true"; fi
+    helm template cilium /tmp/cilium-chart.tgz --namespace kube-system --kube-version {{ trimPrefix "v" (trimPrefix "V" .kube_version) }} -f /etc/kubernetes/addons/cilium-values.yaml > /tmp/cilium.yaml.tmp
+    chmod 0600 /tmp/cilium.yaml.tmp
+    if [ "$had_prev" = "true" ] && cmp -s /etc/kubernetes/addons/cilium.yaml /tmp/cilium.yaml.tmp; then
+      rm -f /tmp/cilium.yaml.tmp /tmp/cilium-chart.tgz
+      printf 'unchanged'
+    else
+      mv -f /tmp/cilium.yaml.tmp /etc/kubernetes/addons/cilium.yaml
+      rm -f /tmp/cilium-chart.tgz
+      if [ "$had_prev" = "true" ]; then
+        printf 'updated'
+      else
+        printf 'created'
+      fi
+    fi
+  register: cilium_manifest_render
+  changed_when: 'ne .stdout "unchanged"'
 - name: Apply Cilium manifest
   shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/cilium.yaml"
+- name: Rollout restart Cilium DaemonSet and Operator when manifest updated
+  shell: |
+    set -eu
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout restart ds/cilium deploy/cilium-operator
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium --timeout=180s
+    kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator --timeout=180s
+  when: '{{- if .cilium_manifest_render -}}{{ eq .cilium_manifest_render.stdout "updated" }}{{- else -}}false{{- end -}}'
 - name: Wait for Cilium operator deployment rollout readiness
   shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status deployment/cilium-operator --timeout=20s"
   retries: 24

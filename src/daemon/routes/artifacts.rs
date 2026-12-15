@@ -8,6 +8,7 @@ use crate::daemon::jobs::{
 use crate::daemon::mask::restore_masked_secrets;
 use crate::daemon::routes::clusters::ensure_cluster_exists;
 use crate::daemon::state::{ApiError, DaemonState};
+use crate::db::assets::BUILTIN_ASSETS;
 use crate::db::models::JobScope;
 use crate::db::{AssetStore as _, SqliteStore};
 use crate::inventory::{
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 use tokio::io::AsyncWriteExt as _;
 
@@ -211,10 +212,42 @@ fn inspect_file(path: &Path) -> (bool, u64, Option<u64>) {
     (true, meta.len(), mtime)
 }
 
-fn var_str(vars: Option<&Value>, key: &str, fallback: &str) -> String {
+pub(crate) const CORE_BINARY_SPECS: &[(&str, &str)] = &[
+    ("kubeadm", "kube_version"),
+    ("kubelet", "kube_version"),
+    ("kubectl", "kube_version"),
+    ("runc", "runc_version"),
+    ("helm", "helm_version"),
+];
+
+pub(crate) const CORE_ARCHIVE_SPECS: &[(&str, &str)] = &[
+    ("containerd.tar.gz", "containerd_version"),
+    ("etcd.tar.gz", "etcd_version"),
+    ("cni-plugins.tgz", "cni_version"),
+    ("helm.tar.gz", "helm_version"),
+    ("cilium-chart.tgz", "cilium_version"),
+];
+
+pub(crate) const OPTIONAL_DEBS_ARCHIVE: &str = "debian13-deps.tar.gz";
+
+fn skeleton_default_vars() -> &'static Value {
+    static DEFAULTS: OnceLock<Value> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        BUILTIN_ASSETS
+            .iter()
+            .find(|seed| seed.asset_path == "skeletons/inventory.yaml")
+            .and_then(|seed| serde_yml::from_str::<Value>(seed.content).ok())
+            .and_then(|doc| doc.get("vars").cloned())
+            .unwrap_or(Value::Null)
+    })
+}
+
+fn var_str(vars: Option<&Value>, key: &str) -> String {
     vars.and_then(|v| v.get(key))
         .and_then(Value::as_str)
-        .unwrap_or(fallback)
+        .filter(|s| !s.is_empty())
+        .or_else(|| skeleton_default_vars().get(key).and_then(Value::as_str))
+        .unwrap_or("")
         .to_owned()
 }
 
@@ -223,34 +256,20 @@ fn scan_binaries_and_archives(
     vars: Option<&Value>,
     summary: &mut ArtifactsSummary,
 ) -> (Vec<FileArtifactItem>, Vec<FileArtifactItem>) {
-    let kube_v = var_str(vars, "kube_version", "v1.37.2");
-    let runc_v = var_str(vars, "runc_version", "v1.5.3");
-    let helm_v = var_str(vars, "helm_version", "v4.3.2");
-    let containerd_v = var_str(vars, "containerd_version", "2.4.2");
-    let etcd_v = var_str(vars, "etcd_version", "v3.7.4");
-    let cni_v = var_str(vars, "cni_version", "v1.10.0");
-    let cilium_v = var_str(vars, "cilium_version", "v1.20.5");
+    summary.binaries_total = CORE_BINARY_SPECS.len();
+    summary.archives_total = CORE_ARCHIVE_SPECS.len();
 
-    let bin_defs = [
-        ("kubeadm", kube_v.as_str(), "bin/kubeadm"),
-        ("kubelet", kube_v.as_str(), "bin/kubelet"),
-        ("kubectl", kube_v.as_str(), "bin/kubectl"),
-        ("runc", runc_v.as_str(), "bin/runc"),
-        ("helm", helm_v.as_str(), "bin/helm"),
-    ];
-    summary.binaries_total = bin_defs.len();
-    summary.archives_total = 5;
-
-    let mut binaries = Vec::with_capacity(bin_defs.len());
-    for (name, ver, sub) in bin_defs {
-        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(sub));
+    let mut binaries = Vec::with_capacity(CORE_BINARY_SPECS.len());
+    for (name, ver_key) in CORE_BINARY_SPECS {
+        let sub = format!("bin/{name}");
+        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(&sub));
         if exists {
             summary.binaries_ready = summary.binaries_ready.saturating_add(1);
             summary.total_bytes = summary.total_bytes.saturating_add(size_bytes);
         }
         binaries.push(FileArtifactItem {
-            name: name.to_owned(),
-            version: ver.to_owned(),
+            name: (*name).to_owned(),
+            version: var_str(vars, ver_key),
             rel_path: format!("downloads/{sub}"),
             exists,
             size_bytes,
@@ -259,55 +278,39 @@ fn scan_binaries_and_archives(
         });
     }
 
-    let arc_defs = [
-        (
-            "containerd.tar.gz",
-            containerd_v.as_str(),
-            "tar/containerd.tar.gz",
-            false,
-        ),
-        ("etcd.tar.gz", etcd_v.as_str(), "tar/etcd.tar.gz", false),
-        (
-            "cni-plugins.tgz",
-            cni_v.as_str(),
-            "tar/cni-plugins.tgz",
-            false,
-        ),
-        ("helm.tar.gz", helm_v.as_str(), "tar/helm.tar.gz", false),
-        (
-            "cilium-chart.tgz",
-            cilium_v.as_str(),
-            "tar/cilium-chart.tgz",
-            false,
-        ),
-        (
-            "debian13-deps.tar.gz",
-            "debian13",
-            "tar/debian13-deps.tar.gz",
-            true,
-        ),
-    ];
-    let mut archives = Vec::with_capacity(arc_defs.len());
-    for (name, ver, sub, optional) in arc_defs {
-        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(sub));
+    let mut archives = Vec::with_capacity(CORE_ARCHIVE_SPECS.len().saturating_add(1));
+    for (name, ver_key) in CORE_ARCHIVE_SPECS {
+        let sub = format!("tar/{name}");
+        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(&sub));
         if exists {
             summary.total_bytes = summary.total_bytes.saturating_add(size_bytes);
-            if optional {
-                summary.debs_bundle_ready = true;
-            } else {
-                summary.archives_ready = summary.archives_ready.saturating_add(1);
-            }
+            summary.archives_ready = summary.archives_ready.saturating_add(1);
         }
         archives.push(FileArtifactItem {
-            name: name.to_owned(),
-            version: ver.to_owned(),
+            name: (*name).to_owned(),
+            version: var_str(vars, ver_key),
             rel_path: format!("downloads/{sub}"),
             exists,
             size_bytes,
             modified_ms,
-            optional,
+            optional: false,
         });
     }
+    let debs_sub = format!("tar/{OPTIONAL_DEBS_ARCHIVE}");
+    let (debs_exists, debs_size, debs_mtime) = inspect_file(&downloads_root.join(&debs_sub));
+    if debs_exists {
+        summary.total_bytes = summary.total_bytes.saturating_add(debs_size);
+        summary.debs_bundle_ready = true;
+    }
+    archives.push(FileArtifactItem {
+        name: OPTIONAL_DEBS_ARCHIVE.to_owned(),
+        version: "debian13".to_owned(),
+        rel_path: format!("downloads/{debs_sub}"),
+        exists: debs_exists,
+        size_bytes: debs_size,
+        modified_ms: debs_mtime,
+        optional: true,
+    });
     (binaries, archives)
 }
 

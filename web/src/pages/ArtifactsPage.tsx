@@ -2,18 +2,24 @@ import {
   Activity,
   Download,
   FileUp,
+  FolderArchive,
+  HardDrive,
+  Layers,
   Lock,
+  MoreHorizontal,
+  Package,
   RefreshCw,
   RotateCcw,
+  Search,
   Upload,
-  XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { HarborPanel } from "../components/HarborPanel";
-import { Button } from "../components/primitives/Button";
+import { Button, IconButton } from "../components/primitives/Button";
+import { Checkbox } from "../components/primitives/Checkbox";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
 import { Dialog } from "../components/primitives/Dialog";
-import { Drawer } from "../components/primitives/Drawer";
+import { DropdownMenu } from "../components/primitives/DropdownMenu";
+import { PageToolbar } from "../components/primitives/PageToolbar";
 import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { Tabs } from "../components/primitives/Tabs";
@@ -32,14 +38,20 @@ import {
   type RegistryPingResponse,
 } from "../lib/api/artifacts";
 import { ApiClientError } from "../lib/api/client";
-import { isTerminalJobStatus, type ArtifactUploadCategory } from "../lib/api/enums";
-import { cancelJobById } from "../lib/api/jobs";
+import type { ArtifactUploadCategory } from "../lib/api/enums";
+import {
+  planHarborMirror,
+  startHarborMirrorImport,
+  syncHarborProjects,
+  type HarborMirrorPlanResponse,
+  type TransparentMirrorTarget,
+} from "../lib/api/harbor";
 import { formatBytes, formatTimestampMs } from "../lib/format";
-import { useJobEventsSse } from "../lib/sse";
+import { buildJobPath } from "../modules/registry";
 
 export interface ArtifactsPageProps {
   dataDir: string;
-  onNavigate?: (path: string) => void;
+  onNavigate: (path: string) => void;
 }
 
 interface ComponentRow {
@@ -60,10 +72,16 @@ const UPLOAD_CATEGORY_OPTIONS: readonly SelectOption[] = [
   { value: "images", label: "镜像包 (downloads/images)" },
 ];
 
+const PLATFORM_OPTIONS: readonly SelectOption[] = [
+  { value: "linux/amd64", label: "linux/amd64" },
+  { value: "linux/arm64", label: "linux/arm64" },
+];
+
 export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
   const { pushToast } = useToast();
-  const { activeClusterId, activeCluster } = useActiveCluster();
+  const { clusters } = useActiveCluster();
 
+  const [targetClusterId, setTargetClusterId] = useState<string>("");
   const [statusData, setStatusData] = useState<ArtifactsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -74,6 +92,7 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
 
   const [pingBusy, setPingBusy] = useState(false);
   const [pingResult, setPingResult] = useState<RegistryPingResponse | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadCategory, setUploadCategory] = useState<ArtifactUploadCategory>("tar");
@@ -84,35 +103,48 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
   const [lastUpload, setLastUpload] = useState<ArtifactUploadResponse | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [harborRefreshSignal, setHarborRefreshSignal] = useState(0);
-  const stream = useJobEventsSse(activeJobId);
+  const [mirrorOpen, setMirrorOpen] = useState(false);
+  const [rawImagesInput, setRawImagesInput] = useState("");
+  const [platform, setPlatform] = useState("linux/amd64");
+  const [forceImport, setForceImport] = useState(false);
+  const [saveTar, setSaveTar] = useState(false);
+  const [insecurePull, setInsecurePull] = useState(false);
+  const [appendExtraImages, setAppendExtraImages] = useState(false);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [planResult, setPlanResult] = useState<HarborMirrorPlanResponse | null>(null);
+
+  useEffect(() => {
+    setTargetClusterId((prev) => {
+      if (prev && clusters.some((c) => c.id === prev)) {
+        return prev;
+      }
+      return clusters[0]?.id ?? "";
+    });
+  }, [clusters]);
+
+  const clusterOptions = useMemo<SelectOption[]>(
+    () => clusters.map((c) => ({ value: c.id, label: c.name })),
+    [clusters],
+  );
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchArtifactsStatus(activeClusterId ?? undefined);
+      const res = await fetchArtifactsStatus(targetClusterId || undefined);
       setStatusData(res);
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.message} (${err.code})` : "制品状态读取失败");
     } finally {
       setLoading(false);
     }
-  }, [activeClusterId]);
+  }, [targetClusterId]);
 
   useEffect(() => {
     void loadStatus();
     setPingResult(null);
   }, [loadStatus]);
-
-  useEffect(() => {
-    if (stream.jobStatus && isTerminalJobStatus(stream.jobStatus)) {
-      void loadStatus();
-      setHarborRefreshSignal((n) => n + 1);
-    }
-  }, [stream.jobStatus, loadStatus]);
 
   const componentRows = useMemo<ComponentRow[]>(() => {
     if (!statusData) {
@@ -159,38 +191,36 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
     );
   }, [statusData, imageQuery]);
 
+  const componentReadyCount = useMemo(
+    () => componentRows.filter((r) => r.exists).length,
+    [componentRows],
+  );
   const componentBytes = useMemo(
     () => componentRows.reduce((acc, r) => acc + (r.exists ? r.size_bytes : 0), 0),
     [componentRows],
   );
-
   const imageBytes = useMemo(
     () => (statusData?.images ?? []).reduce((acc, r) => acc + (r.exists ? r.size_bytes : 0), 0),
     [statusData],
   );
 
-  const latestProgressMap = useMemo(() => {
-    const map = new Map<string, { bytesDone: number; bytesTotal: number | null; phase: string }>();
-    for (const frame of stream.frames) {
-      if (frame.event.kind === "artifact_progress") {
-        map.set(frame.event.item, {
-          bytesDone: frame.event.bytes_done,
-          bytesTotal: frame.event.bytes_total,
-          phase: frame.event.phase,
-        });
-      }
+  const launchJob = async (fn: () => Promise<{ job_id: string }>, title: string) => {
+    try {
+      const res = await fn();
+      pushToast("info", `${title}已启动`);
+      onNavigate(buildJobPath(res.job_id));
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : `${title}启动失败`);
     }
-    return Array.from(map.entries());
-  }, [stream.frames]);
+  };
 
   const handlePing = async () => {
-    if (!activeClusterId) {
-      pushToast("error", "无活跃集群");
+    if (!targetClusterId) {
       return;
     }
     setPingBusy(true);
     try {
-      const res = await pingRegistry(activeClusterId, null);
+      const res = await pingRegistry(targetClusterId, null);
       setPingResult(res);
       pushToast(res.reachable ? "success" : "error", res.reachable ? "私库可达" : "私库不可达");
     } catch (err) {
@@ -200,14 +230,64 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
     }
   };
 
-  const launchJob = async (fn: () => Promise<{ job_id: string }>, title: string) => {
+  const handleSyncProjects = async () => {
+    if (!targetClusterId) {
+      return;
+    }
+    setSyncBusy(true);
     try {
-      const res = await fn();
-      setActiveJobId(res.job_id);
-      setDrawerOpen(true);
-      pushToast("info", `${title}已启动`);
+      const res = await syncHarborProjects(targetClusterId, [], false);
+      pushToast("success", `已同步 Harbor 项目（新建 ${res.created.length}，已有 ${res.existing.length}）`);
     } catch (err) {
-      pushToast("error", err instanceof ApiClientError ? err.message : `${title}启动失败`);
+      pushToast("error", err instanceof ApiClientError ? err.message : "补建项目失败");
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handlePlanMirror = async () => {
+    if (!targetClusterId || !rawImagesInput.trim()) {
+      pushToast("error", "镜像地址不能为空");
+      return;
+    }
+    setPlanBusy(true);
+    try {
+      const res = await planHarborMirror(targetClusterId, [rawImagesInput], true);
+      setPlanResult(res);
+      const errCount = res.plans.filter((p) => p.error).length;
+      pushToast(
+        errCount > 0 ? "error" : "success",
+        errCount > 0 ? `${errCount} 条镜像解析异常` : `已解析 ${res.plans.length} 条映射`,
+      );
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : "映射解析失败");
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleImportMirror = async () => {
+    if (!targetClusterId || !rawImagesInput.trim()) {
+      pushToast("error", "镜像地址不能为空");
+      return;
+    }
+    setImportBusy(true);
+    try {
+      const res = await startHarborMirrorImport(targetClusterId, {
+        images: [rawImagesInput],
+        platform,
+        save_tar: saveTar,
+        insecure: insecurePull,
+        force: forceImport,
+        append_extra_images: appendExtraImages,
+      });
+      setMirrorOpen(false);
+      pushToast("info", "透明镜像导入已启动");
+      onNavigate(buildJobPath(res.job_id));
+    } catch (err) {
+      pushToast("error", err instanceof ApiClientError ? err.message : "镜像导入启动失败");
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -254,28 +334,20 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
     }
   };
 
-  const handleCancelActiveJob = async () => {
-    if (!activeJobId) {
-      return;
-    }
-    try {
-      await cancelJobById(activeJobId);
-      pushToast("info", "已请求取消");
-    } catch (err) {
-      pushToast("error", err instanceof ApiClientError ? err.message : "取消失败");
-    }
-  };
-
   const componentColumns: DataTableColumn<ComponentRow>[] = [
-    {
-      key: "category",
-      header: "类别",
-      render: (r) => <span className="park-badge">{r.category}</span>,
-    },
     {
       key: "name",
       header: "组件名",
       render: (r) => <span className="font-mono-code font-medium">{r.name}</span>,
+    },
+    {
+      key: "category",
+      header: "类别",
+      render: (r) => (
+        <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+          {r.category}
+        </span>
+      ),
     },
     {
       key: "version",
@@ -297,14 +369,9 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
       header: "状态",
       render: (r) => (
         <span
-          className="park-badge"
-          style={{
-            borderColor: r.exists
-              ? "var(--success)"
-              : r.optional
-                ? "var(--border)"
-                : "var(--warning)",
-          }}
+          className={`park-badge ${
+            r.exists ? "park-badge-ok" : r.optional ? "" : "park-badge-warn"
+          }`}
         >
           {r.exists ? "已就绪" : r.optional ? "可选项" : "缺失"}
         </span>
@@ -357,14 +424,10 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
       header: "状态",
       render: (r) => (
         <div className="flex flex-wrap items-center gap-1">
-          <span
-            className="park-badge"
-            style={{ borderColor: r.exists ? "var(--success)" : "var(--warning)" }}
-          >
+          <span className={`park-badge ${r.exists ? "park-badge-ok" : "park-badge-warn"}`}>
             {r.exists ? "已缓存" : "未拉取"}
           </span>
           {r.exists && !r.repo_tags_matched ? <span className="park-badge">重标</span> : null}
-          {r.exists && r.has_media_manifest ? <span className="park-badge">OCI</span> : null}
         </div>
       ),
     },
@@ -379,167 +442,243 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
     },
   ];
 
+  const planColumns: DataTableColumn<TransparentMirrorTarget>[] = [
+    {
+      key: "source",
+      header: "源镜像",
+      render: (r) => (
+        <span className="font-mono-code text-xs break-all">
+          {r.normalized_source || r.raw_input}
+        </span>
+      ),
+    },
+    {
+      key: "target",
+      header: "私库目标",
+      render: (r) =>
+        r.error ? (
+          <span className="text-xs" style={{ color: "var(--danger)" }}>
+            {r.error}
+          </span>
+        ) : (
+          <span className="font-mono-code text-xs break-all font-medium">{r.target_ref}</span>
+        ),
+    },
+    {
+      key: "status",
+      header: "状态",
+      render: (r) => (
+        <span
+          className={`park-badge ${
+            r.error ? "park-badge-err" : r.already_exists ? "park-badge-ok" : "park-badge-warn"
+          }`}
+        >
+          {r.error ? "异常" : r.already_exists ? "已存在" : "待导入"}
+        </span>
+      ),
+    },
+  ];
+
   const selectedImageArray = Array.from(selectedImages);
+  const lockText = statusData
+    ? statusData.lock.writing
+      ? `写入中 · ${statusData.lock.writer_holder ?? ""}`
+      : statusData.lock.active_readers > 0
+        ? `只读并发 (${statusData.lock.active_readers})`
+        : "空闲"
+    : "";
 
   return (
-    <div className="space-y-4 w-full min-w-0">
-      <div
-        className="park-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-        data-testid="shared-downloads-banner"
-      >
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span className="park-badge">多集群共享缓存</span>
-          <span className="font-mono-code truncate" style={{ color: "var(--text-muted)" }}>
-            {dataDir}/downloads/
-          </span>
-          {statusData ? (
-            <span
-              className="park-badge font-mono-code tabular-nums"
-              style={{
-                borderColor: statusData.lock.writing ? "var(--warning)" : "var(--border)",
-              }}
-            >
-              <Lock size={11} />
-              <span>
-                {statusData.lock.writing
-                  ? `写入中 · ${statusData.lock.writer_holder ?? ""}`
-                  : statusData.lock.active_readers > 0
-                    ? `只读并发 (${statusData.lock.active_readers})`
-                    : "读写锁空闲"}
-              </span>
+    <div className="space-y-4 w-full min-w-0 flex-1 flex flex-col">
+      <PageToolbar
+        left={
+          <div
+            className="flex flex-wrap items-center gap-2.5 text-xs min-w-0"
+            data-testid="shared-downloads-banner"
+          >
+            <span className="font-mono-code truncate" style={{ color: "var(--text-muted)" }}>
+              {dataDir}/downloads/
             </span>
-          ) : null}
-        </div>
-        {lastUpload ? (
-          <span className="font-mono-code tabular-nums" style={{ color: "var(--success)" }}>
-            已传 {lastUpload.filename} ({formatBytes(lastUpload.size_bytes)} ·{" "}
-            {lastUpload.sha256.slice(0, 12)})
-          </span>
-        ) : null}
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<FileUp size={13} />}
-            onClick={() => setUploadOpen(true)}
-          >
-            上传制品
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Download size={13} />}
-            onClick={() =>
-              void launchJob(
-                () =>
-                  startArtifactsDownload({
-                    cluster_id: activeClusterId ?? undefined,
-                    scopes: ["binaries", "archives", "charts", "debs"],
-                    force: false,
-                  }),
-                "拉取制品",
-              )
-            }
-          >
-            拉取制品
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Activity size={13} />}
-            disabled={!activeClusterId || pingBusy}
-            onClick={() => void handlePing()}
-          >
-            {pingBusy ? "探测中…" : "探测私库"}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Download size={13} />}
-            disabled={!activeClusterId}
-            onClick={() =>
-              activeClusterId &&
-              void launchJob(
-                () =>
-                  startRegistryPull(activeClusterId, {
-                    image_names: selectedImageArray,
-                    force: false,
-                    insecure: true,
-                  }),
-                "拉取镜像",
-              )
-            }
-          >
-            拉取镜像
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<RotateCcw size={13} />}
-            disabled={!activeClusterId}
-            onClick={() =>
-              activeClusterId &&
-              void launchJob(
-                () =>
-                  startRegistryPull(activeClusterId, {
-                    image_names: selectedImageArray,
-                    force: true,
-                    insecure: true,
-                  }),
-                "强制重拉",
-              )
-            }
-          >
-            强制重拉
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Upload size={13} />}
-            disabled={!activeClusterId}
-            onClick={() =>
-              activeClusterId &&
-              void launchJob(() => startRegistryPush(activeClusterId, selectedImageArray), "推送私库")
-            }
-          >
-            推送私库
-          </Button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {activeJobId ? (
-            <Button variant="secondary" size="sm" onClick={() => setDrawerOpen(true)}>
-              传输进度
-            </Button>
-          ) : null}
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<RefreshCw size={13} />}
-            onClick={() => void loadStatus()}
-          >
-            刷新
-          </Button>
-        </div>
-      </div>
+            {statusData ? (
+              <span
+                className="inline-flex items-center gap-1 font-mono-code tabular-nums"
+                style={{
+                  color: statusData.lock.writing ? "var(--status-warn-fg)" : "var(--text-muted)",
+                }}
+              >
+                <Lock size={11} />
+                <span>{lockText}</span>
+              </span>
+            ) : null}
+            {lastUpload ? (
+              <span className="font-mono-code tabular-nums" style={{ color: "var(--success)" }}>
+                · 已传 {lastUpload.filename} ({formatBytes(lastUpload.size_bytes)})
+              </span>
+            ) : null}
+          </div>
+        }
+        right={
+          <>
+            {activeTab === "components" ? (
+              <>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  icon={<Download size={13} />}
+                  onClick={() =>
+                    void launchJob(
+                      () =>
+                        startArtifactsDownload({
+                          cluster_id: targetClusterId || undefined,
+                          scopes: ["binaries", "archives", "charts", "debs"],
+                          force: false,
+                        }),
+                      "拉取制品",
+                    )
+                  }
+                >
+                  拉取制品
+                </Button>
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon={<FileUp size={13} />}
+                  onClick={() => setUploadOpen(true)}
+                >
+                  上传制品
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  icon={<Activity size={13} />}
+                  disabled={!targetClusterId || pingBusy}
+                  onClick={() => void handlePing()}
+                >
+                  {pingBusy ? "探测中…" : "探测私库"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  icon={<Download size={13} />}
+                  disabled={!targetClusterId}
+                  onClick={() =>
+                    targetClusterId &&
+                    void launchJob(
+                      () =>
+                        startRegistryPull(targetClusterId, {
+                          image_names: selectedImageArray,
+                          force: false,
+                          insecure: true,
+                        }),
+                      "拉取镜像",
+                    )
+                  }
+                >
+                  拉取镜像
+                </Button>
+                <Button
+                  variant="primary"
+                  size="md"
+                  icon={<Upload size={13} />}
+                  disabled={!targetClusterId}
+                  onClick={() =>
+                    targetClusterId &&
+                    void launchJob(
+                      () => startRegistryPush(targetClusterId, selectedImageArray),
+                      "推送私库",
+                    )
+                  }
+                >
+                  推送私库
+                </Button>
+                <DropdownMenu
+                  trigger={
+                    <IconButton
+                      size="md"
+                      aria-label="更多镜像操作"
+                      title="更多镜像操作"
+                    >
+                      <MoreHorizontal size={15} />
+                    </IconButton>
+                  }
+                  items={[
+                    {
+                      key: "force-pull",
+                      label: "强制重拉镜像",
+                      icon: <RotateCcw size={13} />,
+                      disabled: !targetClusterId,
+                      onSelect: () => {
+                        if (targetClusterId) {
+                          void launchJob(
+                            () =>
+                              startRegistryPull(targetClusterId, {
+                                image_names: selectedImageArray,
+                                force: true,
+                                insecure: true,
+                              }),
+                            "强制重拉",
+                          );
+                        }
+                      },
+                    },
+                    {
+                      key: "sync-projects",
+                      label: "补建 Harbor 项目",
+                      icon: <Layers size={13} />,
+                      disabled: !targetClusterId || syncBusy,
+                      onSelect: () => void handleSyncProjects(),
+                    },
+                    {
+                      key: "mirror-import",
+                      label: "导入额外镜像",
+                      icon: <Download size={13} />,
+                      disabled: !targetClusterId,
+                      onSelect: () => setMirrorOpen(true),
+                    },
+                    {
+                      key: "upload-tar",
+                      label: "上传镜像包",
+                      icon: <FileUp size={13} />,
+                      dividerBefore: true,
+                      onSelect: () => {
+                        setUploadCategory("images");
+                        setUploadOpen(true);
+                      },
+                    },
+                  ]}
+                />
+              </>
+            )}
+            <IconButton
+              size="md"
+              aria-label="刷新"
+              title="刷新"
+              onClick={() => void loadStatus()}
+            >
+              <RefreshCw size={14} />
+            </IconButton>
+          </>
+        }
+      />
 
       {pingResult ? (
         <div
-          className="park-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+          className="park-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
           style={{
-            borderColor: pingResult.reachable ? "var(--success)" : "var(--danger)",
+            borderColor: pingResult.reachable
+              ? "var(--status-ok-border)"
+              : "var(--status-err-border)",
           }}
         >
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-semibold">
               {pingResult.reachable ? "私库连通正常" : "私库连接异常"}
             </span>
-            <span className="park-badge font-mono-code">{pingResult.resolved_scheme || "—"}</span>
-            <span className="park-badge font-mono-code">{pingResult.auth_mode || "—"}</span>
-            <span className="park-badge font-mono-code">
+            <span className="font-mono-code" style={{ color: "var(--text-muted)" }}>
+              {pingResult.resolved_scheme || "—"} · {pingResult.auth_mode || "—"} ·{" "}
               {pingResult.is_harbor ? "Harbor v2" : "OCI v2"} · {pingResult.project || "—"} (
               {pingResult.project_exists ? "已存在" : "待创建"})
             </span>
@@ -554,33 +693,71 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
         {statusData ? (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="park-card p-4">
-                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                  二进制与归档
+              <div className="park-card p-3.5 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    安装包缓存
+                  </span>
+                  <span
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md"
+                    style={{ backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }}
+                  >
+                    <Package size={13} />
+                  </span>
                 </div>
-                <div className="mt-1 text-xl font-semibold tabular-nums font-mono-code">
-                  {statusData.summary.binaries_ready + statusData.summary.archives_ready} /{" "}
-                  {statusData.summary.binaries_total + statusData.summary.archives_total} ·{" "}
-                  {formatBytes(componentBytes)}
+                <div className="text-lg font-semibold tabular-nums font-mono-code">
+                  {componentReadyCount} / {componentRows.length}
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  已缓存 {formatBytes(componentBytes)}
                 </div>
               </div>
 
-              <div className="park-card p-4">
-                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                  Debian 13 依赖包
+              <div className="park-card p-3.5 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    Debian 13 离线依赖
+                  </span>
+                  <span
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md"
+                    style={{ backgroundColor: "var(--muted)", color: "var(--text-muted)" }}
+                  >
+                    <FolderArchive size={13} />
+                  </span>
                 </div>
-                <div className="mt-1 text-xl font-semibold">
+                <div className="text-lg font-semibold">
                   {statusData.summary.debs_bundle_ready ? "离线包就绪" : "在线 APT"}
                 </div>
+                <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {statusData.summary.debs_bundle_ready
+                    ? "支持无网节点安装"
+                    : "可上传 debian13-deps.tar.gz"}
+                </div>
               </div>
 
-              <div className="park-card p-4">
-                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                  容器镜像归档
+              <div className="park-card p-3.5 flex flex-col justify-between gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    容器镜像缓存
+                  </span>
+                  <span
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md"
+                    style={{ backgroundColor: "var(--muted)", color: "var(--text-muted)" }}
+                  >
+                    <HardDrive size={13} />
+                  </span>
                 </div>
-                <div className="mt-1 text-xl font-semibold tabular-nums font-mono-code">
-                  {statusData.summary.images_ready} / {statusData.summary.images_total} ·{" "}
-                  {formatBytes(imageBytes)}
+                <div className="text-lg font-semibold tabular-nums font-mono-code">
+                  {statusData.summary.images_ready} / {statusData.summary.images_total}
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  已缓存 {formatBytes(imageBytes)}
                 </div>
               </div>
             </div>
@@ -591,7 +768,7 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
               items={[
                 {
                   value: "components",
-                  label: "组件与离线包",
+                  label: "安装包缓存",
                   badge: componentRows.length,
                   content: (
                     <DataTable
@@ -604,23 +781,38 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
                 },
                 {
                   value: "images",
-                  label: "容器镜像",
+                  label: "镜像与私库",
                   badge: statusData.images.length,
                   content: (
                     <div className="space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <input
-                          type="search"
-                          value={imageQuery}
-                          onChange={(e) => setImageQuery(e.target.value)}
-                          placeholder="coredns / cilium"
-                          aria-label="筛选镜像"
-                          className="park-input w-64"
-                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="search"
+                            value={imageQuery}
+                            onChange={(e) => setImageQuery(e.target.value)}
+                            placeholder="coredns / cilium"
+                            aria-label="筛选镜像"
+                            className="park-input w-56"
+                          />
+                          {clusterOptions.length > 0 ? (
+                            <div className="w-48">
+                              <Select
+                                ariaLabel="目标集群私库"
+                                value={targetClusterId}
+                                options={clusterOptions}
+                                placeholder="选择目标集群"
+                                onChange={setTargetClusterId}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
                         <span className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-                          {selectedImages.size > 0
-                            ? `已勾选 ${selectedImages.size} 项`
-                            : `全量 ${statusData.images.length} 项`}
+                          {!targetClusterId
+                            ? "创建集群并配置私库后可推送镜像"
+                            : selectedImages.size > 0
+                              ? `已勾选 ${selectedImages.size} 项`
+                              : `全量 ${statusData.images.length} 项`}
                         </span>
                       </div>
                       <DataTable
@@ -633,26 +825,6 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
                         }}
                         emptyText="暂无镜像条目"
                       />
-                    </div>
-                  ),
-                },
-                {
-                  value: "harbor",
-                  label: "Harbor 治理",
-                  badge: activeCluster ? activeCluster.name : undefined,
-                  content: activeClusterId ? (
-                    <HarborPanel
-                      clusterId={activeClusterId}
-                      onJobStarted={(jobId) => {
-                        setActiveJobId(jobId);
-                        setDrawerOpen(true);
-                      }}
-                      onNavigate={onNavigate}
-                      refreshSignal={harborRefreshSignal}
-                    />
-                  ) : (
-                    <div className="park-card p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                      暂无集群
                     </div>
                   ),
                 },
@@ -688,15 +860,9 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
             options={UPLOAD_CATEGORY_OPTIONS}
             onChange={(v) => setUploadCategory(v as ArtifactUploadCategory)}
           />
-
           <div className="space-y-1.5">
             <label className="block text-xs font-medium">本地文件</label>
-            <input
-              ref={fileInputRef}
-              type="file"
-              className="hidden"
-              onChange={handleFilePick}
-            />
+            <input ref={fileInputRef} type="file" className="hidden" onChange={handleFilePick} />
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="secondary"
@@ -706,12 +872,14 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
               >
                 浏览文件
               </Button>
-              <span className="text-xs font-mono-code tabular-nums truncate" style={{ color: "var(--text-muted)" }}>
+              <span
+                className="text-xs font-mono-code tabular-nums truncate"
+                style={{ color: "var(--text-muted)" }}
+              >
                 {uploadFile ? `${uploadFile.name} (${formatBytes(uploadFile.size)})` : "—"}
               </span>
             </div>
           </div>
-
           <div>
             <label htmlFor="upload-filename" className="block mb-1 text-xs font-medium">
               目标文件名
@@ -725,7 +893,6 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
               className="park-input font-mono-code"
             />
           </div>
-
           <div>
             <label htmlFor="upload-sha256" className="block mb-1 text-xs font-medium">
               SHA256 校验（可选）
@@ -742,93 +909,66 @@ export function ArtifactsPage({ dataDir, onNavigate }: ArtifactsPageProps) {
         </div>
       </Dialog>
 
-      <Drawer
-        open={drawerOpen}
-        onOpenChange={setDrawerOpen}
-        title="传输任务流"
-        side="right"
-        widthClass="max-w-lg"
+      <Dialog
+        open={mirrorOpen}
+        onOpenChange={setMirrorOpen}
+        title="导入额外镜像至私库"
+        maxWidthClass="max-w-2xl"
         footer={
-          stream.jobStatus && !isTerminalJobStatus(stream.jobStatus) ? (
+          <>
             <Button
-              variant="danger"
-              size="sm"
-              icon={<XCircle size={13} />}
-              onClick={() => void handleCancelActiveJob()}
+              variant="secondary"
+              disabled={planBusy}
+              icon={<Search size={13} />}
+              onClick={() => void handlePlanMirror()}
             >
-              取消任务
+              {planBusy ? "解析中…" : "预检映射"}
             </Button>
-          ) : (
-            <Button variant="secondary" size="sm" onClick={() => setDrawerOpen(false)}>
-              关闭
+            <Button
+              variant="primary"
+              disabled={importBusy}
+              icon={<Download size={13} />}
+              onClick={() => void handleImportMirror()}
+            >
+              {importBusy ? "导入中…" : "开始导入"}
             </Button>
-          )
+          </>
         }
       >
-        <div className="space-y-4 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-mono-code">{activeJobId ?? "—"}</span>
-            <span className="park-badge">
-              {stream.jobStatus ?? (stream.connected ? "运行中" : "等待中")}
-            </span>
+        <div className="space-y-3.5">
+          <textarea
+            rows={5}
+            value={rawImagesInput}
+            onChange={(e) => setRawImagesInput(e.target.value)}
+            placeholder={"nginx:1.27\nregistry.k8s.io/ingress-nginx/controller:v1.12.1"}
+            className="park-textarea font-mono-code"
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <Select
+              label="目标平台"
+              value={platform}
+              onChange={setPlatform}
+              options={PLATFORM_OPTIONS}
+            />
+            <Checkbox checked={forceImport} onChange={setForceImport} label="覆盖已有" />
+            <Checkbox checked={saveTar} onChange={setSaveTar} label="保留归档" />
+            <Checkbox checked={insecurePull} onChange={setInsecurePull} label="跳过 TLS" />
+            <Checkbox
+              checked={appendExtraImages}
+              onChange={setAppendExtraImages}
+              label="追加清单"
+            />
           </div>
-
-          {latestProgressMap.length > 0 ? (
-            <div className="space-y-2">
-              {latestProgressMap.map(([item, prog]) => {
-                const pct =
-                  prog.bytesTotal && prog.bytesTotal > 0
-                    ? Math.min(100, Math.round((prog.bytesDone / prog.bytesTotal) * 100))
-                    : null;
-                return (
-                  <div key={item} className="park-card p-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 font-mono-code tabular-nums">
-                      <span className="truncate">{item}</span>
-                      <span>
-                        {formatBytes(prog.bytesDone)}
-                        {prog.bytesTotal ? ` / ${formatBytes(prog.bytesTotal)}` : ""}
-                      </span>
-                    </div>
-                    {pct !== null ? (
-                      <div
-                        className="w-full h-1.5 overflow-hidden"
-                        style={{ backgroundColor: "var(--surface-2)", borderRadius: "99px" }}
-                      >
-                        <div
-                          className="h-full"
-                          style={{ width: `${pct}%`, backgroundColor: "var(--accent)" }}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+          {planResult ? (
+            <DataTable
+              rows={planResult.plans}
+              getRowKey={(r) => `${r.raw_input}:${r.target_ref}`}
+              columns={planColumns}
+              emptyText="无映射结果"
+            />
           ) : null}
-
-          <div
-            className="park-panel p-3 max-h-96 overflow-y-auto font-mono-code space-y-1"
-            style={{ backgroundColor: "var(--surface)" }}
-          >
-            {stream.frames.length === 0 ? (
-              <div style={{ color: "var(--text-muted)" }}>等待事件帧…</div>
-            ) : (
-              stream.frames.map((frame) => (
-                <div key={frame.seq} className="break-all leading-relaxed">
-                  <span className="tabular-nums opacity-60 mr-2">#{frame.seq}</span>
-                  {frame.event.kind === "log_line"
-                    ? frame.event.message
-                    : frame.event.kind === "task_finished"
-                      ? `${frame.event.host} · ${frame.event.task_name} (${frame.event.duration_ms}ms)`
-                      : frame.event.kind === "artifact_progress"
-                        ? `${frame.event.phase} · ${frame.event.item} (${formatBytes(frame.event.bytes_done)})`
-                        : `${frame.event.kind}`}
-                </div>
-              ))
-            )}
-          </div>
         </div>
-      </Drawer>
+      </Dialog>
     </div>
   );
 }

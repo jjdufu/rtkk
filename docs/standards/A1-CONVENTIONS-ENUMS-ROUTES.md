@@ -51,12 +51,11 @@
 
 | 路由 Key | URL 路径 | 侧栏导航名 | 鉴权要求 |
 | :--- | :--- | :--- | :--- |
-| `overview` | `/overview`（`/` 别名） | `集群总览` | 已登录 |
-| `studio` | `/studio` | `集群配置` | 已登录 |
-| `templates` | `/templates` | `模板预览` | 已登录 |
-| `artifacts` | `/artifacts` | `制品与私库` | 已登录 |
-| `operations` | `/operations` | `部署与运维` | 已登录 |
-| `pki` | `/pki` | `证书与备份` | 已登录 |
+| `clusters` | `/clusters`（`/`、`/overview` 别名） | `集群管理` | 已登录 |
+| `artifacts` | `/artifacts`（`/harbor` 别名） | `离线制品` | 已登录 |
+| `jobs` | `/jobs` | `任务记录` | 已登录 |
+| `cluster_detail` | `/clusters/:id[/:tab]` | —（单集群工作台：`overview` / `config` / `deploy` / `certs`） | 已登录 |
+| `job_detail` | `/jobs/:id` | —（统一任务进度、阶段流程与实时 SSE 日志详情页） | 已登录 |
 | `login` | `/login` | —（独立登录页） | 公开 |
 
 ---

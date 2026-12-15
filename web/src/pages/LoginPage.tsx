@@ -178,7 +178,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
         className="relative z-10 text-center text-[11px] py-3 tabular-nums font-mono-code"
         style={{ color: "color-mix(in srgb, var(--text-muted) 75%, transparent)" }}
       >
-        127.0.0.1:19912
+        {typeof window !== "undefined" ? window.location.host : ""}
       </footer>
     </div>
   );

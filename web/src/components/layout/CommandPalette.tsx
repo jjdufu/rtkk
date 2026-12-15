@@ -1,8 +1,10 @@
 import { Dialog as ArkDialog, Portal } from "@ark-ui/react";
-import { ArrowRight, Search, SunMoon, X } from "lucide-react";
+import { ArrowRight, FileUp, Plus, Search, Server, SunMoon, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useActiveCluster } from "../../hooks/useActiveCluster";
+import { clusterStatusLabel } from "../../lib/api/enums";
 import { formatThemeLabel, useTheme } from "../../lib/theme";
-import { SIDEBAR_ROUTES } from "../../modules/registry";
+import { buildClusterPath, SIDEBAR_ROUTES } from "../../modules/registry";
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -12,7 +14,7 @@ export interface CommandPaletteProps {
 
 interface PaletteAction {
   readonly id: string;
-  readonly group: "nav" | "action";
+  readonly group: "cluster" | "nav" | "action";
   readonly label: string;
   readonly hint: string;
   readonly run: () => void;
@@ -20,6 +22,7 @@ interface PaletteAction {
 
 export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPaletteProps) {
   const { mode, toggleTheme } = useTheme();
+  const { clusters, setCreateModalOpen, setImportModalOpen } = useActiveCluster();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -50,26 +53,67 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
   }, [open]);
 
   const actions = useMemo<PaletteAction[]>(() => {
-    const list: PaletteAction[] = SIDEBAR_ROUTES.map((route) => ({
-      id: `nav:${route.key}`,
-      group: "nav",
-      label: route.label,
-      hint: route.path,
-      run: () => {
-        onOpenChange(false);
-        onNavigate(route.path);
+    const list: PaletteAction[] = [];
+
+    for (const c of clusters) {
+      list.push({
+        id: `cluster:${c.id}`,
+        group: "cluster",
+        label: c.name,
+        hint: `${clusterStatusLabel(c.status)} · r${c.current_revision}`,
+        run: () => {
+          onOpenChange(false);
+          onNavigate(buildClusterPath(c.id));
+        },
+      });
+    }
+
+    for (const route of SIDEBAR_ROUTES) {
+      list.push({
+        id: `nav:${route.key}`,
+        group: "nav",
+        label: route.label,
+        hint: route.path,
+        run: () => {
+          onOpenChange(false);
+          onNavigate(route.path);
+        },
+      });
+    }
+
+    list.push(
+      {
+        id: "action:create",
+        group: "action",
+        label: "新建集群",
+        hint: "集群",
+        run: () => {
+          onOpenChange(false);
+          setCreateModalOpen(true);
+        },
       },
-    }));
-    list.push({
-      id: "theme:toggle",
-      group: "action",
-      label: `切换主题（当前：${formatThemeLabel(mode)}）`,
-      hint: "外观",
-      run: () => {
-        toggleTheme();
-        onOpenChange(false);
+      {
+        id: "action:import",
+        group: "action",
+        label: "导入配置",
+        hint: "YAML",
+        run: () => {
+          onOpenChange(false);
+          setImportModalOpen(true);
+        },
       },
-    });
+      {
+        id: "action:theme",
+        group: "action",
+        label: `切换主题（当前：${formatThemeLabel(mode)}）`,
+        hint: "外观",
+        run: () => {
+          toggleTheme();
+          onOpenChange(false);
+        },
+      },
+    );
+
     const q = query.trim().toLowerCase();
     if (!q) {
       return list;
@@ -77,12 +121,22 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
     return list.filter(
       (item) => item.label.toLowerCase().includes(q) || item.hint.toLowerCase().includes(q),
     );
-  }, [query, mode, toggleTheme, onNavigate, onOpenChange]);
+  }, [
+    clusters,
+    query,
+    mode,
+    toggleTheme,
+    onNavigate,
+    onOpenChange,
+    setCreateModalOpen,
+    setImportModalOpen,
+  ]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
 
+  const clusterGroup = actions.filter((a) => a.group === "cluster");
   const navGroup = actions.filter((a) => a.group === "nav");
   const actGroup = actions.filter((a) => a.group === "action");
 
@@ -124,7 +178,13 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
               }
             >
               <span className="inline-flex items-center gap-2 min-w-0 truncate">
-                {action.group === "action" ? (
+                {action.group === "cluster" ? (
+                  <Server size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "action:create" ? (
+                  <Plus size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "action:import" ? (
+                  <FileUp size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.group === "action" ? (
                   <SunMoon size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
                 ) : null}
                 <span className="truncate">{action.label}</span>
@@ -192,7 +252,7 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索页面或操作…"
+                placeholder="搜索集群、页面或操作…"
                 className="flex-1 bg-transparent text-[13px] focus:outline-none"
                 style={{ color: "var(--text)" }}
               />
@@ -206,15 +266,13 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
 
             <div className="max-h-80 overflow-y-auto p-1.5 pb-2.5 space-y-1">
               {actions.length === 0 ? (
-                <div
-                  className="py-8 text-center text-xs"
-                  style={{ color: "var(--text-muted)" }}
-                >
+                <div className="py-8 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                   无匹配项
                 </div>
               ) : (
                 <>
-                  {renderSection("导航页面", navGroup)}
+                  {renderSection("纳管集群", clusterGroup)}
+                  {renderSection("主导航", navGroup)}
                   {renderSection("快捷动作", actGroup)}
                 </>
               )}
