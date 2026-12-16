@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/jjdufu/rtkk/compare/v1.2.0...v1.3.0) (2026-12-16)
+
+
+### Features
+
+* **platform:** 0-tab flat multi-cluster WebUI, unified job log viewer, cluster-owned versions, and Debian 13 baseline hardening ([fc7d2ec](https://github.com/jjdufu/rtkk/commit/fc7d2ec64c9ed0756325bde0157e47274213f8ef))
+
 ## [1.2.0](https://github.com/jjdufu/rtkk/compare/v1.1.0...v1.2.0) (2026-12-15)
 
 
