@@ -1,34 +1,39 @@
 //! Embedded `SQLite` multi-cluster persistence, `AES-256-GCM` encryption, and `AssetStore` interface.
 
+pub mod artifact_paths;
 pub mod assets;
 pub mod cipher;
 pub mod models;
 pub mod reader;
+pub mod recommended_stacks;
 pub mod schema;
 pub mod writer;
 
 use crate::db::assets::reconcile_builtin_assets;
 use crate::db::cipher::{CIPHER_CANARY_SETTING_KEY, SecretCipher, set_file_mode_0600};
 use crate::db::models::{
-    AssetFormat, AssetKind, BackupCategory, BackupRecord, BackupWithContent, BuiltinAssetRecord,
-    CertificatePair, CertificateRecord, ClusterManifestRecord, ClusterRecord,
-    ClusterRevisionRecord, ClusterSecretMeta, ClusterStatus, ConcurrencyClass, CreateClusterInput,
-    CreateInspectionInput, CreateJobInput, CreateRevisionInput, FinishJobInput, InspectionRecord,
+    ArtifactSources, AssetFormat, AssetKind, AssetOverrideRecord, AssetOverrideSource,
+    BackupCategory, BackupRecord, BackupWithContent, BuiltinAssetRecord, CertificatePair,
+    CertificateRecord, ClusterManifestRecord, ClusterRecord, ClusterRevisionRecord,
+    ClusterSecretMeta, ClusterStatus, ConcurrencyClass, CreateClusterInput, CreateInspectionInput,
+    CreateJobInput, CreateRevisionInput, EffectiveAssetDetail, FinishJobInput, InspectionRecord,
     InspectionStatus, InspectionTrigger, JobEventRecord, JobListFilter, JobRecord, JobScope,
     JobStatus, ReconcileReport, RevisionSource, SystemOverviewStats, UpdateClusterInput,
-    UpsertCertificateInput, UpsertManifestInput,
+    UpsertAssetOverrideInput, UpsertCertificateInput, UpsertManifestInput,
 };
 use crate::db::reader::DbReaderPool;
+use crate::db::recommended_stacks::ARTIFACT_SOURCES_SETTING_KEY;
 use crate::db::schema::{
     apply_bootstrap_pragmas, apply_connection_pragmas, recover_interrupted_jobs, run_migrations,
 };
 use crate::db::writer::{DbWriterHandle, WriteCmd, now_unix_ms};
 use crate::error::RtkkError;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// Boxed `Send` future alias used by the object-safe [`AssetStore`] trait.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -126,10 +131,16 @@ impl DataDirLayout {
         self.downloads_dir().join("images")
     }
 
+    /// Returns `<data_dir>/downloads/v2`.
+    #[must_use]
+    pub fn downloads_v2_dir(&self) -> PathBuf {
+        self.downloads_dir().join("v2")
+    }
+
     /// Creates required directories and enforces hardened Unix file/directory permissions.
     ///
     /// - `<data_dir>`: `0700`
-    /// - `<data_dir>/downloads/{bin,tar,images}`: `0755`
+    /// - `<data_dir>/downloads/{bin,tar,images,v2}`: `0755`
     /// - `<data_dir>/known_hosts`: created empty if missing, forced `0600`
     /// - `<data_dir>/rtkk.db`, `admin.token`, `master.key`: forced `0600` if already present
     ///
@@ -150,6 +161,7 @@ impl DataDirLayout {
             self.downloads_bin_dir(),
             self.downloads_tar_dir(),
             self.downloads_images_dir(),
+            self.downloads_v2_dir(),
         ] {
             std::fs::create_dir_all(&dir).map_err(|e| {
                 RtkkError::Storage(format!(
@@ -390,6 +402,90 @@ impl SqliteStore {
             .await
     }
 
+    /// Reads a `system_settings` entry along with its `updated_at_ms` timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database query failure.
+    pub async fn get_system_setting_with_meta(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, i64)>, RtkkError> {
+        let key_owned = key.to_owned();
+        self.reader
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT value_json, updated_at_ms FROM system_settings WHERE key = ?1",
+                    params![key_owned],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(|e| RtkkError::Storage(format!("failed to read system_settings: {e}")))
+            })
+            .await
+    }
+
+    /// Deletes a `system_settings` entry by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database write failure.
+    pub async fn delete_system_setting(&self, key: &str) -> Result<bool, RtkkError> {
+        let key_owned = key.to_owned();
+        self.writer
+            .send(|reply| WriteCmd::DeleteSystemSetting {
+                key: key_owned,
+                reply,
+            })
+            .await
+    }
+
+    /// Reads the persisted global [`ArtifactSources`] setting along with its `updated_at_ms`.
+    ///
+    /// Returns `Ok(None)` when the operator has not configured global download sources yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] if reading or deserializing fails.
+    pub async fn get_artifact_sources(&self) -> Result<Option<(ArtifactSources, i64)>, RtkkError> {
+        let Some((raw, updated_at_ms)) = self
+            .get_system_setting_with_meta(ARTIFACT_SOURCES_SETTING_KEY)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parsed: ArtifactSources = serde_json::from_str(&raw).map_err(|e| {
+            RtkkError::Storage(format!(
+                "corrupted artifact_sources in system_settings: {e}"
+            ))
+        })?;
+        Ok(Some((parsed, updated_at_ms)))
+    }
+
+    /// Validates and persists the global [`ArtifactSources`] configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] if validation, serialization, or database write fails.
+    pub async fn set_artifact_sources(&self, sources: &ArtifactSources) -> Result<(), RtkkError> {
+        sources.validate()?;
+        let value_json = serde_json::to_string(sources).map_err(|e| {
+            RtkkError::Storage(format!("failed to serialize artifact_sources: {e}"))
+        })?;
+        self.set_system_setting(ARTIFACT_SOURCES_SETTING_KEY.to_owned(), value_json)
+            .await
+    }
+
+    /// Deletes the persisted global [`ArtifactSources`] configuration, returning to unconfigured state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database write failure.
+    pub async fn delete_artifact_sources(&self) -> Result<bool, RtkkError> {
+        self.delete_system_setting(ARTIFACT_SOURCES_SETTING_KEY)
+            .await
+    }
+
     /// Creates a new cluster.
     ///
     /// # Errors
@@ -450,7 +546,8 @@ impl SqliteStore {
             .execute(move |conn| {
                 conn.query_row(
                     "SELECT id, name, description, status, configured, current_revision, health_score, \
-                            last_inspected_ms, monitor_enabled, monitor_interval_s, created_at_ms, updated_at_ms \
+                            last_inspected_ms, monitor_enabled, monitor_interval_s, \
+                            created_at_ms, updated_at_ms \
                      FROM clusters WHERE id = ?1",
                     params![cid],
                     map_cluster_row,
@@ -476,7 +573,8 @@ impl SqliteStore {
             .execute(move |conn| {
                 conn.query_row(
                     "SELECT id, name, description, status, configured, current_revision, health_score, \
-                            last_inspected_ms, monitor_enabled, monitor_interval_s, created_at_ms, updated_at_ms \
+                            last_inspected_ms, monitor_enabled, monitor_interval_s, \
+                            created_at_ms, updated_at_ms \
                      FROM clusters WHERE name = ?1",
                     params![name_owned],
                     map_cluster_row,
@@ -499,7 +597,8 @@ impl SqliteStore {
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, name, description, status, configured, current_revision, health_score, \
-                                last_inspected_ms, monitor_enabled, monitor_interval_s, created_at_ms, updated_at_ms \
+                                last_inspected_ms, monitor_enabled, monitor_interval_s, \
+                                created_at_ms, updated_at_ms \
                          FROM clusters ORDER BY created_at_ms ASC, id ASC",
                     )
                     .map_err(|e| RtkkError::Storage(format!("failed to prepare list clusters: {e}")))?;
@@ -854,7 +953,7 @@ impl SqliteStore {
             .await
     }
 
-    /// Fetches a single built-in asset by `asset_path`.
+    /// Fetches a single built-in asset by `asset_path` (official compiled baseline only).
     ///
     /// # Errors
     ///
@@ -878,6 +977,288 @@ impl SqliteStore {
                 .transpose()
             })
             .await
+    }
+
+    /// Fetches a single effective orchestration asset (`asset_overrides` if present, else `builtin_assets`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on query failure.
+    pub async fn get_effective_asset_by_path(
+        &self,
+        asset_path: &str,
+    ) -> Result<Option<BuiltinAssetRecord>, RtkkError> {
+        let path_owned = asset_path.to_owned();
+        self.reader
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                            COALESCE(o.content, b.content), \
+                            COALESCE(o.content_sha256, b.content_sha256), \
+                            COALESCE(o.updated_at_ms, b.updated_at_ms) \
+                     FROM builtin_assets b \
+                     LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                     WHERE b.asset_path = ?1",
+                    params![path_owned],
+                    map_builtin_asset_row,
+                )
+                .optional()
+                .map_err(|e| RtkkError::Storage(format!("failed to fetch effective asset: {e}")))?
+                .transpose()
+            })
+            .await
+    }
+
+    /// Lists effective orchestration assets (`asset_overrides` preferred over `builtin_assets`),
+    /// optionally filtered by `kind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on query failure.
+    pub async fn list_effective_assets(
+        &self,
+        kind: Option<AssetKind>,
+    ) -> Result<Vec<BuiltinAssetRecord>, RtkkError> {
+        self.reader
+            .execute(move |conn| {
+                let mut out = Vec::new();
+                if let Some(filter_kind) = kind {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                                    COALESCE(o.content, b.content), \
+                                    COALESCE(o.content_sha256, b.content_sha256), \
+                                    COALESCE(o.updated_at_ms, b.updated_at_ms) \
+                             FROM builtin_assets b \
+                             LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                             WHERE b.kind = ?1 \
+                             ORDER BY b.asset_path ASC",
+                        )
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to prepare effective assets query: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![filter_kind.as_str()], map_builtin_asset_row)
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to query effective assets: {e}"))
+                        })?;
+                    for row in rows {
+                        out.push(row.map_err(|e| {
+                            RtkkError::Storage(format!("failed to read effective asset row: {e}"))
+                        })??);
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                                    COALESCE(o.content, b.content), \
+                                    COALESCE(o.content_sha256, b.content_sha256), \
+                                    COALESCE(o.updated_at_ms, b.updated_at_ms) \
+                             FROM builtin_assets b \
+                             LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                             ORDER BY b.asset_path ASC",
+                        )
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to prepare effective assets query: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map([], map_builtin_asset_row)
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to query effective assets: {e}"))
+                        })?;
+                    for row in rows {
+                        out.push(row.map_err(|e| {
+                            RtkkError::Storage(format!("failed to read effective asset row: {e}"))
+                        })??);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Fetches detailed baseline + override metadata for a single official asset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on query failure.
+    pub async fn get_effective_asset_detail(
+        &self,
+        asset_path: &str,
+    ) -> Result<Option<EffectiveAssetDetail>, RtkkError> {
+        let path_owned = asset_path.to_owned();
+        self.reader
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                            b.content, b.content_sha256, b.updated_at_ms, \
+                            o.content, o.content_sha256, o.base_builtin_sha256, \
+                            o.source, o.note, o.updated_at_ms \
+                     FROM builtin_assets b \
+                     LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                     WHERE b.asset_path = ?1",
+                    params![path_owned],
+                    map_effective_asset_detail_row,
+                )
+                .optional()
+                .map_err(|e| RtkkError::Storage(format!("failed to fetch asset detail: {e}")))?
+                .transpose()
+            })
+            .await
+    }
+
+    /// Lists detailed baseline + override metadata for all official assets, optionally filtered by `kind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on query failure.
+    pub async fn list_effective_asset_details(
+        &self,
+        kind: Option<AssetKind>,
+    ) -> Result<Vec<EffectiveAssetDetail>, RtkkError> {
+        self.reader
+            .execute(move |conn| {
+                let mut out = Vec::new();
+                if let Some(filter_kind) = kind {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                                    b.content, b.content_sha256, b.updated_at_ms, \
+                                    o.content, o.content_sha256, o.base_builtin_sha256, \
+                                    o.source, o.note, o.updated_at_ms \
+                             FROM builtin_assets b \
+                             LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                             WHERE b.kind = ?1 \
+                             ORDER BY b.asset_path ASC",
+                        )
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to prepare asset details query: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![filter_kind.as_str()], map_effective_asset_detail_row)
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to query asset details: {e}"))
+                        })?;
+                    for row in rows {
+                        out.push(row.map_err(|e| {
+                            RtkkError::Storage(format!("failed to read asset detail row: {e}"))
+                        })??);
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT b.asset_path, b.kind, b.logical_name, b.format, b.builtin_version, \
+                                    b.content, b.content_sha256, b.updated_at_ms, \
+                                    o.content, o.content_sha256, o.base_builtin_sha256, \
+                                    o.source, o.note, o.updated_at_ms \
+                             FROM builtin_assets b \
+                             LEFT JOIN asset_overrides o ON o.asset_path = b.asset_path \
+                             ORDER BY b.asset_path ASC",
+                        )
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to prepare asset details query: {e}"))
+                        })?;
+                    let rows = stmt
+                        .query_map([], map_effective_asset_detail_row)
+                        .map_err(|e| {
+                            RtkkError::Storage(format!("failed to query asset details: {e}"))
+                        })?;
+                    for row in rows {
+                        out.push(row.map_err(|e| {
+                            RtkkError::Storage(format!("failed to read asset detail row: {e}"))
+                        })??);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Creates or updates a single user override row in `asset_overrides`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database write failure.
+    pub async fn upsert_asset_override(
+        &self,
+        input: UpsertAssetOverrideInput,
+    ) -> Result<AssetOverrideRecord, RtkkError> {
+        self.writer
+            .send(|reply| WriteCmd::UpsertAssetOverride { input, reply })
+            .await
+    }
+
+    /// Atomically upserts a batch of user overrides inside a single `SQLite` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] if any row fails; the entire batch rolls back.
+    pub async fn upsert_asset_overrides_batch(
+        &self,
+        inputs: Vec<UpsertAssetOverrideInput>,
+    ) -> Result<Vec<AssetOverrideRecord>, RtkkError> {
+        self.writer
+            .send(|reply| WriteCmd::UpsertAssetOverridesBatch { inputs, reply })
+            .await
+    }
+
+    /// Deletes a single override row, restoring the asset to its compiled built-in baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database write failure.
+    pub async fn delete_asset_override(&self, asset_path: &str) -> Result<bool, RtkkError> {
+        let path_owned = asset_path.to_owned();
+        self.writer
+            .send(|reply| WriteCmd::DeleteAssetOverride {
+                asset_path: path_owned,
+                reply,
+            })
+            .await
+    }
+
+    /// Removes all rows from `asset_overrides`, restoring every orchestration asset to built-in baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on database write failure.
+    pub async fn reset_all_asset_overrides(&self) -> Result<usize, RtkkError> {
+        self.writer
+            .send(|reply| WriteCmd::ResetAllAssetOverrides { reply })
+            .await
+    }
+
+    /// Captures an atomic in-memory snapshot of all effective orchestration assets via a single
+    /// read-only `LEFT JOIN` query on a pooled reader connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RtkkError::Storage`] on query failure.
+    pub async fn snapshot_effective_assets(&self) -> Result<SnapshotAssetStore, RtkkError> {
+        let details = self.list_effective_asset_details(None).await?;
+        let mut assets = HashMap::with_capacity(details.len());
+        let mut active_overrides = BTreeMap::new();
+        for detail in details {
+            if detail.is_overridden {
+                active_overrides.insert(detail.asset_path.clone(), detail.effective_sha256.clone());
+            }
+            let record = BuiltinAssetRecord {
+                asset_path: detail.asset_path.clone(),
+                kind: detail.kind,
+                logical_name: detail.logical_name,
+                format: detail.format,
+                builtin_version: detail.builtin_version,
+                content: detail.effective_content,
+                content_sha256: detail.effective_sha256,
+                updated_at_ms: detail.updated_at_ms,
+            };
+            assets.insert(detail.asset_path, record);
+        }
+        Ok(SnapshotAssetStore {
+            backing: Arc::new(self.clone()),
+            assets,
+            active_overrides,
+        })
     }
 
     /// Creates or updates a custom manifest for `cluster_id`.
@@ -1633,11 +2014,11 @@ impl AssetStore for SqliteStore {
         &'a self,
         asset_path: &'a str,
     ) -> BoxFuture<'a, Result<Option<BuiltinAssetRecord>, RtkkError>> {
-        Box::pin(self.get_builtin_asset_by_path(asset_path))
+        Box::pin(self.get_effective_asset_by_path(asset_path))
     }
 
     fn list_builtin_templates(&self) -> BoxFuture<'_, Result<Vec<BuiltinAssetRecord>, RtkkError>> {
-        Box::pin(self.list_builtin_assets(Some(AssetKind::Template)))
+        Box::pin(self.list_effective_assets(Some(AssetKind::Template)))
     }
 
     fn get_cluster_manifest<'a>(
@@ -1727,6 +2108,119 @@ impl AssetStore for SqliteStore {
 
     fn resolve_download_path(&self, rel_path: &str) -> Result<PathBuf, RtkkError> {
         resolve_safe_download_path(&self.layout.downloads_dir(), rel_path)
+    }
+}
+
+/// Job-scoped in-memory snapshot of all effective orchestration assets backed by [`SqliteStore`]
+/// for dynamic cluster manifests, encrypted secrets, PKI, backups, and download path resolution.
+#[derive(Clone, Debug)]
+pub struct SnapshotAssetStore {
+    backing: Arc<SqliteStore>,
+    assets: HashMap<String, BuiltinAssetRecord>,
+    active_overrides: BTreeMap<String, String>,
+}
+
+impl SnapshotAssetStore {
+    /// Looks up a frozen effective orchestration asset by canonical `asset_path`.
+    #[must_use]
+    pub fn get_asset(&self, asset_path: &str) -> Option<&BuiltinAssetRecord> {
+        self.assets.get(asset_path)
+    }
+
+    /// Returns the map of all frozen effective orchestration assets keyed by `asset_path`.
+    #[must_use]
+    pub const fn all_assets(&self) -> &HashMap<String, BuiltinAssetRecord> {
+        &self.assets
+    }
+
+    /// Returns a deterministic map of active user overrides (`asset_path -> content_sha256`)
+    /// captured in this snapshot, suitable for job audit trails.
+    #[must_use]
+    pub const fn active_overrides(&self) -> &BTreeMap<String, String> {
+        &self.active_overrides
+    }
+}
+
+impl AssetStore for SnapshotAssetStore {
+    fn get_builtin_asset<'a>(
+        &'a self,
+        asset_path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BuiltinAssetRecord>, RtkkError>> {
+        let found = self.assets.get(asset_path).cloned();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn list_builtin_templates(&self) -> BoxFuture<'_, Result<Vec<BuiltinAssetRecord>, RtkkError>> {
+        let mut templates: Vec<BuiltinAssetRecord> = self
+            .assets
+            .values()
+            .filter(|a| a.kind == AssetKind::Template)
+            .cloned()
+            .collect();
+        templates.sort_by(|a, b| a.asset_path.cmp(&b.asset_path));
+        Box::pin(async move { Ok(templates) })
+    }
+
+    fn get_cluster_manifest<'a>(
+        &'a self,
+        cluster_id: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ClusterManifestRecord>, RtkkError>> {
+        self.backing.get_cluster_manifest(cluster_id, name)
+    }
+
+    fn list_enabled_cluster_manifests<'a>(
+        &'a self,
+        cluster_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ClusterManifestRecord>, RtkkError>> {
+        self.backing.list_enabled_cluster_manifests(cluster_id)
+    }
+
+    fn decrypt_cluster_secret<'a>(
+        &'a self,
+        cluster_id: &'a str,
+        secret_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, RtkkError>> {
+        self.backing.decrypt_cluster_secret(cluster_id, secret_key)
+    }
+
+    fn get_certificate_pair<'a>(
+        &'a self,
+        cluster_id: Option<&'a str>,
+        logical_path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<CertificatePair>, RtkkError>> {
+        self.backing.get_certificate_pair(cluster_id, logical_path)
+    }
+
+    fn upsert_certificate_pair(
+        &self,
+        input: UpsertCertificateInput,
+    ) -> BoxFuture<'_, Result<CertificateRecord, RtkkError>> {
+        self.backing.upsert_certificate_pair(input)
+    }
+
+    fn get_backup_sha256<'a>(
+        &'a self,
+        cluster_id: &'a str,
+        rel_path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, RtkkError>> {
+        self.backing.get_backup_sha256(cluster_id, rel_path)
+    }
+
+    fn upsert_encrypted_backup<'a>(
+        &'a self,
+        cluster_id: &'a str,
+        node_ip: &'a str,
+        category: BackupCategory,
+        rel_path: &'a str,
+        plaintext: Vec<u8>,
+    ) -> BoxFuture<'a, Result<BackupRecord, RtkkError>> {
+        self.backing
+            .upsert_encrypted_backup(cluster_id, node_ip, category, rel_path, plaintext)
+    }
+
+    fn resolve_download_path(&self, rel_path: &str) -> Result<PathBuf, RtkkError> {
+        self.backing.resolve_download_path(rel_path)
     }
 }
 
@@ -1870,6 +2364,68 @@ fn map_cluster_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ClusterRe
             created_at_ms,
             updated_at_ms,
         }))
+}
+
+fn map_effective_asset_detail_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<EffectiveAssetDetail, RtkkError>> {
+    let asset_path: String = row.get(0)?;
+    let kind_raw: String = row.get(1)?;
+    let logical_name: String = row.get(2)?;
+    let format_raw: String = row.get(3)?;
+    let builtin_version: String = row.get(4)?;
+    let builtin_content: String = row.get(5)?;
+    let builtin_sha256: String = row.get(6)?;
+    let builtin_updated_at_ms: i64 = row.get(7)?;
+
+    let override_content: Option<String> = row.get(8)?;
+    let override_sha256: Option<String> = row.get(9)?;
+    let base_builtin_sha256: Option<String> = row.get(10)?;
+    let override_source_raw: Option<String> = row.get(11)?;
+    let override_note: Option<String> = row.get(12)?;
+    let override_updated_at_ms: Option<i64> = row.get(13)?;
+
+    let parsed = (|| -> Result<EffectiveAssetDetail, RtkkError> {
+        let kind = AssetKind::parse_db(&kind_raw)
+            .ok_or_else(|| RtkkError::Storage(format!("invalid asset kind: {kind_raw}")))?;
+        let format = AssetFormat::parse_db(&format_raw)
+            .ok_or_else(|| RtkkError::Storage(format!("invalid asset format: {format_raw}")))?;
+        let override_source = override_source_raw
+            .as_deref()
+            .map(|raw| {
+                AssetOverrideSource::parse_db(raw).ok_or_else(|| {
+                    RtkkError::Storage(format!("invalid asset override source: {raw}"))
+                })
+            })
+            .transpose()?;
+
+        let is_overridden = override_content.is_some();
+        let base_drifted = base_builtin_sha256
+            .as_deref()
+            .is_some_and(|base| base != builtin_sha256);
+        let effective_content = override_content.unwrap_or_else(|| builtin_content.clone());
+        let effective_sha256 = override_sha256.unwrap_or_else(|| builtin_sha256.clone());
+        let updated_at_ms = override_updated_at_ms.unwrap_or(builtin_updated_at_ms);
+
+        Ok(EffectiveAssetDetail {
+            asset_path,
+            kind,
+            logical_name,
+            format,
+            builtin_version,
+            builtin_content,
+            builtin_sha256,
+            effective_content,
+            effective_sha256,
+            is_overridden,
+            base_drifted,
+            base_builtin_sha256,
+            override_source,
+            override_note,
+            updated_at_ms,
+        })
+    })();
+    Ok(parsed)
 }
 
 fn map_revision_row(

@@ -1,4 +1,4 @@
-# A7 · 需求与能力追踪矩阵（`C01` ～ `C45`）
+# A7 · 需求与能力追踪矩阵（`C01` ～ `C50`）
 
 本文档建立 `rtkk` 从核心能力编号到源码模块、单元/集成测试及 `scripts/gate/stepNN.sh` 端到端断言的精确映射。[scripts/check_traceability.py](../../scripts/check_traceability.py) 在 G1 门禁阶段自动解析本表所有形如 ``stepNN `"assertion-name"` `` 的标记，并校验对应 `scripts/gate/stepNN.sh` 中存在同名 `run_assertion "assertion-name"` 调用。
 
@@ -36,7 +36,7 @@
 | `C19` | G 服务底座 | 双层作用域互斥锁（`409 CONFLICT_ACTIVE_JOB`）与 SQLite SSE 历史回放+实时尾随 | 已交付（Step 02） | `src/daemon/jobs.rs`、`src/daemon/sse.rs` | step02 `"mutating-job-mutex"`、step02 `"sse-replay-complete"` |
 | `C20` | H Park UI | Park UI Light/Dark 双色对比度、在线 Theme Editor 与纯离线单二进制内嵌 SPA（Gzip + ETag `304`） | 已交付（Step 03） | `build.rs`、`src/daemon/embed.rs`、`web/` | step03 `"spa-embedded-index"`、step03 `"spa-gzip-etag"` |
 | `C21` | C 安全与配置 | 集群配置 API 敏感字段 `********` 脱敏与 12 位指纹标识、未改密文无损保留与加密入库 | 已交付（Step 04） | `src/daemon/mask.rs`、`src/daemon/routes/clusters.rs` | step04 `"inventory-secret-masked"`、step04 `"inventory-preserve-unmodified-secret"` |
-| `C22` | E 集群交付 | 公网域名 DNS 劫持免证书开关（`public_registries_insecure`）双栈 `hosts.toml` 渲染 | 已交付（Step 04） | `configs/deploy.yaml`、`configs/inventory.yaml` | step04 `"public-registries-hijack-hosts-toml"` |
+| `C22` | E 集群交付 | 公网域名 DNS 劫持免证书开关（`public_registries_insecure`）双栈 `hosts.toml` 渲染 | 已交付（Step 04） | `configs/deploy.yaml`、`src/playbook/etcd.rs` | step04 `"public-registries-hijack-hosts-toml"` |
 | `C23` | H 工作台 | 指定集群节点 8 份内置 `.gtmpl`、`specs/images.yaml` 与已启用自定义清单实时预览与语法核验 | 已交付（Step 04） | `src/daemon/routes/templates.rs`、`web/src/components/cluster/TemplatePreviewDrawer.tsx` | step04 `"template-preview-render-ok"` |
 | `C24` | D 离线与私库 | 全局共享 `<data_dir>/downloads/` 状态盘点并与集群 `specs/images.yaml` 精确对齐 | 已交付（Step 05） | `src/daemon/routes/artifacts.rs`、`web/src/pages/ArtifactsPage.tsx` | step05 `"artifacts-status-inventory-aligned"` |
 | `C25` | D 离线与私库 | 集群级私库连通性探测与进程内 OCI 拉取、建项与批量推送闭环 | 已交付（Step 05） | `src/daemon/routes/artifacts.rs`、`src/registry/` | step05 `"daemon-registry-ping-and-sync"` |
@@ -81,3 +81,15 @@
 | `C43` | G/C 契约、无盘桥接与状态收敛 | `k8s_cluster` 自动合成、`./pki/*` 无盘受控桥接与非 X.509 行过滤、`cleanup` 5 参数强类型白名单与标签约束、`force_reinstall` 组合校验、全量持锁状态复位（精确保留 `custom/*` 证书）与定时巡检防回写 | 已交付（Phase 4） | `src/inventory/resolver.rs`、`src/tasks/{fetch,copy,mod}.rs`、`src/db/{mod,writer}.rs`、`src/daemon/routes/{operations,pki}.rs` | step06 `"cleanup-extra-vars-guard-and-state-reset"`；`test/inventory_tests.rs`、`test/diskless_engine_tests.rs`、`test/db_store_tests.rs`、`test/daemon_core_tests.rs` |
 | `C44` | E 节点零残留编排 | 角色隔离两段式六阶段 `cleanup.yaml`（`rtkk`/`universal` 双档案、`argv[0]` 精确进程查杀、`/proc/mounts` 编码态排序逆序卸载、Linux 6.12 零 `bpftool` 强依赖 Cilium eBPF 释放、保 SSH/Docker 防火墙原子剥离、`safe_rm_dir`、`b64enc` 变量注入、`CLEAN` 失败门控与 `systemd-run` 延迟重启）及 `deploy.yaml`、`cni-cilium`、`renew-certs.yaml`、`harden.yaml`、`scale-remove.yaml` 收敛 | 已交付（Phase 4） | `configs/{cleanup,deploy,scale-remove,renew-certs,harden}.yaml`、`configs/roles/cni-cilium/tasks/main.yaml` | `test/harden_and_scale_tests.rs`、`test/configs_render_tests.rs` |
 | `C45` | H Park UI 深度清理工作台 | `ClusterDeployTab.tsx` 独立 `清理集群` 配置弹窗（`inventory.vars` 目录联动、`标准模式`/`通用模式`、4 项高危开关与五类托管备份提示、`下载归档`、`CLEANUP` 口令门禁、窄视口路径断行）及离线 E2E 验证 | 已交付（Phase 4） | `web/src/components/cluster/ClusterDeployTab.tsx`、`web/src/lib/api/operations.ts` | step07 `"playwright-parkui-offline-e2e"` |
+
+---
+
+## 6. Phase 5 · SQLite-first 集群配置中心、全局源、编排覆写与 `v2` 缓存隔离（`C46` ～ `C50`）
+
+| 编号 | 领域 | 能力规格描述 | 状态 / 步骤 | 核心实现模块 | 绑定门禁脚本断言 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `C46` | D 空库制品盘点 | 彻底移除静态 `configs/inventory.yaml` 骨架；空库 `/api/v1/artifacts/status` 返回 `scope="empty"` 全零清单，缺版本集群返回 `scope="cluster_unconfigured"`，集群补齐 14 项版本后按 `cluster_id` 精确盘点与上传 | 已交付（Phase 5） | `src/daemon/routes/{artifacts,health}.rs`、`src/db/assets.rs` | step05 `"empty-artifacts-scope"` |
+| `C47` | G/H 推荐版本预设与复制 | 集群配置作为 14 项组件版本单一事实源，支持创建集群时一键填充推荐版本或从已有集群复制版本、集群配置台一键填充推荐版本，以及全局下载源覆写与官方默认回退 | 已交付（Phase 5） | `src/daemon/routes/{clusters,settings}.rs`、`src/inventory/loader.rs`、`web/src/pages/SettingsPage.tsx` | step04 `"cluster-version-preset-and-copy"` |
+| `C48` | D 版本化 `v2` 缓存 | 单一 `v2/<arch>/...` 路径契约（二进制/归档/离线 `.deb`/摘要优先镜像 `.tar`）、跨集群私库 `cache_ready` 共享就绪判据与确定性旧扁平目录兼容回读（`legacy_path: true`） | 已交付（Phase 5） | `src/db/artifact_paths.rs`、`src/registry/{legacy_write,tar,mod}.rs`、`src/daemon/routes/artifacts.rs` | step09 `"v2-versioned-artifact-upload"` |
+| `C49` | B/C 编排覆写与安全校验 | 官方编排资产 `asset_overrides` 覆写、单事务内存 `SnapshotAssetStore` 防撕裂、7-Playbook Overlay 全量编译 + `hosts.toml 0600` + `specs/images.yaml` 沙盒校验（禁 `tpl`/`include`/PEM）与一键恢复默认 | 已交付（Phase 5） | `src/playbook/validate.rs`、`src/daemon/routes/assets.rs`、`web/src/components/settings/OrchestrationAssetsTab.tsx` | step04 `"asset-override-validate-and-reset"` |
+| `C50` | G 数据库平滑升级 | 存量 `SQLite` 数据库（Schema `0001`/`0002`）无损升级至 Migration `0003`，自动将旧绑定版本栈内联至集群最新版本并保留全部集群配置、加密凭据与历史作业 | 已交付（Phase 5） | `src/db/schema.rs`、`src/db/assets.rs`、`test/db_store_tests.rs` | step09 `"v12-sqlite-migration-upgrade"` |

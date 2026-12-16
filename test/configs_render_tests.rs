@@ -1,5 +1,5 @@
 //! End-to-end validation and rendering tests for repository `configs/*.yaml` playbooks,
-//! `configs/inventory.yaml`, `configs/images.yaml`, and all six `configs/templates/*.gtmpl`
+//! `configs/images.yaml`, and all eight `configs/templates/*.gtmpl`
 //! manifests across 3-master `HA`, single-node control-plane, and dedicated external `etcd` topologies.
 
 use rtkk::inventory::{FlatInventory, Inventory, resolve_inventory};
@@ -1248,12 +1248,12 @@ fn ha_3master_10worker_su_cilium_l2_cert100y_and_public_mirrors_regression() -> 
         .as_ref()
         .and_then(|v| v.get("public_registries"))
         .and_then(Value::as_array)
-        .ok_or("missing vars.public_registries in configs/inventory.yaml")?;
+        .ok_or("missing vars.public_registries in test/fixtures/inventory-ha-sample.yaml")?;
     ensure(
         base_pub_regs
             .iter()
             .any(|v| v.as_str() == Some("index.docker.io")),
-        "configs/inventory.yaml public_registries must include index.docker.io",
+        "test fixture public_registries must include index.docker.io",
     )?;
 
     let inv: Inventory = serde_yml::from_str(HA_3M_10W_INVENTORY).map_err(|e| e.to_string())?;
@@ -1547,51 +1547,31 @@ fn public_registry_mirrors_override_path_enabled_and_disabled_modes() -> Result<
 }
 
 #[test]
-fn production_inventory_is_clean_slate_without_test_hosts_or_secrets() -> Result<(), String> {
-    let raw = read_config_file("inventory.yaml")?;
-    let doc: Value = serde_yml::from_str(&raw).map_err(|e| e.to_string())?;
-    let inv: Inventory = serde_yml::from_str(&raw).map_err(|e| e.to_string())?;
-    let flat = resolve_inventory(&inv)?;
-
+fn production_repo_has_no_static_inventory_and_recommended_stack_is_complete() -> Result<(), String>
+{
     ensure(
-        flat.groups.get("all").is_some_and(Vec::is_empty)
-            && flat
-                .groups
-                .get("kube_control_plane")
-                .is_some_and(Vec::is_empty)
-            && flat.groups.get("kube_node").is_some_and(Vec::is_empty)
-            && flat.groups.get("etcd").is_some_and(Vec::is_empty),
-        "production configs/inventory.yaml must have zero pre-seeded hosts",
+        !configs_dir().join("inventory.yaml").exists(),
+        "production repository must not ship static configs/inventory.yaml",
     )?;
-    let vars = doc
-        .get("vars")
-        .and_then(Value::as_object)
-        .ok_or("missing vars in configs/inventory.yaml")?;
-    for key in [
-        "ansible_ssh_pass",
-        "control_plane_endpoint",
-        "vip_interface",
-        "dns_upstream",
-    ] {
-        ensure(
-            vars.get(key).and_then(Value::as_str) == Some(""),
-            &format!("production configs/inventory.yaml vars.{key} must be empty string"),
-        )?;
-    }
-    let reg = vars
-        .get("registry")
-        .and_then(Value::as_object)
-        .ok_or("missing vars.registry")?;
-    for key in ["url", "host", "username", "password", "auth_basic"] {
-        ensure(
-            reg.get(key).and_then(Value::as_str) == Some(""),
-            &format!("production configs/inventory.yaml vars.registry.{key} must be empty string"),
-        )?;
-    }
     ensure(
-        !raw.contains("c23-p61") && !raw.contains("10.0.0.10") && !raw.contains("change-me"),
-        "production configs/inventory.yaml must not contain lab hosts, IPs, or placeholder secrets",
-    )
+        rtkk::db::assets::BUILTIN_ASSETS.len() == 32,
+        "compiled-in orchestration catalog must contain exactly 32 assets",
+    )?;
+    let rec = rtkk::db::recommended_stacks::recommended_stack_versions();
+    let rec_val = serde_json::to_value(&rec).map_err(|e| e.to_string())?;
+    let rec_obj = rec_val
+        .as_object()
+        .ok_or("recommended stack versions must serialize to JSON object")?;
+    for key in rtkk::db::models::REQUIRED_VERSION_KEYS {
+        ensure(
+            rec_obj
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty()),
+            &format!("recommended stack missing version key '{key}'"),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -1673,26 +1653,73 @@ fn phase2_preflight_ntp_and_sysctl_render_and_conditions() -> Result<(), String>
         "NTP check script must enforce bounded 5x3s loop when require_time_sync=true",
     )?;
 
-    for sysctl_name in [
+    verify_play1_baseline_sysctl_and_bg(tasks, &base_ctx)
+}
+
+fn verify_play1_baseline_sysctl_and_bg(
+    tasks: &[rtkk::tasks::Task],
+    base_ctx: &Value,
+) -> Result<(), String> {
+    let sysctl_task = tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Archive conflicting sysctl"))
+        })
+        .ok_or("missing debian13-baseline sysctl task in Play 1")?;
+    let sysctl_sh = sysctl_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing shell on sysctl baseline task")?;
+    let sysctl_vars = merge_task_role_defaults(base_ctx, sysctl_task);
+    let rendered_sysctl = render_template_string(sysctl_sh, &json_to_gtmpl(&sysctl_vars))?;
+    check_posix_sh_syntax("baseline-sysctl", &rendered_sysctl)?;
+    for needle in [
+        "/etc/sysctl.conf",
+        "/etc/sysctl.d/99-zz-rtkk-k8s.conf",
+        "*cilium*) continue",
+        "rp_filter",
+        "disable_ipv6='true'",
+        "net.ipv6.conf.all.disable_ipv6 = 1",
         "vm.swappiness",
         "vm.dirty_background_bytes",
         "vm.dirty_bytes",
         "net.core.somaxconn",
         "net.netfilter.nf_conntrack_max",
     ] {
-        let found = tasks.iter().any(|t| {
-            t.sysctl
-                .as_ref()
-                .and_then(|s| s.get("name"))
-                .and_then(Value::as_str)
-                == Some(sysctl_name)
-        });
         ensure(
-            found,
-            &format!("Play 1 must configure sysctl {sysctl_name}"),
+            rendered_sysctl.contains(needle),
+            &format!("Play 1 baseline sysctl script missing '{needle}'"),
         )?;
     }
-    Ok(())
+    let mut ipv6_escape = sysctl_vars;
+    if let Some(obj) = ipv6_escape.as_object_mut() {
+        obj.insert("sysctl_disable_ipv6".to_string(), json!(false));
+    }
+    let rendered_v6_escape = render_template_string(sysctl_sh, &json_to_gtmpl(&ipv6_escape))?;
+    ensure(
+        rendered_v6_escape.contains("disable_ipv6='false'"),
+        "sysctl_disable_ipv6=false must render disable_ipv6='false'",
+    )?;
+    let bg_task = tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("disruptive background services"))
+        })
+        .ok_or("missing disruptive background services task in Play 1")?;
+    let bg_sh = bg_task
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("missing shell on disruptive background services task")?;
+    ensure(
+        bg_sh.contains("clamav-freshclam.service") && bg_sh.contains("disabled-units.list"),
+        "background services task must record clamav-freshclam ledger",
+    )
 }
 
 fn verify_phase2_kubevip_and_etcd(cp_ctx: &Value) -> Result<(), String> {
@@ -2292,8 +2319,8 @@ fn assert_cleanup_yaml_structure_invariants(
     cleanup_pb: &rtkk::playbook::Playbook,
 ) -> Result<(), String> {
     ensure(
-        cleanup_pb.0.len() == 2,
-        &format!("cleanup.yaml must have 2 plays, got {}", cleanup_pb.0.len()),
+        cleanup_pb.0.len() == 6,
+        &format!("cleanup.yaml must have 6 plays, got {}", cleanup_pb.0.len()),
     )?;
     for play in &cleanup_pb.0 {
         let Some(ref tasks) = play.tasks else {
@@ -2325,51 +2352,43 @@ fn assert_cleanup_yaml_structure_invariants(
         }
     }
 
-    let play1_tasks = cleanup_pb
+    let play1b = cleanup_pb.0.get(1).ok_or("cleanup.yaml missing Play 1b")?;
+    ensure(
+        play1b
+            .name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Play 1b - Restore Pre-K8s Host Baseline")),
+        "cleanup.yaml play#1 must be Play 1b restore play",
+    )?;
+    let play1c_tasks = cleanup_pb
         .0
-        .first()
+        .get(2)
         .and_then(|p| p.tasks.as_ref())
-        .ok_or("cleanup.yaml Play 1 missing tasks")?;
-    let play1_stage5 = play1_tasks
+        .ok_or("cleanup.yaml Play 1c missing tasks")?;
+    let play1_stage5 = play1c_tasks
         .iter()
         .find(|t| {
             t.tags
                 .as_ref()
                 .is_some_and(|ts| ts.iter().any(|x| x == "stage5"))
         })
-        .ok_or("cleanup.yaml Play 1 missing stage5 task")?;
+        .ok_or("cleanup.yaml Play 1c missing stage5 task")?;
     ensure(
         play1_stage5.failed_when.is_some(),
-        "cleanup.yaml Play 1 Stage 5 must declare failed_when",
+        "cleanup.yaml Play 1c Stage 5 must declare failed_when",
+    )?;
+    let stage5_sh = play1_stage5
+        .shell
+        .as_ref()
+        .and_then(Value::as_str)
+        .ok_or("Play 1c Stage 5 missing shell")?;
+    ensure(
+        stage5_sh.contains("/etc/sysctl.d/99-zz-rtkk-k8s.conf")
+            && stage5_sh.contains("/var/backups/rtkk/pre-k8s"),
+        "cleanup.yaml Play 1c Stage 5 must verify baseline sysctl and backup dir cleared",
     )?;
 
-    let play2 = cleanup_pb.0.get(1).ok_or("cleanup.yaml missing Play 2")?;
-    let play2_tasks = play2
-        .tasks
-        .as_ref()
-        .ok_or("cleanup.yaml Play 2 missing tasks")?;
-    let outer_block = play2_tasks
-        .first()
-        .ok_or("cleanup.yaml Play 2 missing outer block")?;
-    ensure(
-        play2_tasks.len() == 1 && outer_block.block.is_some() && outer_block.tags.is_none(),
-        "cleanup.yaml Play 2 must have a single untagged outer block task",
-    )?;
-    let play2_stage5 = outer_block
-        .block
-        .as_ref()
-        .and_then(|b| {
-            b.iter().find(|t| {
-                t.tags
-                    .as_ref()
-                    .is_some_and(|ts| ts.iter().any(|x| x == "stage5"))
-            })
-        })
-        .ok_or("cleanup.yaml Play 2 missing stage5 task")?;
-    ensure(
-        play2_stage5.failed_when.is_some(),
-        "cleanup.yaml Play 2 Stage 5 must declare failed_when",
-    )?;
+    assert_cleanup_etcd_plays_invariants(cleanup_pb)?;
 
     let outline =
         rtkk::playbook::extract_playbook_outline("cleanup", &configs_dir().join("cleanup.yaml"))?;
@@ -2387,6 +2406,60 @@ fn assert_cleanup_yaml_structure_invariants(
         )?;
     }
     Ok(())
+}
+
+fn assert_cleanup_etcd_plays_invariants(
+    cleanup_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    let etcd_clean_play = cleanup_pb.0.get(3).ok_or("cleanup.yaml missing Play 2")?;
+    let etcd_clean_tasks = etcd_clean_play
+        .tasks
+        .as_ref()
+        .ok_or("cleanup.yaml Play 2 missing tasks")?;
+    let outer_block = etcd_clean_tasks
+        .first()
+        .ok_or("cleanup.yaml Play 2 missing outer block")?;
+    ensure(
+        etcd_clean_tasks.len() == 1 && outer_block.block.is_some() && outer_block.tags.is_none(),
+        "cleanup.yaml Play 2 must have a single untagged outer block task",
+    )?;
+
+    let etcd_restore_play = cleanup_pb.0.get(4).ok_or("cleanup.yaml missing Play 2b")?;
+    ensure(
+        etcd_restore_play
+            .name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Play 2b - Restore Pre-K8s Host Baseline")),
+        "cleanup.yaml play#4 must be Play 2b restore play",
+    )?;
+
+    let etcd_verify_play = cleanup_pb.0.get(5).ok_or("cleanup.yaml missing Play 2c")?;
+    let etcd_verify_tasks = etcd_verify_play
+        .tasks
+        .as_ref()
+        .ok_or("cleanup.yaml Play 2c missing tasks")?;
+    let verify_block = etcd_verify_tasks
+        .first()
+        .ok_or("cleanup.yaml Play 2c missing outer block")?;
+    ensure(
+        etcd_verify_tasks.len() == 1 && verify_block.block.is_some() && verify_block.tags.is_none(),
+        "cleanup.yaml Play 2c must have a single untagged outer block task",
+    )?;
+    let etcd_stage5 = verify_block
+        .block
+        .as_ref()
+        .and_then(|b| {
+            b.iter().find(|t| {
+                t.tags
+                    .as_ref()
+                    .is_some_and(|ts| ts.iter().any(|x| x == "stage5"))
+            })
+        })
+        .ok_or("cleanup.yaml Play 2c missing stage5 task")?;
+    ensure(
+        etcd_stage5.failed_when.is_some(),
+        "cleanup.yaml Play 2c Stage 5 must declare failed_when",
+    )
 }
 
 fn assert_raw_playbook_safety_invariants() -> Result<(), String> {
@@ -2532,13 +2605,13 @@ fn phase4_cleanup_and_converged_playbooks_pass_posix_sh_and_static_invariants() 
         assert_rendered_shells_valid(
             &format!("scale-remove-{ctx_name}"),
             &scale_remove_pb,
-            Some(&[1]),
+            None,
             ctx,
         )?;
         assert_rendered_shells_valid(
             &format!("harden-vip-{ctx_name}"),
             &harden_pb,
-            Some(&[1]),
+            Some(&[1, 2, 11]),
             ctx,
         )?;
         assert_rendered_shells_valid(&format!("renew-vip-{ctx_name}"), &renew_pb, Some(&[1]), ctx)?;
@@ -2546,5 +2619,235 @@ fn phase4_cleanup_and_converged_playbooks_pass_posix_sh_and_static_invariants() 
 
     assert_cleanup_yaml_structure_invariants(&cleanup_pb)?;
     assert_raw_playbook_safety_invariants()?;
+    Ok(())
+}
+
+#[test]
+fn deploy_creates_kubelet_dropin_dir_before_kubeadm_init_and_join() -> Result<(), String> {
+    let deploy_pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let play4 = deploy_pb
+        .0
+        .iter()
+        .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 4")))
+        .ok_or("missing Play 4 in deploy.yaml")?;
+    let p4_tasks = play4.tasks.as_ref().ok_or("Play 4 has no tasks")?;
+    let p4_mkdir_idx = p4_tasks
+        .iter()
+        .position(|t| {
+            t.command
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("/etc/kubernetes/kubelet.conf.d"))
+        })
+        .ok_or("Play 4 must create /etc/kubernetes/kubelet.conf.d")?;
+    let p4_init_idx = p4_tasks
+        .iter()
+        .position(|t| {
+            t.shell
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("kubeadm init"))
+        })
+        .ok_or("Play 4 must run kubeadm init")?;
+    ensure(
+        p4_mkdir_idx < p4_init_idx,
+        "Play 4 must create /etc/kubernetes/kubelet.conf.d before kubeadm init",
+    )?;
+
+    let play5 = deploy_pb
+        .0
+        .iter()
+        .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 5 -")))
+        .ok_or("missing Play 5 in deploy.yaml")?;
+    let p5_tasks = play5.tasks.as_ref().ok_or("Play 5 has no tasks")?;
+    let p5_mkdir_idx = p5_tasks
+        .iter()
+        .position(|t| {
+            t.command
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("/etc/kubernetes/kubelet.conf.d"))
+        })
+        .ok_or("Play 5 must create /etc/kubernetes/kubelet.conf.d")?;
+    let p5_join_idx = p5_tasks
+        .iter()
+        .position(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Join worker node to cluster"))
+        })
+        .ok_or("Play 5 must join worker node")?;
+    ensure(
+        p5_mkdir_idx < p5_join_idx,
+        "Play 5 must create /etc/kubernetes/kubelet.conf.d before kubeadm join",
+    )
+}
+
+#[test]
+fn debian13_baseline_and_restore_ssot_invariants_across_all_playbooks() -> Result<(), String> {
+    let deploy_pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let scale_add_pb = compile_playbook(&configs_dir().join("scale-add.yaml"))?;
+    let harden_pb = compile_playbook(&configs_dir().join("harden.yaml"))?;
+    let cleanup_pb = compile_playbook(&configs_dir().join("cleanup.yaml"))?;
+    let scale_remove_pb = compile_playbook(&configs_dir().join("scale-remove.yaml"))?;
+
+    // 1. deploy.yaml, scale-add.yaml, harden.yaml all expand debian13-baseline
+    for (label, pb) in [
+        ("deploy.yaml", &deploy_pb),
+        ("scale-add.yaml", &scale_add_pb),
+        ("harden.yaml", &harden_pb),
+    ] {
+        let mut shells = Vec::new();
+        for p in &pb.0 {
+            if let Some(ref tasks) = p.tasks {
+                collect_shell_tasks_recursive(tasks, &mut shells);
+            }
+        }
+        let combined: String = shells
+            .iter()
+            .map(|(_, s)| *s)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "/etc/sysctl.conf",
+            "rp_filter",
+            "net.ipv6.conf.all.disable_ipv6 = 1",
+            "clamav-freshclam.service",
+            "disabled-units.list",
+        ] {
+            ensure(
+                combined.contains(needle),
+                &format!("{label} must expand debian13-baseline containing '{needle}'"),
+            )?;
+        }
+    }
+
+    // 2. deploy.yaml Play 0 & Play 0b must never delete /var/backups/rtkk/pre-k8s
+    for idx in [0usize, 1usize] {
+        if let Some(play) = deploy_pb.0.get(idx)
+            && let Some(ref tasks) = play.tasks
+        {
+            let mut shells = Vec::new();
+            collect_shell_tasks_recursive(tasks, &mut shells);
+            for (tname, sh) in shells {
+                ensure(
+                    !sh.contains("/var/backups/rtkk/pre-k8s"),
+                    &format!(
+                        "deploy.yaml play#{idx} task '{tname}' must not touch /var/backups/rtkk/pre-k8s"
+                    ),
+                )?;
+            }
+        }
+    }
+
+    verify_restore_and_harden_tag_invariants(&cleanup_pb, &scale_remove_pb, &harden_pb)
+}
+
+fn verify_restore_and_harden_tag_invariants(
+    cleanup_pb: &rtkk::playbook::Playbook,
+    scale_remove_pb: &rtkk::playbook::Playbook,
+    harden_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    // 3. cleanup.yaml places debian13-baseline-restore between Stage 4 and Stage 5 for both k8s_cluster and etcd
+    for (idx, label) in [(1usize, "Play 1b"), (4usize, "Play 2b")] {
+        let mut shells = Vec::new();
+        if let Some(tasks) = cleanup_pb.0.get(idx).and_then(|p| p.tasks.as_ref()) {
+            collect_shell_tasks_recursive(tasks, &mut shells);
+        }
+        ensure(
+            shells
+                .iter()
+                .any(|(_, s)| s.contains("sysctl.conf.bak") && s.contains("disabled-units.list")),
+            &format!("cleanup.yaml {label} must expand debian13-baseline-restore"),
+        )?;
+    }
+
+    // 4. scale-remove.yaml places debian13-baseline-restore in Stage 2b between Stage 2 and Stage 3
+    ensure(
+        scale_remove_pb.0.len() == 4,
+        &format!(
+            "scale-remove.yaml must have 4 plays, got {}",
+            scale_remove_pb.0.len()
+        ),
+    )?;
+    let sr_stage2b = scale_remove_pb
+        .0
+        .get(2)
+        .ok_or("scale-remove.yaml missing Stage 2b")?;
+    ensure(
+        sr_stage2b
+            .name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Scale-Remove Stage 2b -")),
+        "scale-remove.yaml play#2 must be Scale-Remove Stage 2b",
+    )?;
+    let mut sr2b_shells = Vec::new();
+    if let Some(ref tasks) = sr_stage2b.tasks {
+        collect_shell_tasks_recursive(tasks, &mut sr2b_shells);
+    }
+    ensure(
+        sr2b_shells
+            .iter()
+            .any(|(_, s)| s.contains("sysctl.conf.bak") && s.contains("disabled-units.list")),
+        "scale-remove.yaml Stage 2b must expand debian13-baseline-restore",
+    )?;
+
+    // 5. harden.yaml Stage 1a preserves task-level tag isolation (NTP tasks don't carry baseline tag)
+    let harden_stage1a = harden_pb
+        .0
+        .iter()
+        .find(|p| {
+            p.name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Stage 1a -"))
+        })
+        .ok_or("missing Stage 1a in harden.yaml")?;
+    let s1a_tasks = harden_stage1a
+        .tasks
+        .as_ref()
+        .ok_or("harden Stage 1a missing tasks")?;
+    let ntp_task = s1a_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("NTP time servers"))
+        })
+        .ok_or("harden Stage 1a missing NTP task")?;
+    ensure(
+        ntp_task
+            .tags
+            .as_ref()
+            .is_some_and(|ts| ts.iter().any(|x| x == "ntp") && !ts.iter().any(|x| x == "baseline")),
+        "harden Stage 1a NTP task must preserve 'ntp' tag without role-level 'baseline' override",
+    )
+}
+
+#[test]
+fn kubectl_node_operations_resolve_real_node_name_by_internal_ip() -> Result<(), String> {
+    for rel in [
+        "deploy.yaml",
+        "harden.yaml",
+        "scale-add.yaml",
+        "scale-remove.yaml",
+    ] {
+        let raw = read_config_file(rel)?;
+        ensure(
+            raw.contains("InternalIP"),
+            &format!("{rel} must resolve K8s node names via InternalIP"),
+        )?;
+        for bare in [
+            "cordon {{ .inventory_hostname }}",
+            "uncordon {{ .inventory_hostname }}",
+            "drain {{ .item }}",
+            "delete node {{ .item }}",
+            "get node {{ .inventory_hostname }}",
+        ] {
+            ensure(
+                !raw.contains(bare),
+                &format!("{rel} still contains bare inventory-alias node command '{bare}'"),
+            )?;
+        }
+    }
     Ok(())
 }

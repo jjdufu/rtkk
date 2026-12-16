@@ -1,104 +1,124 @@
 - name: Download Kubernetes Offline Artifacts
   hosts: localhost
+  become: false
   tasks:
     - name: Create local download directories
-      command: "mkdir -p ./downloads/bin ./downloads/tar ./downloads/images"
+      shell: |
+        set -eu
+        dl_root='{{ default "./downloads" .downloads_dir }}'
+        images_dir='{{ default (default "./downloads/images" .image_sync.output_dir) (index . "artifact_paths" "images_dir" "path") }}'
+        mkdir -p "$dl_root" "$images_dir"
       tags: ["download"]
     - name: Download kubeadm binary
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .kube_version) -}}{{ trimSuffix "/" (default "https://dl.k8s.io/release" .download_k8s_base_url) }}/v{{ $ver }}/bin/linux/{{ default "amd64" .download_arch }}/kubeadm'
-        dest: "./downloads/bin/kubeadm"
+        dest: '{{ default "./downloads/bin/kubeadm" (index . "artifact_paths" "kubeadm" "path") }}'
         mode: "0755"
       tags: ["download", "binaries"]
     - name: Download kubelet binary
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .kube_version) -}}{{ trimSuffix "/" (default "https://dl.k8s.io/release" .download_k8s_base_url) }}/v{{ $ver }}/bin/linux/{{ default "amd64" .download_arch }}/kubelet'
-        dest: "./downloads/bin/kubelet"
+        dest: '{{ default "./downloads/bin/kubelet" (index . "artifact_paths" "kubelet" "path") }}'
         mode: "0755"
       tags: ["download", "binaries"]
     - name: Download kubectl binary
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .kube_version) -}}{{ trimSuffix "/" (default "https://dl.k8s.io/release" .download_k8s_base_url) }}/v{{ $ver }}/bin/linux/{{ default "amd64" .download_arch }}/kubectl'
-        dest: "./downloads/bin/kubectl"
+        dest: '{{ default "./downloads/bin/kubectl" (index . "artifact_paths" "kubectl" "path") }}'
         mode: "0755"
       tags: ["download", "binaries"]
     - name: Download containerd archive
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .containerd_version) -}}{{ trimSuffix "/" (default "https://github.com" .download_github_base_url) }}/containerd/containerd/releases/download/v{{ $ver }}/containerd-{{ $ver }}-linux-{{ default "amd64" .download_arch }}.tar.gz'
-        dest: "./downloads/tar/containerd.tar.gz"
+        dest: '{{ default "./downloads/tar/containerd.tar.gz" (index . "artifact_paths" "containerd" "path") }}'
         mode: "0644"
       tags: ["download", "archives"]
     - name: Download runc binary
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .runc_version) -}}{{ trimSuffix "/" (default "https://github.com" .download_github_base_url) }}/opencontainers/runc/releases/download/v{{ $ver }}/runc.{{ default "amd64" .download_arch }}'
-        dest: "./downloads/bin/runc"
+        dest: '{{ default "./downloads/bin/runc" (index . "artifact_paths" "runc" "path") }}'
         mode: "0755"
       tags: ["download", "binaries"]
     - name: Download etcd archive
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .etcd_version) -}}{{ trimSuffix "/" (default "https://github.com" .download_github_base_url) }}/etcd-io/etcd/releases/download/v{{ $ver }}/etcd-v{{ $ver }}-linux-{{ default "amd64" .download_arch }}.tar.gz'
-        dest: "./downloads/tar/etcd.tar.gz"
+        dest: '{{ default "./downloads/tar/etcd.tar.gz" (index . "artifact_paths" "etcd" "path") }}'
         mode: "0644"
       tags: ["download", "archives"]
     - name: Download CNI plugins archive
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .cni_version) -}}{{ trimSuffix "/" (default "https://github.com" .download_github_base_url) }}/containernetworking/plugins/releases/download/v{{ $ver }}/cni-plugins-linux-{{ default "amd64" .download_arch }}-v{{ $ver }}.tgz'
-        dest: "./downloads/tar/cni-plugins.tgz"
+        dest: '{{ default "./downloads/tar/cni-plugins.tgz" (index . "artifact_paths" "cni_plugins" "path") }}'
         mode: "0644"
       tags: ["download", "archives"]
     - name: Download Helm archive
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .helm_version) -}}{{ trimSuffix "/" (default "https://get.helm.sh" .download_helm_base_url) }}/helm-v{{ $ver }}-linux-{{ default "amd64" .download_arch }}.tar.gz'
-        dest: "./downloads/tar/helm.tar.gz"
+        dest: '{{ default "./downloads/tar/helm.tar.gz" (index . "artifact_paths" "helm_archive" "path") }}'
         mode: "0644"
       tags: ["download", "archives"]
     - name: Extract Helm binary atomically
       shell: |
+        set -eu
         arch='{{ default "amd64" .download_arch }}'
-        staging="./downloads/bin/.staging-helm-$$"
-        rm -rf "$staging" && mkdir -p "$staging"
-        tar -zxf ./downloads/tar/helm.tar.gz --strip-components=1 -C "$staging" "linux-${arch}/helm"
+        dl_root='{{ default "./downloads" .downloads_dir }}'
+        helm_arc='{{ default "./downloads/tar/helm.tar.gz" (index . "artifact_paths" "helm_archive" "path") }}'
+        helm_bin='{{ default "./downloads/bin/helm" (index . "artifact_paths" "helm" "path") }}'
+        staging="${dl_root}/.staging-helm-$$"
+        rm -rf "$staging" && mkdir -p "$staging" "$(dirname "$helm_bin")"
+        tar -zxf "$helm_arc" --strip-components=1 -C "$staging" "linux-${arch}/helm"
         if [ ! -s "$staging/helm" ]; then
           rm -rf "$staging"
           echo "extracted helm binary is empty" >&2
           exit 1
         fi
         chmod 0755 "$staging/helm"
-        mv -f "$staging/helm" ./downloads/bin/helm
+        mv -f "$staging/helm" "$helm_bin"
         rm -rf "$staging"
-        chmod 0755 ./downloads/bin/kubeadm ./downloads/bin/kubelet ./downloads/bin/kubectl ./downloads/bin/runc ./downloads/bin/helm
       tags: ["download", "binaries"]
     - name: Download Cilium Helm chart archive
       http_get_file:
         url: '{{- $ver := trimPrefix "v" (trimPrefix "V" .cilium_version) -}}{{ trimSuffix "/" (default "https://helm.cilium.io" .download_cilium_helm_base_url) }}/cilium-{{ $ver }}.tgz'
-        dest: "./downloads/tar/cilium-chart.tgz"
+        dest: '{{ default "./downloads/tar/cilium-chart.tgz" (index . "artifact_paths" "cilium_chart" "path") }}'
         mode: "0644"
       when: 'eq (default "cilium" .cni_plugin) "cilium"'
       tags: ["download", "charts"]
     - name: Cache offline Debian 13 .deb dependency bundle when running on Debian 13
       shell: |
-        target_archive='{{ default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive }}'
+        set -eu
+        dl_root='{{ default "./downloads" .downloads_dir }}'
+        target_archive='{{ default (default "./downloads/tar/debian13-deps.tar.gz" (index . "artifact_paths" "debian_deps" "path")) .debian_deps_archive }}'
         if [ -s "$target_archive" ]; then
           printf 'skipped'
           exit 0
         fi
+        mkdir -p "$(dirname "$target_archive")"
         if [ -f /etc/os-release ] && . /etc/os-release && [ "${ID:-}" = "debian" ] && [ "${VERSION_ID:-}" = "13" ] && command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
-          staging="./downloads/.staging-debs-$$"
+          staging="${dl_root}/.staging-debs-$$"
+          trap 'rm -rf "$staging" "${target_archive}.tmp.$$"' EXIT
           rm -rf "$staging" && mkdir -p "$staging"
           apt_opts=""
-          if [ "$(id -u)" -ne 0 ] && [ ! -d /var/lib/apt/lists ]; then
-            apt_state="./downloads/.apt-state"
-            mkdir -p "$apt_state/lists/partial" "$apt_state/archives/partial"
-            apt_opts="-o Dir::State::lists=$apt_state/lists -o Dir::Cache::archives=$apt_state/archives"
+          apt_lists_dir="/var/lib/apt/lists"
+          if [ "$(id -u)" -ne 0 ]; then
+            apt_state="${dl_root}/.apt-state"
+            apt_lists_dir="$apt_state/lists"
+            mkdir -p "$apt_lists_dir/partial" "$apt_state/archives/partial"
+            apt_opts="-o Dir::State::lists=$apt_lists_dir -o Dir::Cache::archives=$apt_state/archives -o Dir::Cache::pkgcache=$apt_state/pkgcache.bin -o Dir::Cache::srcpkgcache=$apt_state/srcpkgcache.bin"
           fi
-          pkgs="$(apt-cache $apt_opts depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances conntrack iptables socat ethtool ipset ca-certificates kmod procps iproute2 {{- if .extra_apt_packages }}{{- range .extra_apt_packages }} '{{ . }}'{{- end }}{{- end }} 2>/dev/null | grep '^[a-z0-9]' | sort -u | tr '\n' ' ')"
+          if ! ls "$apt_lists_dir"/*_Packages* >/dev/null 2>&1; then
+            apt-get $apt_opts update -qq >/dev/null 2>&1 || true
+          fi
+          pkgs="$(apt-cache $apt_opts depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances conntrack iptables socat ethtool ipset ca-certificates kmod procps iproute2 {{- if .extra_apt_packages }}{{- range .extra_apt_packages }} '{{ . }}'{{- end }}{{- end }} 2>/dev/null | grep -E '^[a-z0-9][a-z0-9.+-]+$' | sort -u | tr '\n' ' ')"
           if [ -z "$pkgs" ]; then
-            rm -rf "$staging"
             printf 'skipped'
             exit 0
           fi
-          (cd "$staging" && apt-get $apt_opts download $pkgs) && tar -C "$staging" -czf "${target_archive}.tmp.$$" . && mv -f "${target_archive}.tmp.$$" "$target_archive" && rm -rf "$staging"
-          printf 'cached'
+          if (cd "$staging" && apt-get $apt_opts download $pkgs >/dev/null 2>&1) && ls "$staging"/*.deb >/dev/null 2>&1; then
+            tar -C "$staging" -czf "${target_archive}.tmp.$$" . && mv -f "${target_archive}.tmp.$$" "$target_archive"
+            printf 'cached'
+          else
+            printf 'skipped'
+          fi
         else
           printf 'skipped'
         fi
@@ -106,10 +126,10 @@
       tags: ["download", "debs"]
     - name: Pull public images to local tarballs
       pull_images:
-        output_dir: '{{ default "./downloads/images" .image_sync.output_dir }}'
+        output_dir: '{{ default (default "./downloads/images" .image_sync.output_dir) (index . "artifact_paths" "images_dir" "path") }}'
       tags: ["download", "images"]
     - name: Push image tars to private registry
       push_images:
-        output_dir: '{{ default "./downloads/images" .image_sync.output_dir }}'
+        output_dir: '{{ default (default "./downloads/images" .image_sync.output_dir) (index . "artifact_paths" "images_dir" "path") }}'
       when: 'and (ne .push_to_registry false) (ne .push_to_registry "false")'
       tags: ["push"]

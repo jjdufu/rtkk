@@ -9,7 +9,6 @@ OS=""
 ARCH=""
 OUTDIR="dist/release"
 BIN=""
-CONFIGS=""
 COMPOSE=""
 COMPOSE_EXPLICIT=0
 
@@ -21,7 +20,6 @@ while [[ $# -gt 0 ]]; do
     --arch) ARCH="$2"; shift 2 ;;
     --outdir) OUTDIR="$2"; shift 2 ;;
     --bin) BIN="$2"; shift 2 ;;
-    --configs) CONFIGS="$2"; shift 2 ;;
     --compose) COMPOSE="$2"; COMPOSE_EXPLICIT=1; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 1 ;;
   esac
@@ -29,16 +27,12 @@ done
 
 VERSION="${VERSION#v}"
 
-if [[ -z "$NAME" || -z "$VERSION" || -z "$OS" || -z "$ARCH" || -z "$BIN" || -z "$CONFIGS" ]]; then
+if [[ -z "$NAME" || -z "$VERSION" || -z "$OS" || -z "$ARCH" || -z "$BIN" ]]; then
   echo "missing required args" >&2
   exit 1
 fi
 if [[ ! -f "$BIN" ]]; then
   echo "binary not found: $BIN" >&2
-  exit 1
-fi
-if [[ ! -d "$CONFIGS" ]]; then
-  echo "configs dir not found: $CONFIGS" >&2
   exit 1
 fi
 if [[ "$COMPOSE_EXPLICIT" -eq 1 && ! -d "$COMPOSE" ]]; then
@@ -53,10 +47,9 @@ WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
 STAGE="${WORK_TMP}/bin"
-mkdir -p "${STAGE}/configs"
+mkdir -p "${STAGE}"
 cp "$BIN" "${STAGE}/${NAME}"
 chmod 0755 "${STAGE}/${NAME}"
-cp -a "${CONFIGS}/." "${STAGE}/configs/"
 
 mkdir -p "$OUTDIR"
 ARCHIVE="${OUTDIR}/${NAME}_${VERSION}_${OS}_${ARCH}.tar.gz"

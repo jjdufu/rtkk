@@ -8,6 +8,7 @@ import {
   Package,
   Plus,
   RefreshCw,
+  Search,
   Server,
   Trash2,
 } from "lucide-react";
@@ -105,12 +106,18 @@ function KpiCard({
 export function ClustersPage({ onNavigate }: ClustersPageProps) {
   const {
     clusters,
+    setActiveClusterId,
     refreshClusters,
     setCreateModalOpen,
     setImportModalOpen,
     setCloneTarget,
     setDeleteTarget,
   } = useActiveCluster();
+
+  const openCluster = (clusterId: string, tab: "overview" | "nodes" | "config" | "deploy" | "certs" = "overview") => {
+    setActiveClusterId(clusterId);
+    onNavigate(buildClusterPath(clusterId, tab));
+  };
 
   const [data, setData] = useState<SystemOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -149,7 +156,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
       render: (cluster) => (
         <button
           type="button"
-          onClick={() => onNavigate(buildClusterPath(cluster.id))}
+          onClick={() => openCluster(cluster.id)}
           className="text-left cursor-pointer group"
         >
           <div className="font-semibold text-xs group-hover:underline" style={{ color: "var(--xblue)" }}>
@@ -166,6 +173,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
     {
       key: "status",
       header: "状态",
+      widthClass: "whitespace-nowrap",
       render: (cluster) => (
         <span className={clusterStatusBadgeClass(cluster.status)}>
           {clusterStatusLabel(cluster.status)}
@@ -176,6 +184,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
       key: "score",
       header: "健康评分",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (cluster) => (
         <span className="font-mono-code text-xs">
           {cluster.health_score !== null ? `${cluster.health_score} 分` : "—"}
@@ -186,6 +195,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
       key: "revision",
       header: "配置状态",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (cluster) => (
         <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
           r{cluster.current_revision} · {cluster.configured ? "就绪" : "待配置"}
@@ -196,6 +206,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
       key: "updated",
       header: "最近更新",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (cluster) => (
         <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
           {formatTimestampMs(cluster.last_inspected_ms ?? cluster.updated_at_ms)}
@@ -206,12 +217,13 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
       key: "actions",
       header: "操作",
       align: "right",
+      widthClass: "whitespace-nowrap",
       render: (cluster) => (
         <div className="inline-flex items-center justify-end gap-1">
           <button
             type="button"
-            onClick={() => onNavigate(buildClusterPath(cluster.id))}
-            className="px-2 h-6 rounded-md text-xs font-medium cursor-pointer transition-colors rtkk-btn-ghost"
+            onClick={() => openCluster(cluster.id)}
+            className="px-2.5 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors rtkk-btn-ghost shrink-0"
             style={{ color: "var(--xblue)" }}
           >
             管理
@@ -221,26 +233,31 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
               <button
                 type="button"
                 aria-label={`${cluster.name} 更多操作`}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer"
               >
                 <MoreHorizontal size={14} />
               </button>
             }
             items={[
               {
+                key: "nodes",
+                label: "节点拓扑",
+                onSelect: () => openCluster(cluster.id, "nodes"),
+              },
+              {
                 key: "config",
-                label: "编辑配置",
-                onSelect: () => onNavigate(buildClusterPath(cluster.id, "config")),
+                label: "集群参数",
+                onSelect: () => openCluster(cluster.id, "config"),
               },
               {
                 key: "deploy",
                 label: "部署运维",
-                onSelect: () => onNavigate(buildClusterPath(cluster.id, "deploy")),
+                onSelect: () => openCluster(cluster.id, "deploy"),
               },
               {
                 key: "certs",
-                label: "证书管理",
-                onSelect: () => onNavigate(buildClusterPath(cluster.id, "certs")),
+                label: "证书与备份",
+                onSelect: () => openCluster(cluster.id, "certs"),
               },
               {
                 key: "export",
@@ -277,19 +294,31 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
     ? data.downloads.binaries_total + data.downloads.archives_total
     : 0;
   const activeJobs = data ? data.active_cluster_jobs + data.active_global_jobs : 0;
+  const configuredClustersCount = data
+    ? data.clusters.filter((c) => c.configured).length
+    : 0;
 
   return (
-    <div className="space-y-5 w-full min-w-0 flex-1 flex flex-col">
+    <div className="space-y-4 w-full min-w-0 flex-1 flex flex-col">
       <PageToolbar
         left={
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="集群名称 / 备注"
-            aria-label="搜索集群"
-            className="park-input w-56 sm:w-64"
-          />
+          <div className="relative w-full sm:w-64">
+            <Search
+              size={13}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+            <input
+              id="clusters-search-input"
+              name="clusters_search"
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="prod-k8s-01"
+              aria-label="搜索集群"
+              className="park-input w-full pl-8"
+            />
+          </div>
         }
         right={
           <>
@@ -333,7 +362,7 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
                 label="纳管集群"
                 value={String(data.clusters_total)}
                 unit="个"
-                hint={`就绪 ${data.status_counts.configured} · 草稿 ${data.status_counts.draft}`}
+                hint={`已就绪 ${configuredClustersCount} · 草稿 ${data.status_counts.draft}`}
                 icon={<Server size={14} />}
                 tone="primary"
               />
@@ -347,18 +376,19 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
               />
               <KpiCard
                 label="共享制品缓存"
-                value={`${artifactsReady}/${artifactsTotal}`}
+                value={`${artifactsReady} / ${artifactsTotal}`}
+                unit="项"
                 hint={`镜像 ${data.downloads.images_ready} · ${formatBytes(data.downloads.total_bytes)}`}
                 icon={<Package size={14} />}
-                tone={data.artifacts_lock.writing ? "warning" : "neutral"}
+                tone={data.artifacts_lock.writing ? "warning" : "primary"}
               />
               <KpiCard
                 label="运行中任务"
                 value={String(activeJobs)}
                 unit="项"
-                hint={`历史记录 ${data.recent_jobs.length} 条`}
+                hint={`最近任务 ${data.recent_jobs.length} 条`}
                 icon={<Clock size={14} />}
-                tone={activeJobs > 0 ? "warning" : "neutral"}
+                tone={activeJobs > 0 ? "warning" : "primary"}
               />
             </div>
 

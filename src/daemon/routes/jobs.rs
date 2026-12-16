@@ -109,38 +109,17 @@ pub async fn list_jobs(
     Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<ListJobsResponse>, ApiError> {
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    if query.scope.is_some() || query.cluster_id.is_some() || query.status.is_some() {
-        let before_ms = query.cursor.as_deref().and_then(|s| s.parse::<i64>().ok());
-        let items = state
-            .jobs()
-            .list_jobs_persisted(
-                query.scope,
-                query.cluster_id,
-                query.status,
-                limit,
-                before_ms,
-            )
-            .await?;
-        let next_cursor = if items.len() == limit {
-            items.last().map(|j| j.created_at_ms.to_string())
-        } else {
-            None
-        };
-        return Ok(Json(ListJobsResponse { items, next_cursor }));
-    }
-
-    let (items, next_cursor) = state.jobs().list_jobs(limit, query.cursor.as_deref());
-    if !items.is_empty() || query.cursor.is_some() {
-        return Ok(Json(ListJobsResponse { items, next_cursor }));
-    }
-    let persisted = state
+    let (items, next_cursor) = state
         .jobs()
-        .list_jobs_persisted(None, None, None, limit, None)
+        .list_jobs_unified(
+            query.scope,
+            query.cluster_id,
+            query.status,
+            limit,
+            query.cursor.as_deref(),
+        )
         .await?;
-    Ok(Json(ListJobsResponse {
-        items: persisted,
-        next_cursor: None,
-    }))
+    Ok(Json(ListJobsResponse { items, next_cursor }))
 }
 
 /// Lists historical and running jobs scoped to a single cluster (`GET /api/v1/clusters/{cid}/jobs`).
@@ -163,22 +142,16 @@ pub async fn list_cluster_jobs(
         return Err(ApiError::not_found(format!("Cluster '{cid}' not found")));
     }
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let before_ms = query.cursor.as_deref().and_then(|s| s.parse::<i64>().ok());
-    let items = state
+    let (items, next_cursor) = state
         .jobs()
-        .list_jobs_persisted(
+        .list_jobs_unified(
             Some(JobScope::Cluster),
             Some(cid),
             query.status,
             limit,
-            before_ms,
+            query.cursor.as_deref(),
         )
         .await?;
-    let next_cursor = if items.len() == limit {
-        items.last().map(|j| j.created_at_ms.to_string())
-    } else {
-        None
-    };
     Ok(Json(ListJobsResponse { items, next_cursor }))
 }
 

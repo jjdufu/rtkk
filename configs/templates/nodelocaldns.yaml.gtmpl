@@ -38,7 +38,7 @@ metadata:
   namespace: kube-system
 data:
   Corefile: |
-    {{ .cluster_domain }}:53 {
+    {{ default "cluster.local" .cluster_domain }}:53 {
         errors
         cache {
                 success 9984 30
@@ -57,7 +57,7 @@ data:
         {{- if $lrp }}
         health :9254
         {{- else }}
-        health {{ .nodelocaldns_ip }}:9254
+        health {{ default "169.254.20.10" .nodelocaldns_ip }}:9254
         {{- end }}
     }
     in-addr.arpa:53 {
@@ -145,7 +145,7 @@ spec:
           args:
             {{- if $lrp }}
             - -localip
-            - "{{ .nodelocaldns_ip }}"
+            - "{{ default "169.254.20.10" .nodelocaldns_ip }}"
             - -conf
             - /etc/Corefile
             - -upstreamsvc
@@ -157,7 +157,7 @@ spec:
             - 0.0.0.0:9353
             {{- else }}
             - -localip
-            - "{{ .nodelocaldns_ip }},{{ .cluster_dns_ip }}"
+            - "{{ default "169.254.20.10" .nodelocaldns_ip }},{{ default "10.233.64.10" .cluster_dns_ip }}"
             - -conf
             - /etc/Corefile
             - -upstreamsvc
@@ -179,7 +179,7 @@ spec:
           livenessProbe:
             httpGet:
               {{- if not $lrp }}
-              host: "{{ .nodelocaldns_ip }}"
+              host: "{{ default "169.254.20.10" .nodelocaldns_ip }}"
               {{- end }}
               path: /health
               port: 9254
@@ -190,7 +190,7 @@ spec:
           readinessProbe:
             httpGet:
               {{- if not $lrp }}
-              host: "{{ .nodelocaldns_ip }}"
+              host: "{{ default "169.254.20.10" .nodelocaldns_ip }}"
               {{- end }}
               path: /health
               port: 9254

@@ -100,7 +100,7 @@ RTKK 是用 **Rust** 编写的轻量级集群编排与配置管理工具（免 P
 
 支持两种 YAML 组织结构，解析过程对主机与组成员均保持**确定性排序**：
 
-- **扁平结构**（如 `configs/inventory.yaml`）：顶层 `vars` + `hosts`（IP 字符串自动注入 `ip` 字段，或传对象）+ `roles`（支持角色嵌套展开）。
+- **扁平结构**（用于集群 YAML 导入/导出）：顶层 `vars` + `hosts`（IP 字符串自动注入 `ip` 字段，或传对象）+ `roles`（支持角色嵌套展开）。
 - **嵌套结构**：顶层 `all` / `children` / 组内 `hosts` 与 `vars`（内置有向图循环依赖检测），按 `all.vars` → 祖先组拓扑序 → 主机变量执行 `deep_merge`。
 - **`localhost` 隔离规则**：`localhost` 作为内置隐式本机目标可直接用于 `hosts: localhost` 或 `delegate_to: localhost`，且**不包含在 `all` 组内**，确保面向 `hosts: all` 的集群操作不会误作用于控制机本身。
 
@@ -354,7 +354,7 @@ rtkk sync-images \
 
 ## 7. 配置文件与离线 K8s 编排
 
-### 7.1 Inventory 核心配置示例（`configs/inventory.yaml`）
+### 7.1 集群 Inventory YAML 导入示例
 
 > [!IMPORTANT]
 > 正式执行前请参照 [OPERATION_GUIDE.md](./OPERATION_GUIDE.md) 将示例占位口令 `change-me` 替换为强口令，并配置专用 SSH 密钥。
@@ -454,23 +454,23 @@ mkdir -p logs downloads/{bin,tar,images}
 
 # 1) 在联网准备阶段拉取二进制与容器镜像并推送至内网私库
 ./target/release/rtkk run configs/download.yaml \
-  -i configs/inventory.yaml -l logs/download.log
+  -i ./inventory.yaml -l logs/download.log
 
 # 2) （可选）若目标节点存在历史残留组件，先执行清理
 ./target/release/rtkk run configs/cleanup.yaml \
-  -i configs/inventory.yaml -l logs/cleanup.log
+  -i ./inventory.yaml -l logs/cleanup.log
 
 # 3) 同步全集群 /etc/hosts 主机名解析
 ./target/release/rtkk prep hosts \
-  -i configs/inventory.yaml -l logs/prep-hosts.log
+  -i ./inventory.yaml -l logs/prep-hosts.log
 
 # 4) （可选）仅执行节点只读环境预检（--tags check）或预检并收敛依赖与内核基线（--tags preflight）
 ./target/release/rtkk run configs/deploy.yaml \
-  -i configs/inventory.yaml --tags check -l logs/check.log
+  -i ./inventory.yaml --tags check -l logs/check.log
 
 # 5) 执行离线高可用 Kubernetes 集群部署（Play 1 内含自动预检与基线收敛）
 ./target/release/rtkk run configs/deploy.yaml \
-  -i configs/inventory.yaml -l logs/deploy.log
+  -i ./inventory.yaml -l logs/deploy.log
 ```
 
 部署完成后在任一控制面节点验证集群状态：

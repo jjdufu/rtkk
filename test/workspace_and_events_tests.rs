@@ -201,54 +201,16 @@ fn workspace_bootstrap_idempotent() -> Result<(), String> {
         "first ensure_initialized on empty dir must return true",
     )?;
     ensure(
-        ws.inventory_path().is_file(),
-        "configs/inventory.yaml must exist",
-    )?;
-    ensure(ws.images_path().is_file(), "configs/images.yaml must exist")?;
-    ensure(
-        ws.configs_dir().join("deploy.yaml").is_file(),
-        "configs/deploy.yaml must exist",
+        ws.downloads_v2_dir().is_dir(),
+        "downloads/v2 directory must be created",
     )?;
     ensure(
-        ws.configs_dir()
-            .join("templates/containerd-config.toml.gtmpl")
-            .is_file(),
-        "embedded templates must be extracted",
+        ws.logs_jobs_dir().is_dir(),
+        "logs/jobs directory must be created",
     )?;
     ensure(
-        ws.configs_dir()
-            .join("templates/kube-vip.yaml.gtmpl")
-            .is_file()
-            && ws
-                .configs_dir()
-                .join("templates/metrics-server.yaml.gtmpl")
-                .is_file()
-            && ws
-                .configs_dir()
-                .join("roles/addon-metrics-server/defaults/main.yaml")
-                .is_file()
-            && ws
-                .configs_dir()
-                .join("roles/addon-metrics-server/tasks/main.yaml")
-                .is_file(),
-        "Phase 2 embedded kube-vip, metrics-server templates and role must be extracted",
-    )?;
-    ensure(
-        !ws.configs_dir().join("inventory.yaml.full").exists(),
-        "local test inventory.yaml.full must never be embedded",
-    )?;
-
-    let boot_inv_text = std::fs::read_to_string(ws.inventory_path()).map_err(|e| e.to_string())?;
-    let boot_inv: rtkk::inventory::Inventory =
-        serde_yml::from_str(&boot_inv_text).map_err(|e| e.to_string())?;
-    let boot_flat = rtkk::inventory::resolve_inventory(&boot_inv)?;
-    ensure(
-        boot_flat.groups.get("all").is_some_and(Vec::is_empty),
-        "bootstrapped inventory.yaml must be clean-slate with 0 cluster hosts",
-    )?;
-    ensure(
-        !boot_inv_text.contains("c23-p61") && !boot_inv_text.contains("change-me"),
-        "bootstrapped inventory.yaml must not contain lab hosts or placeholder passwords",
+        !ws.root().join("configs").exists(),
+        "diskless workspace must not extract configs/ onto disk",
     )?;
 
     #[cfg(unix)]
@@ -264,20 +226,14 @@ fn workspace_bootstrap_idempotent() -> Result<(), String> {
         )?;
     }
 
-    let custom_marker = "# user-customized-inventory-marker\n";
-    let mut inv_text = std::fs::read_to_string(ws.inventory_path()).map_err(|e| e.to_string())?;
-    inv_text.push_str(custom_marker);
-    std::fs::write(ws.inventory_path(), &inv_text).map_err(|e| e.to_string())?;
-
     let created_second = ws.ensure_initialized().map_err(|e| e.to_string())?;
     ensure(
         !created_second,
         "second ensure_initialized must return false",
     )?;
-    let after_text = std::fs::read_to_string(ws.inventory_path()).map_err(|e| e.to_string())?;
     ensure(
-        after_text.ends_with(custom_marker),
-        "ensure_initialized must preserve existing user modifications",
+        !ws.root().join("configs").exists(),
+        "second ensure_initialized must remain diskless",
     )?;
 
     Ok(())

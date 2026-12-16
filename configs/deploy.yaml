@@ -270,7 +270,7 @@
         else
           rm -rf /etc/containerd/certs.d 2>/dev/null || true
         fi
-        rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf 2>/dev/null || true
+        rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/99-zz-rtkk-kubernetes.conf /etc/sysctl.d/99-zz-rtkk-hardening.conf 2>/dev/null || true
         rm -rf /etc/systemd/system/kubelet.service.d /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /var/lib/cilium /etc/cni /opt/cni /var/log/pods /var/log/containers /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /etc/apiserver /var/run/calico 2>/dev/null || true
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl reset-failed >/dev/null 2>&1 || true
@@ -349,21 +349,8 @@
   hosts: all
   roles:
     - role: debian13-preflight
+    - role: debian13-baseline
   tasks:
-    - name: Disable swap permanently
-      shell: |
-        changed="false"
-        if [ -n "$(swapon --show --noheadings 2>/dev/null || true)" ]; then
-          swapoff -a
-          changed="true"
-        fi
-        if grep -qE '^[^#].*\bswap\b' /etc/fstab 2>/dev/null; then
-          sed -ri '/^[^#]*\bswap\b/s/^/#/' /etc/fstab
-          changed="true"
-        fi
-        printf '%s' "$changed"
-      changed_when: 'eq .stdout "true"'
-      tags: ["preflight", "baseline"]
     - name: Synchronize cluster hosts entries in /etc/hosts when not already prepared
       shell: |
         set -eu
@@ -409,85 +396,6 @@
         rm -f /tmp/.rtkk_deploy_hosts
       changed_when: 'eq .stdout "updated"'
       tags: ["preflight", "baseline"]
-    - name: Load bridge netfilter module
-      modprobe:
-        name: br_netfilter
-        state: present
-      tags: ["preflight", "baseline"]
-    - name: Load overlay module
-      modprobe:
-        name: overlay
-        state: present
-      tags: ["preflight", "baseline"]
-    - name: Load conntrack module
-      modprobe:
-        name: nf_conntrack
-        state: present
-      tags: ["preflight", "baseline"]
-    - name: Enable IPv4 packet forwarding
-      sysctl:
-        name: net.ipv4.ip_forward
-        value: "1"
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Enable bridge netfilter iptables call
-      sysctl:
-        name: net.bridge.bridge-nf-call-iptables
-        value: "1"
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Enable bridge netfilter ip6tables call
-      sysctl:
-        name: net.bridge.bridge-nf-call-ip6tables
-        value: "1"
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune fs.inotify.max_user_instances for Kubernetes nodes
-      sysctl:
-        name: fs.inotify.max_user_instances
-        value: "8192"
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune fs.inotify.max_user_watches for Kubernetes nodes
-      sysctl:
-        name: fs.inotify.max_user_watches
-        value: "524288"
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune vm.swappiness for Kubernetes nodes
-      sysctl:
-        name: vm.swappiness
-        value: '{{ default "1" .sysctl_vm_swappiness }}'
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune vm.dirty_background_bytes for Kubernetes nodes
-      sysctl:
-        name: vm.dirty_background_bytes
-        value: '{{ default "67108864" .sysctl_vm_dirty_background_bytes }}'
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune vm.dirty_bytes for Kubernetes nodes
-      sysctl:
-        name: vm.dirty_bytes
-        value: '{{ default "268435456" .sysctl_vm_dirty_bytes }}'
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune net.core.somaxconn for Kubernetes nodes
-      sysctl:
-        name: net.core.somaxconn
-        value: '{{ default "32768" .sysctl_net_somaxconn }}'
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Tune net.netfilter.nf_conntrack_max for Kubernetes nodes
-      sysctl:
-        name: net.netfilter.nf_conntrack_max
-        value: '{{ default "262144" .sysctl_nf_conntrack_max }}'
-        sysctl_file: "/etc/sysctl.d/99-kubernetes.conf"
-      tags: ["preflight", "baseline"]
-    - name: Ensure upstream DNS is configured when resolv.conf has no nameserver
-      shell: "if ! grep -q 'nameserver' /etc/resolv.conf 2>/dev/null; then echo 'nameserver {{ .dns_upstream }}' >> /etc/resolv.conf && printf 'updated'; fi"
-      changed_when: 'eq .stdout "updated"'
-      tags: ["preflight", "baseline"]
     - name: Detect active upstream resolv.conf path for kubelet
       shell: "if [ -f /run/systemd/resolve/resolv.conf ] && grep -q '127.0.0.53' /etc/resolv.conf 2>/dev/null; then printf '/run/systemd/resolve/resolv.conf'; else printf '/etc/resolv.conf'; fi"
       register: detected_resolv_conf
@@ -499,7 +407,7 @@
   tasks:
     - name: Copy containerd archive
       copy:
-        src: "./downloads/tar/containerd.tar.gz"
+        src: '{{ default "downloads://tar/containerd.tar.gz" (index . "artifact_paths" "containerd" "uri") }}'
         dest: "/tmp/containerd.tar.gz"
         mode: "0644"
     - name: Extract containerd binary package
@@ -525,14 +433,14 @@
       changed_when: 'eq .stdout "updated"'
     - name: Copy runc binary
       copy:
-        src: "./downloads/bin/runc"
+        src: '{{ default "downloads://bin/runc" (index . "artifact_paths" "runc" "uri") }}'
         dest: "/usr/local/bin/runc"
         mode: "0755"
     - name: Create CNI and containerd configuration directories
       command: "mkdir -p /opt/cni/bin /etc/cni/net.d /etc/containerd"
     - name: Copy CNI plugins archive
       copy:
-        src: "./downloads/tar/cni-plugins.tgz"
+        src: '{{ default "downloads://tar/cni-plugins.tgz" (index . "artifact_paths" "cni_plugins" "uri") }}'
         dest: "/tmp/cni-plugins.tgz"
         mode: "0644"
     - name: Extract CNI plugins package
@@ -798,7 +706,7 @@
         daemon_reload: true
     - name: Copy Kubernetes CLI and node binaries
       copy:
-        src: "./downloads/bin/{{ .item }}"
+        src: '{{ default (printf "downloads://bin/%s" .item) (index . "artifact_paths" .item "uri") }}'
         dest: "/usr/bin/{{ .item }}"
         mode: "0755"
       with_items:
@@ -827,7 +735,7 @@
       shell: "mkdir -p /etc/ssl/etcd/ssl /var/lib/etcd && chmod 0700 /etc/ssl/etcd/ssl /var/lib/etcd"
     - name: Copy Etcd archive
       copy:
-        src: "./downloads/tar/etcd.tar.gz"
+        src: '{{ default "downloads://tar/etcd.tar.gz" (index . "artifact_paths" "etcd" "uri") }}'
         dest: "/tmp/etcd.tar.gz"
         mode: "0644"
     - name: Extract Etcd binaries
@@ -1016,7 +924,41 @@
         enabled: true
         daemon_reload: true
     - name: Create Kubernetes configuration and Etcd client PKI directories
-      command: "mkdir -p /etc/kubernetes/pki /etc/kubernetes/manifests /etc/ssl/etcd/ssl"
+      command: "mkdir -p /etc/kubernetes/pki /etc/kubernetes/manifests /etc/kubernetes/kubelet.conf.d /etc/ssl/etcd/ssl"
+    - name: Render kubelet drop-in tuning configuration on control plane nodes
+      copy:
+        content: |
+          apiVersion: kubelet.config.k8s.io/v1beta1
+          kind: KubeletConfiguration
+          systemReserved:
+            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
+          kubeReserved:
+            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
+            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
+            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
+          evictionHard:
+            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
+            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
+            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
+            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
+          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
+          evictionSoft:
+            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
+          evictionSoftGracePeriod:
+            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
+          {{- end }}
+          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
+          serializeImagePulls: {{ $serializePulls }}
+          {{- if not $serializePulls }}
+          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
+          {{- end }}
+          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
+          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
+        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
+        mode: "0644"
+      register: kubelet_dropin
     - name: Copy Etcd CA certificate to control plane nodes
       copy:
         src: '{{ default "./pki" .pki_dir }}/etcd/ca.pem'
@@ -1063,10 +1005,13 @@
     - name: Detect whether any cluster node still needs to join
       shell: |
         set -eu
+        ready_lines="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address,READY:.status.conditions[?(@.type=="Ready")].status' 2>/dev/null || true)"
         needed="false"
         {{- range $h := .groups.k8s_cluster }}
         {{- if ne $h $.first_control_plane }}
-        if [ "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node '{{ $h }}' -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" != "True" ]; then
+        target_name='{{ $h }}'
+        target_ip='{{ default "" (index $.hostvars $h "ip") }}'
+        if ! printf '%s\n' "$ready_lines" | awk -v name="$target_name" -v ip="$target_ip" '$3 == "True" { if ($1 == name) { ok=1; exit } if (ip != "") { n=split($2, a, ","); for (i=1; i<=n; i++) if (a[i] == ip) { ok=1; exit } } } END { exit(ok ? 0 : 1) }'; then
           needed="true"
         fi
         {{- end }}
@@ -1161,42 +1106,6 @@
         dest: "/etc/kubernetes/manifests/kube-vip.yaml"
         mode: "0600"
       when: 'ne .inventory_hostname .first_control_plane'
-    - name: Create kubelet drop-in config directory on control plane nodes
-      command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
-    - name: Render kubelet drop-in tuning configuration on control plane nodes
-      copy:
-        content: |
-          apiVersion: kubelet.config.k8s.io/v1beta1
-          kind: KubeletConfiguration
-          systemReserved:
-            cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
-            memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
-            ephemeral-storage: "{{ default "1Gi" .kubelet_system_reserved_ephemeral_storage }}"
-          kubeReserved:
-            cpu: "{{ default "200m" .kubelet_kube_reserved_cpu }}"
-            memory: "{{ default "256Mi" .kubelet_kube_reserved_memory }}"
-            ephemeral-storage: "{{ default "1Gi" .kubelet_kube_reserved_ephemeral_storage }}"
-          evictionHard:
-            memory.available: "{{ default "500Mi" .kubelet_eviction_hard_memory_available }}"
-            nodefs.available: "{{ default "10%" .kubelet_eviction_hard_nodefs_available }}"
-            nodefs.inodesFree: "{{ default "5%" .kubelet_eviction_hard_nodefs_inodes_free }}"
-            imagefs.available: "{{ default "15%" .kubelet_eviction_hard_imagefs_available }}"
-          {{- if not (empty (default "" .kubelet_eviction_soft_memory_available)) }}
-          evictionSoft:
-            memory.available: "{{ .kubelet_eviction_soft_memory_available }}"
-          evictionSoftGracePeriod:
-            memory.available: "{{ default "1m30s" .kubelet_eviction_soft_grace_memory_available }}"
-          {{- end }}
-          {{- $serializePulls := eq (printf "%v" (default false .kubelet_serialize_image_pulls)) "true" }}
-          serializeImagePulls: {{ $serializePulls }}
-          {{- if not $serializePulls }}
-          maxParallelImagePulls: {{ int (default "3" .kubelet_max_parallel_image_pulls) }}
-          {{- end }}
-          containerLogMaxSize: "{{ default "50Mi" .kubelet_container_log_max_size }}"
-          containerLogMaxFiles: {{ int (default "5" .kubelet_container_log_max_files) }}
-        dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
-        mode: "0644"
-      register: kubelet_dropin
     - name: Reload kubelet on control plane nodes when unit or drop-in changed
       shell: "if [ -f /var/lib/kubelet/config.yaml ]; then systemctl daemon-reload && systemctl restart kubelet; fi"
       when: '{{- if .kubelet_unit -}}{{- if .kubelet_unit.changed -}}true{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}'
@@ -1248,12 +1157,6 @@
         name: kubelet
         enabled: true
         daemon_reload: true
-    - name: Detect whether worker node has already joined cluster
-      shell: "if [ -f /etc/kubernetes/kubelet.conf ]; then printf 'true'; else printf 'false'; fi"
-      register: worker_joined
-    - name: Join worker node to cluster
-      shell: '{{ index .hostvars .first_control_plane "join_cmd" "stdout" }} --cri-socket=unix:///var/run/containerd/containerd.sock'
-      when: '{{- if .worker_joined -}}{{ ne .worker_joined.stdout "true" }}{{- else -}}true{{- end -}}'
     - name: Create kubelet drop-in config directory on worker nodes
       command: "mkdir -p /etc/kubernetes/kubelet.conf.d"
     - name: Render kubelet drop-in tuning configuration on worker nodes
@@ -1290,6 +1193,12 @@
         dest: "/etc/kubernetes/kubelet.conf.d/90-rtkk-tuning.conf"
         mode: "0644"
       register: kubelet_dropin
+    - name: Detect whether worker node has already joined cluster
+      shell: "if [ -f /etc/kubernetes/kubelet.conf ]; then printf 'true'; else printf 'false'; fi"
+      register: worker_joined
+    - name: Join worker node to cluster
+      shell: '{{ index .hostvars .first_control_plane "join_cmd" "stdout" }} --cri-socket=unix:///var/run/containerd/containerd.sock'
+      when: '{{- if .worker_joined -}}{{ ne .worker_joined.stdout "true" }}{{- else -}}true{{- end -}}'
     - name: Reload kubelet on worker nodes when unit or drop-in changed
       shell: "if [ -f /var/lib/kubelet/config.yaml ]; then systemctl daemon-reload && systemctl restart kubelet; fi"
       when: '{{- if .kubelet_unit -}}{{- if .kubelet_unit.changed -}}true{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}{{- else if .kubelet_dropin -}}{{ eq (printf "%v" .kubelet_dropin.changed) "true" }}{{- else -}}false{{- end -}}'

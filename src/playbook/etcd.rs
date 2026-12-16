@@ -167,6 +167,12 @@ pub fn inject_runtime_vars<S1, S2>(
     let default_hours_str = format!("{}h", crate::cert::DEFAULT_CERT_VALIDITY_HOURS);
     let default_mirrors = serde_json::to_value(crate::registry::default_public_registry_mirrors())
         .unwrap_or_else(|_| Value::Array(Vec::new()));
+    let default_public_registries = Value::Array(
+        crate::db::recommended_stacks::DEFAULT_PUBLIC_REGISTRIES
+            .iter()
+            .map(|host| Value::String((*host).to_owned()))
+            .collect(),
+    );
     for h_vars in host_vars.values_mut() {
         if is_unset_string_var(h_vars.get("inventory_file")) {
             h_vars.insert(
@@ -178,12 +184,33 @@ pub fn inject_runtime_vars<S1, S2>(
             h_vars.insert("rtkk_exe".to_string(), Value::String(exe_str.clone()));
         }
         if matches!(
+            h_vars.get("enable_public_registry_mirrors"),
+            None | Some(Value::Null)
+        ) {
+            h_vars.insert(
+                "enable_public_registry_mirrors".to_string(),
+                Value::Bool(true),
+            );
+        }
+        if matches!(
+            h_vars.get("auto_create_mirror_projects"),
+            None | Some(Value::Null)
+        ) {
+            h_vars.insert("auto_create_mirror_projects".to_string(), Value::Bool(true));
+        }
+        if matches!(
             h_vars.get("public_registry_mirrors"),
             None | Some(Value::Null)
         ) {
             h_vars.insert(
                 "public_registry_mirrors".to_string(),
                 default_mirrors.clone(),
+            );
+        }
+        if matches!(h_vars.get("public_registries"), None | Some(Value::Null)) {
+            h_vars.insert(
+                "public_registries".to_string(),
+                default_public_registries.clone(),
             );
         }
         if matches!(

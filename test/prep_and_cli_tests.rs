@@ -182,6 +182,40 @@ roles:
         "expected become_enabled=true, become_method=Su, become_user=secadmin, become_password=root-secret",
     )?;
 
+    // Implicit localhost must never inherit remote cluster become/su escalation from global vars
+    let local_inv = r#"vars:
+  ansible_user: "jwczjzl"
+  ansible_become: true
+  ansible_become_method: "su"
+  ansible_become_user: "root"
+  ansible_become_pass: "123"
+hosts:
+  master-1: 192.168.26.31
+roles:
+  kube_control_plane: [master-1]
+"#;
+    let loaded_local =
+        load_inventory_from_yaml_str(local_inv, &[], None).map_err(|e| e.to_string())?;
+    let local_tc = loaded_local
+        .target_configs
+        .get("localhost")
+        .ok_or("missing TargetConfig for implicit localhost")?;
+    ensure(
+        local_tc.privilege.is_none(),
+        "implicit localhost must not inherit remote cluster ansible_become/su settings",
+    )?;
+    let remote_tc = loaded_local
+        .target_configs
+        .get("master-1")
+        .ok_or("missing TargetConfig for master-1")?;
+    ensure(
+        remote_tc
+            .privilege
+            .as_ref()
+            .is_some_and(|p| p.become_enabled),
+        "remote host must still inherit global ansible_become=true",
+    )?;
+
     let bad_overrides = vec![("ansible_become_method".to_owned(), "doas".to_owned())];
     ensure(
         load_inventory_from_yaml_str(inv_yaml, &bad_overrides, None).is_err(),

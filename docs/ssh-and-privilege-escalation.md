@@ -29,7 +29,7 @@
 
 Kubernetes 集群安装涉及内核模块加载（`modprobe`）、内核网络参数持久化（`sysctl`）、系统服务管理（`systemctl`）以及 `/etc/kubernetes`、`/etc/containerd`、`/opt/cni/bin` 等特权目录写入。在内网独立部署环境中，采用 `root` + **Ed25519 公钥认证** 是最简洁可靠的默认方式：
 
-- **临时口令引导提醒**：仅建议在初始化裸机并首次执行 `ssh-copy-id` 分发公钥时短暂使用密码登录。公钥验证通过后，应立即从 `configs/inventory.yaml` 中移除明文 `ansible_ssh_pass`。
+- **临时口令引导提醒**：仅建议在初始化裸机并首次执行 `ssh-copy-id` 分发公钥时短暂使用密码登录。公钥验证通过后，应立即从集群配置中移除明文 `ansible_ssh_pass`。
 - **Debian 13 `sshd` 安全基线**：Debian 13 (`Trixie`) 默认的 `openssh-server` 配置已启用 `PermitRootLogin prohibit-password`（即允许 `root` 使用公钥登录，拒绝 `root` 密码登录）。为进一步关闭所有账号的 SSH 密码暴力猜测面，可在确认密钥登录正常后，在各节点写入独立加固配置片段：
 
 ```bash
@@ -131,7 +131,7 @@ visudo -cf /etc/sudoers.d/deploy
 
 `rtkk` 连接层内置 `PrivilegeConfig` 提权模型，同时支持 **`sudo`**（默认）与 **`su`**（基于 `PTY` 与目标账号 `root` 密码）两种提权方式，对远端命令执行（`command` / `shell` / `systemd` / `sysctl` / `modprobe`）及特权文件传输（`copy` / `template` / `fetch` 先经受控临时路径中转再提权原子落盘或读取）提供一致封装。
 
-### 3.1 Inventory 全局或主机级配置（`configs/inventory.yaml`）
+### 3.1 Inventory 全局或主机级配置
 
 ```yaml
 vars:
@@ -148,7 +148,7 @@ vars:
 若目标主机禁止修改 `/etc/sudoers`、仅允许普通用户登录后通过 `root` 密码执行 `su` 提权，只需指定 `ansible_become_method: "su"` 并通过 `-s` 传入 `root` 密码：
 
 ```bash
-rtkk run configs/deploy.yaml -i configs/inventory.yaml \
+rtkk run configs/deploy.yaml -i ./inventory.yaml \
   -s ansible_become=true \
   -s ansible_become_method=su \
   -s "ansible_become_pass=<ROOT_PASSWORD>"
@@ -206,7 +206,7 @@ ssh-keyscan -t ed25519 10.0.0.61 10.0.0.62 10.0.0.63 10.0.0.64 10.0.0.65 10.0.0.
 ssh-keygen -lf ~/.ssh/known_hosts
 ```
 
-随后在 `configs/inventory.yaml` 中启用指纹校验：
+随后在集群配置中启用指纹校验：
 
 ```yaml
 vars:

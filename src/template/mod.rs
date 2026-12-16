@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 mod helpers;
 
-pub use helpers::register_functions;
+pub use helpers::{register_functions, register_sandbox_functions};
 
 tokio::task_local! {
     static SCOPED_TEMPLATE_REGISTRY: TemplateRegistry;
@@ -233,6 +233,35 @@ pub fn render_template_string(
 ) -> Result<String, String> {
     let mut t = gtmpl::Template::default();
     register_functions(&mut t);
+    t.parse(template_content).map_err(|e| e.to_string())?;
+    let gtmpl_ctx = gtmpl::Context::from(context.clone());
+    let output = t.render(&gtmpl_ctx).map_err(|e| e.to_string())?;
+    Ok(output.replace("<no value>", ""))
+}
+
+/// Validates `Go` template syntax and helper names without evaluating any template actions.
+///
+/// # Errors
+///
+/// Returns an error string if parsing fails or an unknown helper function is referenced.
+pub fn validate_gtmpl_syntax(template_content: &str) -> Result<(), String> {
+    let mut t = gtmpl::Template::default();
+    register_functions(&mut t);
+    t.parse(template_content).map_err(|e| e.to_string())
+}
+
+/// Renders a `Go` template string inside an isolated sandbox where `fileExists` always returns
+/// `false` and `tpl`/`include` are disabled.
+///
+/// # Errors
+///
+/// Returns an error string if syntax parsing fails or any disabled/failing helper executes.
+pub fn render_template_string_sandboxed(
+    template_content: &str,
+    context: &gtmpl::Value,
+) -> Result<String, String> {
+    let mut t = gtmpl::Template::default();
+    register_sandbox_functions(&mut t);
     t.parse(template_content).map_err(|e| e.to_string())?;
     let gtmpl_ctx = gtmpl::Context::from(context.clone());
     let output = t.render(&gtmpl_ctx).map_err(|e| e.to_string())?;

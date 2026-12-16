@@ -75,7 +75,8 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
           aria-label={`切换主题：${themeLabel}`}
           title={`主题：${themeLabel}`}
           data-testid="login-theme-btn"
-          className="inline-flex h-8 w-8 items-center justify-center rounded-md rtkk-btn-ghost cursor-pointer transition-colors"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-md rtkk-btn-tonal cursor-pointer transition-colors"
+          style={{ color: "var(--text-muted)" }}
         >
           {mode === "auto" ? (
             <AutoThemeIcon />
@@ -113,6 +114,16 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
 
           <div className="w-full rounded-2xl border p-6 sm:p-7 rtkk-glass-card">
             <form onSubmit={handleSubmit} className="space-y-4">
+              <input
+                type="text"
+                name="username"
+                autoComplete="username"
+                value="admin"
+                readOnly
+                tabIndex={-1}
+                aria-hidden="true"
+                className="sr-only"
+              />
               <div>
                 <label
                   htmlFor="rtkk-admin-token"
@@ -176,7 +187,7 @@ export function LoginPage({ onLoginSuccess }: LoginPageProps) {
 
       <footer
         className="relative z-10 text-center text-[11px] py-3 tabular-nums font-mono-code"
-        style={{ color: "color-mix(in srgb, var(--text-muted) 75%, transparent)" }}
+        style={{ color: "var(--text-muted)" }}
       >
         {typeof window !== "undefined" ? window.location.host : ""}
       </footer>

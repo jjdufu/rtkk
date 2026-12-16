@@ -188,20 +188,20 @@ test_multicluster_lock_isolation() {
   good_sha="$(sha256_hex "$payload_file")"
 
   local bad_up
-  bad_up="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=tar&filename=bad-bundle.tar.gz&sha256=0000000000000000000000000000000000000000000000000000000000000000" \
+  bad_up="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=tar&arch=amd64&component=containerd&version=2.4.2&sha256=0000000000000000000000000000000000000000000000000000000000000000" \
     -H "$auth_hdr" --data-binary "@${payload_file}")"
   assert_eq "$bad_up" "400" "upload with mismatched sha256 must return 400"
-  if [[ -e "${DATA_DIR}/downloads/tar/bad-bundle.tar.gz" ]]; then
+  if [[ -e "${DATA_DIR}/downloads/v2/amd64/tar/containerd/2.4.2/containerd.tar.gz" ]]; then
     echo "Failed upload must not commit target file" >&2
     return 1
   fi
 
   local good_up
-  good_up="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=tar&filename=good-bundle.tar.gz&sha256=${good_sha}" \
+  good_up="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=tar&arch=amd64&component=containerd&version=2.4.2&sha256=${good_sha}" \
     -H "$auth_hdr" --data-binary "@${payload_file}")"
   assert_eq "$good_up" "200" "upload with valid sha256 must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.sha256')" "$good_sha" "upload response sha256 must match"
-  assert_file_exists "${DATA_DIR}/downloads/tar/good-bundle.tar.gz"
+  assert_file_exists "${DATA_DIR}/downloads/v2/amd64/tar/containerd/2.4.2/containerd.tar.gz"
 
   # Delete cls-b and verify cls-a remains unaffected
   local del_b
@@ -334,7 +334,7 @@ test_cluster_inspect_and_lock_avoidance() {
   local run_code
   run_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/inspections/run" -H "$auth_hdr")"
   assert_eq "$run_code" "200" "POST inspections/run must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.findings_json | length')" "12" "inspection must record all 12 probe findings"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.findings_json | length')" "13" "inspection must record all 13 probe findings"
 
   local score
   score="$(json_field "$GATE_HTTP_BODY" '.score')"
@@ -451,11 +451,93 @@ test_v007_yaml_import_and_agent_curl() {
   stop_step09_daemon
 }
 
+test_v2_versioned_artifact_upload() {
+  start_step09_daemon
+  local token auth_hdr
+  token="$(tr -d '\r\n' < "$TOKEN_FILE")"
+  auth_hdr="Authorization: Bearer ${token}"
+
+  # 1) Upload v2 binary (kubectl) & offline debian13-deps.tar.gz
+  local kbin="${GATE_TMP_DIR}/v2-kubectl"
+  printf 'v2-kubectl-payload' > "$kbin"
+  local up_bin
+  up_bin="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=bin&arch=amd64&component=kubectl&version=v1.37.2" \
+    -H "$auth_hdr" --data-binary "@${kbin}")"
+  assert_eq "$up_bin" "200" "v2 binary upload must return 200"
+  assert_file_exists "${DATA_DIR}/downloads/v2/amd64/bin/kubectl/v1.37.2/kubectl"
+
+  local debs="${GATE_TMP_DIR}/v2-debs.tar.gz"
+  printf 'v2-debs-payload' > "$debs"
+  local up_debs
+  up_debs="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=debs&arch=amd64" \
+    -H "$auth_hdr" --data-binary "@${debs}")"
+  assert_eq "$up_debs" "200" "v2 debs upload must return 200"
+  assert_file_exists "${DATA_DIR}/downloads/v2/amd64/debs/debian13-deps.tar.gz"
+
+  # 2) Build a valid minimal OCI/docker-save tar for pause:3.10.2 and upload to v2 images
+  local pause_tar="${GATE_TMP_DIR}/pause-3.10.2.tar"
+  python3 - "$pause_tar" <<'PYEOF'
+import io, json, sys, tarfile
+out_path = sys.argv[1]
+cfg = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+layer = b"fake-layer-bytes"
+manifest = json.dumps([{
+    "Config": "cfg.json",
+    "RepoTags": ["registry.k8s.io/pause:3.10.2"],
+    "Layers": ["layer.tar"],
+}]).encode()
+with tarfile.open(out_path, "w") as tf:
+    for name, data in [("cfg.json", cfg), ("layer.tar", layer), ("manifest.json", manifest)]:
+        info = tarfile.TarInfo(name=name)
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+PYEOF
+  local up_img
+  up_img="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=images&arch=amd64&component=pause&tag=3.10.2" \
+    -H "$auth_hdr" --data-binary "@${pause_tar}")"
+  assert_eq "$up_img" "200" "v2 image tar upload must return 200"
+  assert_file_exists "${DATA_DIR}/downloads/v2/amd64/images/pause/3.10.2/pause.tar"
+
+  # 3) Place a legacy flat binary (runc) without v2 counterpart and confirm legacy_path=true fallback
+  mkdir -p "${DATA_DIR}/downloads/bin"
+  printf 'legacy-runc-bin' > "${DATA_DIR}/downloads/bin/runc"
+
+  # 4) Verify cross-cluster shared cache_ready + debs_bundle_ready + legacy_path on a cluster with a different registry.url
+  local cls_code cid
+  cls_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"name":"step09-cross-reg","fill_recommended_versions":true}')"
+  assert_eq "$cls_code" "201" "create cross-registry cluster must return 201"
+  cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+  http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$auth_hdr" -H "Content-Type: application/json" \
+    -d '{"vars":{"registry":{"url":"10.99.0.50:5000/corp"}}}' >/dev/null
+
+  local st_code
+  st_code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status?cluster_id=${cid}" -H "$auth_hdr")"
+  assert_eq "$st_code" "200" "GET artifacts/status for cross-reg cluster must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.debs_bundle_ready')" "true" "debs_bundle_ready must be true"
+  assert_eq "$(jq '[.images[] | select(.name == "pause") | .cache_ready][0]' "$GATE_HTTP_BODY")" "true" "pause image must be cache_ready across registries"
+  assert_eq "$(jq '[.images[] | select(.name == "pause") | .repo_tags_matched][0]' "$GATE_HTTP_BODY")" "false" "cross-registry pause image must report repo_tags_matched=false"
+  assert_eq "$(jq '[.binaries[] | select(.name == "runc") | .legacy_path][0]' "$GATE_HTTP_BODY")" "true" "flat legacy runc must report legacy_path=true"
+
+  stop_step09_daemon
+}
+
+test_v12_sqlite_migration_upgrade() {
+  (
+    cd "$REPO_ROOT"
+    cargo test --test db_store_tests migration_0002_cold_start_and_legacy_v12_upgrade --locked -- --exact
+  )
+}
+
 run_assertion "sqlite-wal-and-encrypted-at-rest" test_sqlite_wal_and_encrypted_at_rest
 run_assertion "builtin-assets-reconcile" test_builtin_assets_reconcile
 run_assertion "multicluster-lock-isolation" test_multicluster_lock_isolation
 run_assertion "harden-and-scale-playbooks" test_harden_and_scale_playbooks
 run_assertion "cluster-inspect-and-lock-avoidance" test_cluster_inspect_and_lock_avoidance
 run_assertion "v007-yaml-import-and-agent-curl" test_v007_yaml_import_and_agent_curl
+run_assertion "v2-versioned-artifact-upload" test_v2_versioned_artifact_upload
+run_assertion "v12-sqlite-migration-upgrade" test_v12_sqlite_migration_upgrade
 
 gate_pass "step09"

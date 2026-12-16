@@ -6,8 +6,10 @@ import {
   KeyRound,
   RefreshCw,
   RotateCw,
+  Search,
+  ShieldCheck,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiClientError } from "../../lib/api/client";
 import type { ClusterRecord } from "../../lib/api/clusters";
 import { startPlaybookOperation } from "../../lib/api/operations";
@@ -30,6 +32,8 @@ import { Button, IconButton } from "../primitives/Button";
 import { Checkbox } from "../primitives/Checkbox";
 import { DataTable, type DataTableColumn } from "../primitives/DataTable";
 import { Dialog } from "../primitives/Dialog";
+import { Drawer } from "../primitives/Drawer";
+import { Select, type SelectOption } from "../primitives/Select";
 import { StateView } from "../primitives/StateView";
 import { useToast } from "../primitives/Toast";
 
@@ -80,7 +84,7 @@ function liveStatusBadgeClass(status: LiveCertStatus): string {
 
 export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProps) {
   const { pushToast } = useToast();
-  const [subView, setSubView] = useState<"live" | "backups" | "managed">("live");
+  const [pkiDrawerOpen, setPkiDrawerOpen] = useState(false);
   const [certs, setCerts] = useState<CertificateItem[]>([]);
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -88,6 +92,8 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
 
   const [liveData, setLiveData] = useState<LiveClusterCertsResponse | null>(null);
   const [scanningLive, setScanningLive] = useState(false);
+  const [backupQuery, setBackupQuery] = useState("");
+  const [backupCategory, setBackupCategory] = useState("__all__");
 
   const [renewOpen, setRenewOpen] = useState(false);
   const [renewScopes, setRenewScopes] = useState<string[]>(["etcd", "k8s", "cilium"]);
@@ -345,6 +351,7 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
     {
       key: "key",
       header: "私钥",
+      widthClass: "whitespace-nowrap",
       render: (c) => (
         <span className={`park-badge ${c.has_matching_key ? "park-badge-ok" : ""}`}>
           {c.has_matching_key ? "密文托管" : "仅公钥"}
@@ -355,91 +362,100 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
       key: "actions",
       header: "操作",
       align: "right",
+      widthClass: "whitespace-nowrap",
       render: (c) => (
-        <Button
-          variant="ghost"
-          size="sm"
-          icon={<CheckCircle2 size={13} />}
+        <button
+          type="button"
           onClick={() => void handleVerify(c)}
+          className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors rtkk-btn-ghost shrink-0"
+          style={{ color: "var(--xblue)" }}
         >
-          校验链
-        </Button>
+          <CheckCircle2 size={13} />
+          <span>校验链</span>
+        </button>
       ),
     },
   ];
+
+  const backupCategoryOptions = useMemo<SelectOption[]>(() => {
+    const cats = Array.from(new Set(backups.map((b) => b.category))).sort();
+    return [{ value: "__all__", label: "全部分类" }, ...cats.map((c) => ({ value: c, label: c }))];
+  }, [backups]);
+
+  const filteredBackups = useMemo(() => {
+    const q = backupQuery.trim().toLowerCase();
+    return backups.filter((b) => {
+      if (backupCategory !== "__all__" && b.category !== backupCategory) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      return (
+        b.node_ip.toLowerCase().includes(q) ||
+        b.rel_path.toLowerCase().includes(q) ||
+        b.category.toLowerCase().includes(q)
+      );
+    });
+  }, [backups, backupCategory, backupQuery]);
 
   const hasKubeconfig = backups.some((b) => b.category === "kubeconfig");
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { key: "live", label: "在线证书", count: liveData?.summary.total },
-              { key: "backups", label: "备份与凭据", count: backups.length },
-              { key: "managed", label: "库内托管证书", count: certs.length },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              data-active={subView === item.key ? "true" : "false"}
-              onClick={() => setSubView(item.key)}
-              className="rtkk-chip h-7 px-2.5 text-xs"
-            >
-              <span>{item.label}</span>
-              {item.count !== undefined ? (
-                <span className="font-mono-code tabular-nums opacity-75">{item.count}</span>
+        <div
+          className="flex flex-wrap items-center gap-2.5 text-xs font-mono-code tabular-nums"
+          style={{ color: "var(--text-muted)" }}
+        >
+          <span className="font-sans text-sm font-semibold" style={{ color: "var(--text)" }}>
+            在线节点证书
+          </span>
+          {liveData ? (
+            <>
+              <span>正常 {liveData.summary.ok}</span>
+              <span>预警 {liveData.summary.warn}</span>
+              <span>危急/过期 {liveData.summary.critical + liveData.summary.expired}</span>
+              {liveData.summary.min_leaf_days_remaining !== null ? (
+                <span>叶最短 {liveData.summary.min_leaf_days_remaining} 天</span>
               ) : null}
-            </button>
-          ))}
+              {liveData.summary.min_ca_days_remaining !== null ? (
+                <span>CA 最短 {liveData.summary.min_ca_days_remaining} 天</span>
+              ) : null}
+            </>
+          ) : (
+            <span className="font-sans">未扫描</span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {subView === "live" ? (
-            <>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Activity size={13} />}
-                disabled={scanningLive || !cluster.configured}
-                onClick={() => void handleScanLive()}
-              >
-                {scanningLive ? "扫描中…" : "扫描节点证书"}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<RotateCw size={13} />}
-                disabled={!cluster.configured}
-                onClick={() => setRenewOpen(true)}
-              >
-                滚动续期
-              </Button>
-            </>
-          ) : subView === "backups" ? (
-            <>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<KeyRound size={13} />}
-                disabled={!hasKubeconfig}
-                onClick={() => triggerKubeconfigDownload(cluster.id)}
-              >
-                导出 kubeconfig
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Download size={13} />}
-                disabled={backups.length === 0}
-                onClick={() => triggerBackupsArchiveDownload(cluster.id)}
-              >
-                下载归档
-              </Button>
-            </>
-          ) : null}
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<ShieldCheck size={13} />}
+            onClick={() => setPkiDrawerOpen(true)}
+            data-testid="managed-pki-drawer-btn"
+          >
+            托管 PKI ({certs.length})
+          </Button>
+          <Button
+            variant={liveData ? "secondary" : "primary"}
+            size="sm"
+            icon={<Activity size={13} />}
+            disabled={scanningLive || !cluster.configured}
+            onClick={() => void handleScanLive()}
+          >
+            {scanningLive ? "扫描中…" : "扫描节点证书"}
+          </Button>
+          <Button
+            variant={liveData ? "primary" : "secondary"}
+            size="sm"
+            icon={<RotateCw size={13} />}
+            disabled={!cluster.configured}
+            onClick={() => setRenewOpen(true)}
+          >
+            滚动续期
+          </Button>
           <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadAll()}>
             <RefreshCw size={13} />
           </IconButton>
@@ -447,25 +463,8 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
       </div>
 
       <StateView loading={loading} error={error} onRetry={() => void loadAll()}>
-        {subView === "live" ? (
-          <div className="space-y-3" data-testid="live-cluster-certs-section">
-            {liveData ? (
-              <div
-                className="flex flex-wrap items-center gap-3 text-xs font-mono-code tabular-nums"
-                style={{ color: "var(--text-muted)" }}
-              >
-                <span>正常 {liveData.summary.ok}</span>
-                <span>预警 {liveData.summary.warn}</span>
-                <span>危急 / 过期 {liveData.summary.critical + liveData.summary.expired}</span>
-                {liveData.summary.min_leaf_days_remaining !== null ? (
-                  <span>叶证书最短 {liveData.summary.min_leaf_days_remaining} 天</span>
-                ) : null}
-                {liveData.summary.min_ca_days_remaining !== null ? (
-                  <span>CA 最短 {liveData.summary.min_ca_days_remaining} 天</span>
-                ) : null}
-              </div>
-            ) : null}
-
+        <div className="space-y-5">
+          <section className="space-y-3" data-testid="live-cluster-certs-section">
             {liveData && liveData.host_errors.length > 0 ? (
               <div
                 className="park-card p-3 space-y-1 text-xs"
@@ -498,38 +497,106 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
                 emptyText="目标节点未检测到已部署证书"
               />
             ) : (
-              <div
-                className="py-12 px-4 text-center text-xs rounded-lg border border-dashed"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  color: "var(--text-muted)",
-                }}
-              >
-                通过 SSH 实时采集 K8s 控制面、External etcd 与 Cilium 节点证书到期状态，支持纯离线逐台滚动续期
+              <div className="park-card py-6 px-4 flex flex-col items-center justify-center text-center gap-2.5">
+                <span
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-xl"
+                  style={{ backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }}
+                >
+                  <ShieldCheck size={17} />
+                </span>
+                <div className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+                  尚未执行在线节点证书扫描
+                </div>
               </div>
             )}
-          </div>
-        ) : subView === "backups" ? (
-          <DataTable
-            rows={backups}
-            getRowKey={(b) => b.rel_path}
-            columns={backupColumns}
-            emptyText="暂无加密备份快照"
-          />
-        ) : (
-          <DataTable
-            rows={certs}
-            getRowKey={(c) => c.rel_path}
-            columns={certColumns}
-            emptyText="暂无库内托管证书"
-          />
-        )}
+          </section>
+
+          <section className="space-y-3" data-testid="cluster-backups-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">节点备份与凭据</span>
+                <span
+                  className="text-xs tabular-nums font-mono-code"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {filteredBackups.length} / {backups.length}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="relative w-44 sm:w-52">
+                  <Search
+                    size={13}
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: "var(--text-muted)" }}
+                  />
+                  <input
+                    id="certs-backup-search"
+                    name="certs_backup_search"
+                    type="search"
+                    value={backupQuery}
+                    onChange={(e) => setBackupQuery(e.target.value)}
+                    placeholder="192.168.26.31 / ca.crt"
+                    aria-label="筛选备份"
+                    className="park-input w-full h-7 text-xs pl-8"
+                  />
+                </div>
+                <div className="w-28">
+                  <Select
+                    ariaLabel="分类筛选"
+                    value={backupCategory}
+                    options={backupCategoryOptions}
+                    onChange={setBackupCategory}
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<KeyRound size={13} />}
+                  disabled={!hasKubeconfig}
+                  onClick={() => triggerKubeconfigDownload(cluster.id)}
+                >
+                  下载 kubeconfig
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Download size={13} />}
+                  disabled={backups.length === 0}
+                  onClick={() => triggerBackupsArchiveDownload(cluster.id)}
+                >
+                  下载归档
+                </Button>
+              </div>
+            </div>
+            <DataTable
+              rows={filteredBackups}
+              getRowKey={(b) => b.rel_path}
+              columns={backupColumns}
+              emptyText="暂无加密备份快照"
+            />
+          </section>
+        </div>
       </StateView>
+
+      <Drawer
+        open={pkiDrawerOpen}
+        onOpenChange={setPkiDrawerOpen}
+        title={`库内托管 PKI · ${cluster.name}`}
+        side="right"
+        widthClass="max-w-3xl"
+      >
+        <DataTable
+          rows={certs}
+          getRowKey={(c) => c.rel_path}
+          columns={certColumns}
+          emptyText="暂无库内托管证书"
+        />
+      </Drawer>
 
       <Dialog
         open={renewOpen}
         onOpenChange={setRenewOpen}
-        title="集群证书滚动续期"
+        title={`滚动续期 · ${cluster.name}`}
         footer={
           <>
             <Button variant="secondary" disabled={renewing} onClick={() => setRenewOpen(false)}>
@@ -596,7 +663,7 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
           </div>
 
           <div className="text-[11px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-            复用现存根 CA 仅续期叶证书；前置自动加密备份旧证书并按 Follower → Leader、非 VIP → VIP 逐台滚动重启，高可用集群业务零中断，全程离线执行。
+            复用根 CA 仅续期叶证书，续期前自动备份旧证书并按节点角色逐台滚动重启。
           </div>
         </div>
       </Dialog>

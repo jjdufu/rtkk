@@ -50,6 +50,8 @@ async fn verify_existing_local_file(dest_path: PathBuf, sha256_opt: Option<Strin
     .unwrap_or(false)
 }
 
+const DOWNLOAD_PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn report_download_progress(
     host: &str,
     task_name: &str,
@@ -116,6 +118,8 @@ async fn download_once(
     let total_bytes = response.content_length();
     let mut downloaded = 0u64;
     let start_time = std::time::Instant::now();
+    let mut last_report_at: Option<std::time::Instant> = None;
+    let mut last_report_pct: Option<u32> = None;
 
     while let Some(chunk) = response
         .chunk()
@@ -129,11 +133,36 @@ async fn download_once(
             .await
             .map_err(|e| format!("failed to write to temp file: {e}"))?;
         downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        let now = std::time::Instant::now();
+        let current_pct = total_bytes.and_then(|total| {
+            (total > 0).then(|| {
+                u32::try_from(downloaded.saturating_mul(100) / total)
+                    .unwrap_or(100)
+                    .min(100)
+            })
+        });
+        let should_report = last_report_at.is_none_or(|prev| {
+            now.duration_since(prev) >= DOWNLOAD_PROGRESS_MIN_INTERVAL
+                || (current_pct == Some(100) && last_report_pct != Some(100))
+        });
+        if should_report {
+            report_download_progress(
+                host,
+                task_name,
+                downloaded,
+                total_bytes,
+                now.duration_since(start_time).as_secs_f64(),
+            );
+            last_report_at = Some(now);
+            last_report_pct = current_pct;
+        }
+    }
+    if downloaded > 0 && last_report_pct != Some(100) {
         report_download_progress(
             host,
             task_name,
             downloaded,
-            total_bytes,
+            total_bytes.or(Some(downloaded)),
             start_time.elapsed().as_secs_f64(),
         );
     }
@@ -153,16 +182,68 @@ async fn download_once(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HttpDownloadOpts {
+    insecure: bool,
+    timeout_secs: u64,
+    attempts: u32,
+}
+
+fn resolve_http_download_opts(rendered: &Value, json_context: &Value) -> HttpDownloadOpts {
+    let image_sync = json_context.get("image_sync");
+
+    let parse_bool = |v: Option<&Value>| -> Option<bool> {
+        match v {
+            Some(Value::Bool(b)) => Some(*b),
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let parse_u64 = |v: Option<&Value>| -> Option<u64> {
+        match v {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+    };
+
+    let insecure = parse_bool(rendered.get("insecure"))
+        .or_else(|| parse_bool(image_sync.and_then(|s| s.get("insecure"))))
+        .unwrap_or(false);
+    let timeout_secs = parse_u64(rendered.get("http_timeout_secs"))
+        .or_else(|| parse_u64(rendered.get("timeout_secs")))
+        .or_else(|| parse_u64(image_sync.and_then(|s| s.get("http_timeout_secs"))))
+        .unwrap_or_else(http_timeout_secs)
+        .max(1);
+    let retries = parse_u64(rendered.get("retries"))
+        .or_else(|| parse_u64(image_sync.and_then(|s| s.get("retries"))))
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(3)
+        .max(1);
+
+    HttpDownloadOpts {
+        insecure,
+        timeout_secs,
+        attempts: retries,
+    }
+}
+
 async fn run_download_loop(
     task: &Task,
     url: &str,
     temp_dest: &Path,
     sha256_opt: Option<&str>,
     context: &gtmpl::Value,
+    opts: HttpDownloadOpts,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(http_timeout_secs()))
+        .timeout(Duration::from_secs(opts.timeout_secs))
+        .danger_accept_invalid_certs(opts.insecure)
         .build()
         .map_err(|e| format!("failed to build http client: {e}"))?;
     let json_context = crate::template::gtmpl_to_json(context);
@@ -172,7 +253,7 @@ async fn run_download_loop(
         .unwrap_or("localhost");
     let task_name = task.name.as_deref().unwrap_or("http_get_file");
 
-    let attempts = 3;
+    let attempts = opts.attempts;
     let mut last_err = String::new();
     for attempt in 1..=attempts {
         match download_once(&client, url, temp_dest, sha256_opt, host, task_name).await {
@@ -262,40 +343,45 @@ async fn check_existing_on_target(
     }
 }
 
+struct LocalDownloadSpec<'a> {
+    url: &'a str,
+    dest: &'a str,
+    sha256: Option<&'a str>,
+    mode: u32,
+    opts: HttpDownloadOpts,
+}
+
 async fn download_to_local_target(
     task: &Task,
     connector: &Connector,
-    url: &str,
-    dest: &str,
-    sha256_opt: Option<&str>,
-    mode: u32,
+    spec: &LocalDownloadSpec<'_>,
     context: &gtmpl::Value,
 ) -> Result<(), TaskModuleError> {
     let (pid, rand_id) = unique_tmp_id();
     let escalated = connector.privilege().is_some_and(|p| p.become_enabled);
     if escalated {
         let tmp_local = std::env::temp_dir().join(format!(".rtkk_http.{pid}.{rand_id}.rtkk.part"));
-        run_download_loop(task, url, &tmp_local, sha256_opt, context)
+        run_download_loop(task, spec.url, &tmp_local, spec.sha256, context, spec.opts)
             .await
             .map_err(TaskModuleError::Message)?;
-        let put_res = atomic_put_local_path(connector, &tmp_local, dest, mode).await;
+        let put_res = atomic_put_local_path(connector, &tmp_local, spec.dest, spec.mode).await;
         let _ = tokio::fs::remove_file(&tmp_local).await;
         return put_res.map_err(TaskModuleError::from_connector);
     }
-    let dest_path = PathBuf::from(dest);
+    let dest_path = PathBuf::from(spec.dest);
     if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| TaskModuleError::Message(format!("failed to create local dir: {e}")))?;
     }
-    let part_path = PathBuf::from(format!("{dest}.rtkk.part.{pid}.{rand_id}"));
-    run_download_loop(task, url, &part_path, sha256_opt, context)
+    let part_path = PathBuf::from(format!("{}.rtkk.part.{pid}.{rand_id}", spec.dest));
+    run_download_loop(task, spec.url, &part_path, spec.sha256, context, spec.opts)
         .await
         .map_err(TaskModuleError::Message)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let perms = std::fs::Permissions::from_mode(mode);
+        let perms = std::fs::Permissions::from_mode(spec.mode);
         if let Err(e) = tokio::fs::set_permissions(&part_path, perms).await {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(TaskModuleError::Message(format!(
@@ -338,6 +424,8 @@ pub(crate) async fn execute_http_get_file(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mode = parse_file_mode(rendered.get("mode"), 0o644)?;
+    let json_context = crate::template::gtmpl_to_json(context);
+    let opts = resolve_http_download_opts(&rendered, &json_context);
 
     if let Some(mode_changed) = check_existing_on_target(connector, dest, sha256_opt, mode).await? {
         return Ok(Some(TaskResult {
@@ -351,13 +439,20 @@ pub(crate) async fn execute_http_get_file(
 
     match connector {
         Connector::Local(_) => {
-            download_to_local_target(task, connector, url, dest, sha256_opt, mode, context).await?;
+            let spec = LocalDownloadSpec {
+                url,
+                dest,
+                sha256: sha256_opt,
+                mode,
+                opts,
+            };
+            download_to_local_target(task, connector, &spec, context).await?;
         }
         Connector::Ssh(_) => {
             let (pid, rand_id) = unique_tmp_id();
             let tmp_local =
                 std::env::temp_dir().join(format!(".rtkk_http.{pid}.{rand_id}.rtkk.part"));
-            run_download_loop(task, url, &tmp_local, sha256_opt, context)
+            run_download_loop(task, url, &tmp_local, sha256_opt, context, opts)
                 .await
                 .map_err(TaskModuleError::Message)?;
             let put_res = atomic_put_local_path(connector, &tmp_local, dest, mode).await;

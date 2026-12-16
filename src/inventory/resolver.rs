@@ -461,6 +461,7 @@ fn resolve_simple_inventory(
         if let Some(a_vars) = all_vars {
             merge_hashmap_vars_sorted(&mut local_obj, a_vars);
         }
+        strip_remote_become_vars(&mut local_obj);
         local_obj.insert(
             "ansible_connection".to_string(),
             Value::String("local".to_string()),
@@ -476,6 +477,24 @@ fn resolve_simple_inventory(
         groups: resolved_groups,
         host_vars,
     })
+}
+
+const REMOTE_BECOME_KEYS: &[&str] = &[
+    "ansible_become",
+    "ansible_become_method",
+    "ansible_become_user",
+    "ansible_become_pass",
+    "ansible_become_password",
+    "become",
+    "become_method",
+    "become_user",
+    "become_pass",
+];
+
+fn strip_remote_become_vars(map: &mut serde_json::Map<String, Value>) {
+    for key in REMOTE_BECOME_KEYS {
+        map.remove(*key);
+    }
 }
 
 fn merge_host_vars(
@@ -522,6 +541,9 @@ fn merge_host_vars(
             }
         }
         if hname == "localhost" {
+            if !explicit_hosts.contains("localhost") {
+                strip_remote_become_vars(&mut merged_obj);
+            }
             merged_obj
                 .entry("ansible_connection".to_string())
                 .or_insert_with(|| Value::String("local".to_string()));

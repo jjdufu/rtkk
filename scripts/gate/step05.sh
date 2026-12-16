@@ -22,11 +22,67 @@ wait_daemon_ready "${GATE_BASE_URL}/api/v1/health" 20
 ADMIN_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
 AUTH_HDR="Authorization: Bearer ${ADMIN_TOKEN}"
 
+CLUSTER_ID_FILE="${GATE_TMP_DIR}/step05.cid"
+
+test_empty_artifacts_scope() {
+  # Cold-start empty DB must return scope="empty" with all zero counts
+  local code
+  code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
+  assert_eq "$code" "200" "cold-start GET /api/v1/artifacts/status must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.scope')" "empty" "cold-start artifacts status must report scope=empty"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.binaries | length')" "0" "cold-start binaries must be empty"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.archives | length')" "0" "cold-start archives must be empty"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.images | length')" "0" "cold-start images must be empty"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_total')" "0" "cold-start binaries_total must be 0"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.images_total')" "0" "cold-start images_total must be 0"
+
+  # Overview downloads summary must also report 0 totals on empty DB
+  local ov_code
+  ov_code="$(http_status GET "${GATE_BASE_URL}/api/v1/system/overview" -H "$AUTH_HDR")"
+  assert_eq "$ov_code" "200" "GET /api/v1/system/overview must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.downloads.binaries_total')" "0" "empty overview binaries_total must be 0"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.downloads.archives_total')" "0" "empty overview archives_total must be 0"
+
+  # Download without cluster_id must be rejected with 400
+  local bad_dl
+  bad_dl="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/download" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" -d '{}')"
+  assert_eq "$bad_dl" "400" "POST /api/v1/artifacts/download without target must return 400"
+
+  # Create a cluster with recommended 14 versions and upload kubectl under v2/<arch>/bin
+  local cls_code cid
+  cls_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"name":"step05-ver-cls","fill_recommended_versions":true}')"
+  assert_eq "$cls_code" "201" "create cluster with recommended versions must return 201"
+  cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+  printf '%s' "$cid" > "$CLUSTER_ID_FILE"
+
+  local tmp_bin="${GATE_TMP_DIR}/dummy-kubectl"
+  printf 'rtkk-dummy-kubectl-binary' > "$tmp_bin"
+  local bin_sha
+  bin_sha="$(sha256_hex "$tmp_bin")"
+
+  local up_code
+  up_code="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=bin&arch=amd64&component=kubectl&version=v1.37.2&sha256=${bin_sha}" \
+    -H "$AUTH_HDR" \
+    --data-binary "@${tmp_bin}")"
+  assert_eq "$up_code" "200" "POST /api/v1/artifacts/upload must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.uploaded')" "true" "upload response must report uploaded=true"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.sha256')" "$bin_sha" "upload response sha256 must match"
+
+  code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status?cluster_id=${cid}" -H "$AUTH_HDR")"
+  assert_eq "$code" "200" "GET /api/v1/artifacts/status?cluster_id must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.scope')" "cluster" "status scope must be cluster"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "1" "uploaded kubectl must increment binaries_ready to 1"
+}
+
 test_artifacts_status_inventory_aligned() {
   local code
   code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
   assert_eq "$code" "200" "GET /api/v1/artifacts/status must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "0" "fresh data_dir must report 0 ready binaries"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.scope')" "cluster" "default reference scope with 1 configured cluster must be cluster"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "1" "uploaded kubectl must remain ready=1"
 
   local bin_total img_total
   bin_total="$(json_field "$GATE_HTTP_BODY" '.summary.binaries_total')"
@@ -35,24 +91,6 @@ test_artifacts_status_inventory_aligned() {
     echo "Unexpected artifact checklist totals: binaries=${bin_total}, images=${img_total}" >&2
     return 1
   fi
-
-  # Upload one binary via streaming POST /api/v1/artifacts/upload and confirm ready=1
-  local tmp_bin="${GATE_TMP_DIR}/dummy-kubectl"
-  printf 'rtkk-dummy-kubectl-binary' > "$tmp_bin"
-  local bin_sha
-  bin_sha="$(sha256_hex "$tmp_bin")"
-
-  local up_code
-  up_code="$(http_status POST "${GATE_BASE_URL}/api/v1/artifacts/upload?category=bin&filename=kubectl&sha256=${bin_sha}" \
-    -H "$AUTH_HDR" \
-    --data-binary "@${tmp_bin}")"
-  assert_eq "$up_code" "200" "POST /api/v1/artifacts/upload must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.uploaded')" "true" "upload response must report uploaded=true"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.sha256')" "$bin_sha" "upload response sha256 must match"
-
-  code="$(http_status GET "${GATE_BASE_URL}/api/v1/artifacts/status" -H "$AUTH_HDR")"
-  assert_eq "$code" "200" "second GET /api/v1/artifacts/status must return 200"
-  assert_eq "$(json_field "$GATE_HTTP_BODY" '.summary.binaries_ready')" "1" "uploaded kubectl must increment binaries_ready to 1"
 }
 
 test_daemon_registry_ping_and_sync() {
@@ -254,7 +292,7 @@ PYEOF
   local ccode cid
   ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
     -H "$AUTH_HDR" -H "Content-Type: application/json" \
-    -d '{"name":"step05-reg"}')"
+    -d '{"name":"step05-reg","fill_recommended_versions":true}')"
   assert_eq "$ccode" "201" "create cluster for step05 must return 201"
   cid="$(json_field "$GATE_HTTP_BODY" '.id')"
 
@@ -297,7 +335,7 @@ PYEOF
   pull_job="$(json_field "$GATE_HTTP_BODY" '.job_id')"
   pull_state="$(wait_job_terminal "$pull_job" "$ADMIN_TOKEN" 20)"
   assert_eq "$pull_state" "succeeded" "registry pull job must succeed"
-  assert_file_exists "${GATE_WORK_DIR}/downloads/images/mock-pause.tar"
+  assert_file_exists "${GATE_WORK_DIR}/downloads/v2/amd64/images/mock-pause/3.10.2/mock-pause.tar"
 
   local push_code push_job push_state
   push_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/registry/push" \
@@ -328,6 +366,7 @@ PYEOF
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.plans[1].target_repository')" "external/team/app" "unlisted host must fall back to external project"
 }
 
+run_assertion "empty-artifacts-scope" test_empty_artifacts_scope
 run_assertion "artifacts-status-inventory-aligned" test_artifacts_status_inventory_aligned
 run_assertion "daemon-registry-ping-and-sync" test_daemon_registry_ping_and_sync
 

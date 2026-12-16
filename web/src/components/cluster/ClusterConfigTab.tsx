@@ -1,16 +1,21 @@
 import {
   Activity,
   CheckCircle2,
+  Code2,
   Copy,
   FileCode2,
+  FileText,
   FileUp,
   KeyRound,
   Layers,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
@@ -28,7 +33,14 @@ import {
   type DerivedClusterVars,
   type HostProbeResult,
 } from "../../lib/api/clusters";
-import type { BecomeMethod, CniPlugin, ConnectorType, RegistryScheme } from "../../lib/api/enums";
+import {
+  STACK_VERSION_FIELDS,
+  type BecomeMethod,
+  type CniPlugin,
+  type ConnectorType,
+  type RegistryScheme,
+} from "../../lib/api/enums";
+import { fetchArtifactSources, type RecommendedVersions } from "../../lib/api/settings";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { expandIpv4Range } from "../../lib/format";
 import { Button, IconButton } from "../primitives/Button";
@@ -36,6 +48,7 @@ import { Checkbox } from "../primitives/Checkbox";
 import { ConfirmModal } from "../primitives/ConfirmModal";
 import { DataTable, type DataTableColumn } from "../primitives/DataTable";
 import { Dialog } from "../primitives/Dialog";
+import { Drawer } from "../primitives/Drawer";
 import { Select, type SelectOption } from "../primitives/Select";
 import { StateView } from "../primitives/StateView";
 import { Switch } from "../primitives/Switch";
@@ -45,6 +58,7 @@ import { TemplatePreviewDrawer } from "./TemplatePreviewDrawer";
 
 export interface ClusterConfigTabProps {
   clusterId: string;
+  view: "nodes" | "config";
   onClusterMutated: () => Promise<void>;
 }
 
@@ -58,7 +72,6 @@ interface HostRow {
 
 type BatchRolePreset = "kube_node" | "kube_control_plane" | "control_and_etcd";
 type RoleGroupKey = "kube_control_plane" | "kube_node" | "etcd";
-type ConfigSection = "topology" | "params" | "yaml";
 
 const BATCH_ROLE_OPTIONS: readonly SelectOption[] = [
   { value: "kube_node", label: "工作节点 (kube_node)" },
@@ -67,8 +80,8 @@ const BATCH_ROLE_OPTIONS: readonly SelectOption[] = [
 ];
 
 const CONNECTOR_OPTIONS: readonly SelectOption[] = [
-  { value: "ssh", label: "SSH (ssh)" },
-  { value: "local", label: "本机 (local)" },
+  { value: "ssh", label: "SSH" },
+  { value: "local", label: "本机" },
 ];
 
 const BECOME_METHOD_OPTIONS: readonly SelectOption[] = [
@@ -77,20 +90,20 @@ const BECOME_METHOD_OPTIONS: readonly SelectOption[] = [
 ];
 
 const REGISTRY_SCHEME_OPTIONS: readonly SelectOption[] = [
-  { value: "auto", label: "自动协商 (auto)" },
-  { value: "https", label: "HTTPS (https)" },
-  { value: "http", label: "HTTP (http)" },
+  { value: "auto", label: "自动协商" },
+  { value: "https", label: "HTTPS" },
+  { value: "http", label: "HTTP" },
 ];
 
 const CNI_OPTIONS: readonly SelectOption[] = [
   { value: "cilium", label: "Cilium" },
-  { value: "custom", label: "自定义 (custom)" },
-  { value: "none", label: "不安装 (none)" },
+  { value: "custom", label: "自定义" },
+  { value: "none", label: "不安装" },
 ];
 
 const CILIUM_ROUTING_MODE_OPTIONS: readonly SelectOption[] = [
-  { value: "tunnel", label: "VXLAN 隧道 (tunnel)" },
-  { value: "native", label: "同二层直连 (native)" },
+  { value: "tunnel", label: "VXLAN 隧道" },
+  { value: "native", label: "同二层直连" },
 ];
 
 const CA_VALIDITY_PRESETS: readonly { readonly value: string; readonly label: string }[] = [
@@ -169,10 +182,13 @@ function cloneDeepRecord(obj: Record<string, unknown>): Record<string, unknown> 
   return JSON.parse(JSON.stringify(obj)) as Record<string, unknown>;
 }
 
-export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigTabProps) {
+export function ClusterConfigTab({
+  clusterId,
+  view,
+  onClusterMutated,
+}: ClusterConfigTabProps) {
   const { pushToast } = useToast();
 
-  const [section, setSection] = useState<ConfigSection>("topology");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -180,8 +196,11 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
   const [inventoryDoc, setInventoryDoc] = useState<Record<string, unknown>>({});
   const [rawYaml, setRawYaml] = useState("");
   const [editMode, setEditMode] = useState<"structured" | "yaml">("structured");
+  const [yamlDrawerOpen, setYamlDrawerOpen] = useState(false);
+  const [manifestsDrawerOpen, setManifestsDrawerOpen] = useState(false);
   const [derived, setDerived] = useState<DerivedClusterVars | null>(null);
   const [secretFingerprints, setSecretFingerprints] = useState<Record<string, string>>({});
+  const [recommendedVersions, setRecommendedVersions] = useState<RecommendedVersions | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
 
   const [hostSearch, setHostSearch] = useState("");
@@ -194,6 +213,9 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
   const [batchRange, setBatchRange] = useState("");
   const [batchRole, setBatchRole] = useState<BatchRolePreset>("kube_node");
   const [ntpDraft, setNtpDraft] = useState("");
+  const [dnsDraft, setDnsDraft] = useState("");
+  const [sshPortDraft, setSshPortDraft] = useState("22");
+  const [dirty, setDirty] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -201,7 +223,6 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
   const [probeOpen, setProbeOpen] = useState(false);
   const [probeResults, setProbeResults] = useState<HostProbeResult[]>([]);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [showManifests, setShowManifests] = useState(false);
 
   // Integrated SSH Key & Registry CA dialogs
   const [sshKeyModalOpen, setSshKeyModalOpen] = useState(false);
@@ -233,6 +254,18 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
         setWarnings(res.warnings);
         const loadedVars = asRecord(res.inventory["vars"]);
         setNtpDraft(asStringArray(loadedVars["ntp_servers"]).join(", "));
+        const loadedDnsServers = asStringArray(loadedVars["dns_servers"]);
+        setDnsDraft(
+          loadedDnsServers.length > 0
+            ? loadedDnsServers.join(", ")
+            : asString(loadedVars["dns_upstream"]),
+        );
+        const loadedPort = asNumber(
+          loadedVars["ansible_port"] ?? loadedVars["ssh_port"],
+          22,
+        );
+        setSshPortDraft(String(loadedPort));
+        setDirty(false);
         setEditMode("structured");
       } catch (err) {
         setError(
@@ -249,7 +282,25 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
 
   useEffect(() => {
     void loadConfig();
+    fetchArtifactSources()
+      .then((res) => setRecommendedVersions(res.recommended_versions))
+      .catch(() => setRecommendedVersions(null));
   }, [loadConfig]);
+
+  const handleFillRecommendedVersions = () => {
+    if (!recommendedVersions) {
+      return;
+    }
+    setInventoryDoc((prev) => {
+      const nextVars = { ...asRecord(prev["vars"]) };
+      for (const field of STACK_VERSION_FIELDS) {
+        nextVars[field.key] = recommendedVersions[field.key];
+      }
+      return { ...prev, vars: nextVars };
+    });
+    setDirty(true);
+    pushToast("info", "已填充推荐版本，保存后生效");
+  };
 
   const varsRec = useMemo(() => asRecord(inventoryDoc["vars"]), [inventoryDoc]);
   const registryRec = useMemo(() => asRecord(varsRec["registry"]), [varsRec]);
@@ -257,20 +308,27 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
   const hostsMap = useMemo(() => asRecord(inventoryDoc["hosts"]), [inventoryDoc]);
   const rolesMap = useMemo(() => asRecord(inventoryDoc["roles"]), [inventoryDoc]);
 
-  const updateVarField = useCallback((key: string, value: unknown) => {
-    setInventoryDoc((prev) => {
-      const next = cloneDeepRecord(prev);
-      const nextVars = asRecord(next["vars"]);
-      if (value === undefined) {
-        delete nextVars[key];
-      } else {
-        nextVars[key] = value;
-      }
-      next["vars"] = nextVars;
-      return next;
-    });
-    setEditMode("structured");
-  }, []);
+  const updateVarField = useCallback(
+    (key: string, value: unknown, removeAliases: readonly string[] = []) => {
+      setInventoryDoc((prev) => {
+        const next = cloneDeepRecord(prev);
+        const nextVars = asRecord(next["vars"]);
+        for (const alias of removeAliases) {
+          delete nextVars[alias];
+        }
+        if (value === undefined) {
+          delete nextVars[key];
+        } else {
+          nextVars[key] = value;
+        }
+        next["vars"] = nextVars;
+        return next;
+      });
+      setDirty(true);
+      setEditMode("structured");
+    },
+    [],
+  );
 
   const updateNestedVarField = useCallback((sectionKey: string, key: string, value: unknown) => {
     setInventoryDoc((prev) => {
@@ -286,6 +344,7 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
       next["vars"] = nextVars;
       return next;
     });
+    setDirty(true);
     setEditMode("structured");
   }, []);
 
@@ -303,7 +362,9 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
         isWorker: workerSet.has(hostname),
         isEtcd: etcdSet.has(hostname),
       }))
-      .sort((a, b) => a.hostname.localeCompare(b.hostname));
+      .sort((a, b) =>
+        a.hostname.localeCompare(b.hostname, undefined, { numeric: true, sensitivity: "base" }),
+      );
   }, [hostsMap, rolesMap]);
 
   const hostSelectOptions = useMemo<SelectOption[]>(
@@ -356,6 +417,7 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
       next["roles"] = nextRoles;
       return next;
     });
+    setDirty(true);
     setEditMode("structured");
   };
 
@@ -448,17 +510,18 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
     });
   };
 
-  const buildPayload = (): ClusterConfigWritePayload => {
-    if (editMode === "yaml") {
+  const buildPayload = (explicitMode?: "structured" | "yaml"): ClusterConfigWritePayload => {
+    const modeToUse = explicitMode ?? editMode;
+    if (modeToUse === "yaml") {
       return { mode: "yaml", raw_yaml: rawYaml };
     }
     return { mode: "structured", inventory: inventoryDoc };
   };
 
-  const handleValidate = async () => {
+  const handleValidate = async (explicitMode?: "structured" | "yaml") => {
     setValidating(true);
     try {
-      const res = await validateClusterConfig(clusterId, buildPayload());
+      const res = await validateClusterConfig(clusterId, buildPayload(explicitMode));
       setDerived(res.derived);
       setWarnings(res.warnings);
       pushToast(
@@ -474,15 +537,18 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
     }
   };
 
-  const handleSave = async () => {
+  const handleSave = async (explicitMode?: "structured" | "yaml") => {
     setSaving(true);
     try {
-      const res = await saveClusterConfig(clusterId, buildPayload());
+      const res = await saveClusterConfig(clusterId, buildPayload(explicitMode));
       setConfigured(res.configured);
       setDerived(res.derived);
       setSecretFingerprints(res.secret_fingerprints);
       setWarnings(res.warnings);
       await Promise.all([loadConfig(true), onClusterMutated()]);
+      if (explicitMode === "yaml") {
+        setYamlDrawerOpen(false);
+      }
       pushToast("success", `配置已保存 (r${res.revision})`);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "配置保存失败");
@@ -601,12 +667,14 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
     {
       key: "hostname",
       header: "主机名",
+      widthClass: "whitespace-nowrap",
       render: (r) => <span className="font-mono-code text-xs font-medium">{r.hostname}</span>,
     },
     {
       key: "ip",
       header: "IP 地址",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (r) => <span className="font-mono-code text-xs">{r.ip}</span>,
     },
     {
@@ -633,11 +701,11 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
     },
     {
       key: "etcd",
-      header: "etcd",
+      header: "Etcd",
       render: (r) => (
         <Checkbox
           checked={r.isEtcd}
-          ariaLabel={`${r.hostname} etcd`}
+          ariaLabel={`${r.hostname} Etcd`}
           onChange={(v) => handleToggleHostRole(r.hostname, "etcd", v)}
         />
       ),
@@ -646,6 +714,7 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
       key: "actions",
       header: "操作",
       align: "right",
+      widthClass: "whitespace-nowrap",
       render: (r) => (
         <Button
           variant="ghost"
@@ -720,77 +789,154 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 pb-14">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { key: "topology", label: "节点拓扑", count: hostRows.length },
-              { key: "params", label: "连接与参数" },
-              { key: "yaml", label: "YAML 源码" },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              data-active={section === item.key ? "true" : "false"}
-              onClick={() => setSection(item.key)}
-              className="rtkk-chip h-7 px-2.5 text-xs"
-            >
-              <span>{item.label}</span>
-              {"count" in item ? (
-                <span className="font-mono-code tabular-nums opacity-75">{item.count}</span>
+        {view === "nodes" ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <div className="relative w-44 sm:w-56">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <input
+                  id="cluster-host-search"
+                  name="cluster_host_search"
+                  type="search"
+                  value={hostSearch}
+                  onChange={(e) => setHostSearch(e.target.value)}
+                  placeholder="master-1 / 192.168.26.31"
+                  aria-label="筛选节点"
+                  className="park-input w-full h-7 text-xs pl-8"
+                />
+              </div>
+              <span className="text-xs font-mono-code tabular-nums shrink-0" style={{ color: "var(--text-muted)" }}>
+                共 {hostRows.length} 台
+                {selectedHosts.size > 0 ? ` · 已选 ${selectedHosts.size}` : ""}
+              </span>
+              {dirty ? <span className="park-badge park-badge-warn">未保存</span> : null}
+              {!configured ? (
+                <span className="park-badge park-badge-warn">
+                  缺项: {readinessMissing.join(" / ") || "拓扑未完备"}
+                </span>
               ) : null}
-            </button>
-          ))}
-          {!configured ? (
-            <span className="park-badge park-badge-warn ml-1">
-              缺项: {readinessMissing.join(" / ") || "拓扑未完备"}
-            </span>
-          ) : null}
-        </div>
+            </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<FileCode2 size={13} />}
-            disabled={hostRows.length === 0}
-            onClick={() => setPreviewOpen(true)}
-          >
-            预览渲染
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<CheckCircle2 size={13} />}
-            disabled={validating}
-            onClick={() => void handleValidate()}
-          >
-            {validating ? "校验中…" : "校验拓扑"}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Activity size={13} />}
-            disabled={probing || hostRows.length === 0}
-            onClick={() => void handleProbe()}
-          >
-            {probing ? "探测中…" : "探测主机"}
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Save size={13} />}
-            disabled={saving}
-            onClick={() => void handleSave()}
-          >
-            {saving ? "保存中…" : "保存配置"}
-          </Button>
-          <IconButton size="sm" aria-label="重新加载" title="重新加载" onClick={() => void loadConfig()}>
-            <RefreshCw size={13} />
-          </IconButton>
-        </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Layers size={13} />}
+                onClick={() => setBatchAddOpen(true)}
+              >
+                批量生成
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Plus size={13} />}
+                onClick={() => setSingleAddOpen(true)}
+              >
+                添加节点
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Activity size={13} />}
+                disabled={probing || hostRows.length === 0}
+                onClick={() => void handleProbe()}
+              >
+                {probing
+                  ? "探测中…"
+                  : selectedHosts.size > 0
+                    ? `探测 (${selectedHosts.size})`
+                    : "探测主机"}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<CheckCircle2 size={13} />}
+                disabled={validating}
+                onClick={() => void handleValidate("structured")}
+              >
+                {validating ? "校验中…" : "校验拓扑"}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Save size={13} />}
+                disabled={saving}
+                onClick={() => void handleSave("structured")}
+              >
+                {saving ? "保存中…" : "保存配置"}
+              </Button>
+              <IconButton size="sm" aria-label="重新加载" title="重新加载" onClick={() => void loadConfig()}>
+                <RefreshCw size={13} />
+              </IconButton>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={`park-badge ${configured ? "park-badge-ok" : "park-badge-warn"}`}>
+                {configured ? "配置就绪" : `缺项: ${readinessMissing.join(" / ") || "拓扑未完备"}`}
+              </span>
+              {dirty ? <span className="park-badge park-badge-warn">未保存</span> : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<FileText size={13} />}
+                onClick={() => setManifestsDrawerOpen(true)}
+                data-testid="custom-manifests-drawer-btn"
+              >
+                自定义清单
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Code2 size={13} />}
+                onClick={() => setYamlDrawerOpen(true)}
+                data-testid="raw-yaml-drawer-btn"
+              >
+                YAML 源码
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<FileCode2 size={13} />}
+                disabled={hostRows.length === 0}
+                onClick={() => setPreviewOpen(true)}
+              >
+                预览渲染
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<CheckCircle2 size={13} />}
+                disabled={validating}
+                onClick={() => void handleValidate("structured")}
+              >
+                {validating ? "校验中…" : "校验拓扑"}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Save size={13} />}
+                disabled={saving}
+                onClick={() => void handleSave("structured")}
+              >
+                {saving ? "保存中…" : "保存配置"}
+              </Button>
+              <IconButton size="sm" aria-label="重新加载" title="重新加载" onClick={() => void loadConfig()}>
+                <RefreshCw size={13} />
+              </IconButton>
+            </div>
+          </>
+        )}
       </div>
 
       {warnings.length > 0 ? (
@@ -814,43 +960,8 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
       ) : null}
 
       <StateView loading={loading} error={error} onRetry={() => void loadConfig()}>
-        {section === "topology" ? (
-          <div className="space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <input
-                  type="search"
-                  value={hostSearch}
-                  onChange={(e) => setHostSearch(e.target.value)}
-                  placeholder="主机名 / IP"
-                  aria-label="筛选节点"
-                  className="park-input w-56"
-                />
-                <span className="text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-                  共 {hostRows.length} 台
-                  {selectedHosts.size > 0 ? ` · 已选 ${selectedHosts.size} 台` : ""}
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Layers size={13} />}
-                  onClick={() => setBatchAddOpen(true)}
-                >
-                  批量生成
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Plus size={13} />}
-                  onClick={() => setSingleAddOpen(true)}
-                >
-                  添加节点
-                </Button>
-              </div>
-            </div>
-
+        {view === "nodes" ? (
+          <div className="space-y-3">
             <DataTable
               rows={visibleHostRows}
               getRowKey={(r) => r.hostname}
@@ -883,368 +994,570 @@ export function ClusterConfigTab({ clusterId, onClusterMutated }: ClusterConfigT
               </div>
             ) : null}
           </div>
-        ) : section === "params" ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        ) : (
+          <div className="space-y-4">
             <div className="park-card p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">SSH 连接与认证</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold">组件版本 (14 项)</span>
                 <Button
                   variant="secondary"
                   size="sm"
-                  icon={<KeyRound size={12} />}
-                  onClick={() => setSshKeyModalOpen(true)}
-                  data-testid="manage-ssh-key-btn"
+                  icon={<Sparkles size={13} />}
+                  disabled={!recommendedVersions}
+                  onClick={handleFillRecommendedVersions}
+                  data-testid="fill-recommended-versions-btn"
                 >
-                  {sshFp ? `SSH 私钥 · 已托管` : "配置 SSH 私钥"}
+                  推荐版本
                 </Button>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Select
-                  label="连接器"
-                  value={asString(varsRec["connector"], "ssh")}
-                  options={CONNECTOR_OPTIONS}
-                  onChange={(v) => updateVarField("connector", v as ConnectorType)}
-                />
-                <div>
-                  <label className="block mb-1 text-xs font-medium">SSH 端口</label>
-                  <input
-                    type="number"
-                    value={asNumber(varsRec["ssh_port"], 22)}
-                    onChange={(e) =>
-                      updateVarField("ssh_port", Number.parseInt(e.target.value || "22", 10))
-                    }
-                    placeholder="22"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">SSH 用户</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["ssh_user"])}
-                    onChange={(e) => updateVarField("ssh_user", e.target.value)}
-                    placeholder="root"
-                    className="park-input font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">SSH 密码</label>
-                  <input
-                    type="password"
-                    value={asString(varsRec["ssh_password"])}
-                    onChange={(e) => updateVarField("ssh_password", e.target.value)}
-                    placeholder="••••••••"
-                    autoComplete="new-password"
-                    className="park-input font-mono-code"
-                  />
-                </div>
-                <Select
-                  label="提权方式"
-                  value={asString(varsRec["become_method"], "sudo")}
-                  options={BECOME_METHOD_OPTIONS}
-                  onChange={(v) => updateVarField("become_method", v as BecomeMethod)}
-                />
-                <div>
-                  <label className="block mb-1 text-xs font-medium">提权密码</label>
-                  <input
-                    type="password"
-                    value={asString(varsRec["become_password"])}
-                    onChange={(e) => updateVarField("become_password", e.target.value)}
-                    placeholder="••••••••"
-                    autoComplete="new-password"
-                    className="park-input font-mono-code"
-                  />
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+                {STACK_VERSION_FIELDS.map((field) => {
+                  const explicit = asString(varsRec[field.key]);
+                  return (
+                    <div key={field.key}>
+                      <label
+                        htmlFor={`cluster-ver-${field.key}`}
+                        className="block mb-1 text-xs font-medium truncate"
+                      >
+                        {field.label}
+                      </label>
+                      <input
+                        id={`cluster-ver-${field.key}`}
+                        type="text"
+                        value={explicit}
+                        onChange={(e) =>
+                          updateVarField(field.key, e.target.value ? e.target.value : undefined)
+                        }
+                        placeholder={field.placeholder}
+                        title={explicit || field.placeholder}
+                        className="park-input font-mono-code tabular-nums"
+                      />
+                    </div>
+                  );
+                })}
               </div>
-              <Switch
-                checked={asBool(varsRec["become"], false)}
-                onChange={(v) => updateVarField("become", v)}
-                label="启用提权 (become)"
-              />
             </div>
 
-            <div className="park-card p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">私有镜像仓库</span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<ShieldCheck size={12} />}
-                  onClick={() => setCaModalOpen(true)}
-                  data-testid="manage-registry-ca-btn"
-                >
-                  {caFp ? "私库 CA · 已托管" : "配置私库 CA"}
-                </Button>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <div className="space-y-4">
+                <div className="park-card p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">SSH 连接与认证</span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<KeyRound size={12} />}
+                      onClick={() => setSshKeyModalOpen(true)}
+                      data-testid="manage-ssh-key-btn"
+                    >
+                      {sshFp ? "SSH 私钥 · 已托管" : "配置 SSH 私钥"}
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Select
+                      label="连接器"
+                      value={asString(
+                        varsRec["ansible_connection"] ??
+                          varsRec["connector_type"] ??
+                          varsRec["connector"],
+                        "ssh",
+                      )}
+                      options={CONNECTOR_OPTIONS}
+                      onChange={(v) =>
+                        updateVarField("ansible_connection", v as ConnectorType, [
+                          "connector",
+                          "connector_type",
+                        ])
+                      }
+                    />
+                    <div>
+                      <label htmlFor="studio-ssh-port" className="block mb-1 text-xs font-medium">
+                        SSH 端口
+                      </label>
+                      <input
+                        id="studio-ssh-port"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={sshPortDraft}
+                        onChange={(e) => {
+                          setSshPortDraft(e.target.value);
+                          const parsed = Number.parseInt(e.target.value.trim(), 10);
+                          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535) {
+                            updateVarField("ansible_port", parsed, ["ssh_port"]);
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = Number.parseInt(sshPortDraft.trim(), 10);
+                          const finalPort =
+                            Number.isFinite(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 22;
+                          setSshPortDraft(String(finalPort));
+                          updateVarField("ansible_port", finalPort, ["ssh_port"]);
+                        }}
+                        placeholder="22"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-ssh-user" className="block mb-1 text-xs font-medium">
+                        SSH 用户
+                      </label>
+                      <input
+                        id="studio-ssh-user"
+                        type="text"
+                        value={asString(varsRec["ansible_user"] ?? varsRec["ssh_user"])}
+                        onChange={(e) =>
+                          updateVarField("ansible_user", e.target.value, ["ssh_user"])
+                        }
+                        placeholder="root"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-ssh-pass" className="block mb-1 text-xs font-medium">
+                        SSH 密码
+                      </label>
+                      <input
+                        id="studio-ssh-pass"
+                        type="password"
+                        value={asString(varsRec["ansible_ssh_pass"] ?? varsRec["ssh_password"])}
+                        onChange={(e) =>
+                          updateVarField("ansible_ssh_pass", e.target.value, ["ssh_password"])
+                        }
+                        placeholder="••••••••"
+                        autoComplete="new-password"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <Select
+                      label="提权方式"
+                      value={asString(
+                        varsRec["ansible_become_method"] ?? varsRec["become_method"],
+                        "sudo",
+                      )}
+                      options={BECOME_METHOD_OPTIONS}
+                      onChange={(v) =>
+                        updateVarField("ansible_become_method", v as BecomeMethod, [
+                          "become_method",
+                        ])
+                      }
+                    />
+                    <div>
+                      <label htmlFor="studio-become-pass" className="block mb-1 text-xs font-medium">
+                        提权密码
+                      </label>
+                      <input
+                        id="studio-become-pass"
+                        type="password"
+                        value={asString(
+                          varsRec["ansible_become_pass"] ??
+                            varsRec["ansible_become_password"] ??
+                            varsRec["become_pass"] ??
+                            varsRec["become_password"],
+                        )}
+                        onChange={(e) =>
+                          updateVarField("ansible_become_pass", e.target.value, [
+                            "become_password",
+                            "become_pass",
+                            "ansible_become_password",
+                          ])
+                        }
+                        placeholder="••••••••"
+                        autoComplete="new-password"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                  </div>
+                  <Switch
+                    checked={asBool(varsRec["ansible_become"] ?? varsRec["become"], false)}
+                    onChange={(v) => updateVarField("ansible_become", v, ["become"])}
+                    label="启用提权"
+                  />
+                </div>
+
+                <div className="park-card p-4 space-y-3">
+                  <div className="text-xs font-semibold">集群网络与时钟</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="studio-cp-endpoint" className="block mb-1 text-xs font-medium">
+                        控制面端点
+                      </label>
+                      <input
+                        id="studio-cp-endpoint"
+                        type="text"
+                        value={asString(varsRec["control_plane_endpoint"])}
+                        onChange={(e) => updateVarField("control_plane_endpoint", e.target.value)}
+                        placeholder="192.168.10.10:6443"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-vip-iface" className="block mb-1 text-xs font-medium">
+                        VIP 网卡
+                      </label>
+                      <input
+                        id="studio-vip-iface"
+                        type="text"
+                        value={asString(varsRec["vip_interface"])}
+                        onChange={(e) => updateVarField("vip_interface", e.target.value)}
+                        placeholder="auto"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-pod-cidr" className="block mb-1 text-xs font-medium">
+                        Pod CIDR
+                      </label>
+                      <input
+                        id="studio-pod-cidr"
+                        type="text"
+                        value={asString(varsRec["pod_subnet"])}
+                        onChange={(e) => updateVarField("pod_subnet", e.target.value)}
+                        placeholder="10.233.0.0/18"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-svc-cidr" className="block mb-1 text-xs font-medium">
+                        Service CIDR
+                      </label>
+                      <input
+                        id="studio-svc-cidr"
+                        type="text"
+                        value={asString(varsRec["service_subnet"])}
+                        onChange={(e) => updateVarField("service_subnet", e.target.value)}
+                        placeholder="10.233.64.0/18"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <Select
+                      label="CNI 插件"
+                      value={asString(varsRec["cni_plugin"], "cilium")}
+                      options={CNI_OPTIONS}
+                      onChange={(v) => updateVarField("cni_plugin", v as CniPlugin)}
+                    />
+                    <Select
+                      label="Cilium 路由模式"
+                      value={asString(varsRec["cilium_routing_mode"], "tunnel")}
+                      options={CILIUM_ROUTING_MODE_OPTIONS}
+                      onChange={(v) => updateVarField("cilium_routing_mode", v)}
+                    />
+                    <div>
+                      <label htmlFor="studio-ntp-servers" className="block mb-1 text-xs font-medium">
+                        NTP 服务器
+                      </label>
+                      <input
+                        id="studio-ntp-servers"
+                        type="text"
+                        value={ntpDraft}
+                        onChange={(e) => {
+                          setNtpDraft(e.target.value);
+                          const list = e.target.value
+                            .split(/[\s,]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateVarField("ntp_servers", list);
+                        }}
+                        placeholder="192.168.10.1, ntp.internal"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="studio-dns-servers" className="block mb-1 text-xs font-medium">
+                        DNS 服务器
+                      </label>
+                      <input
+                        id="studio-dns-servers"
+                        type="text"
+                        value={dnsDraft}
+                        onChange={(e) => {
+                          setDnsDraft(e.target.value);
+                          const list = e.target.value
+                            .split(/[\s,]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          updateVarField("dns_servers", list);
+                          updateVarField("dns_upstream", list[0] ?? "");
+                        }}
+                        placeholder="192.168.26.1, 223.5.5.5"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 pt-1">
+                      <Switch
+                        checked={asBool(varsRec["require_time_sync"], false)}
+                        onChange={(v) => updateVarField("require_time_sync", v)}
+                        label="强制校验 NTP 同步"
+                        description="开启后在预检与加固阶段要求时钟已同步，未同步则阻断执行"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block mb-1 text-xs font-medium">私库地址</label>
-                  <input
-                    type="text"
-                    value={asString(registryRec["url"])}
-                    onChange={(e) => updateNestedVarField("registry", "url", e.target.value)}
-                    placeholder="192.168.10.50:5000/rtkk"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <Select
-                  label="协议方案"
-                  value={asString(registryRec["scheme"], "auto")}
-                  options={REGISTRY_SCHEME_OPTIONS}
-                  onChange={(v) => updateNestedVarField("registry", "scheme", v as RegistryScheme)}
-                />
-                <div>
-                  <label className="block mb-1 text-xs font-medium">私库用户</label>
-                  <input
-                    type="text"
-                    value={asString(registryRec["username"])}
-                    onChange={(e) => updateNestedVarField("registry", "username", e.target.value)}
-                    placeholder="admin"
-                    className="park-input font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">私库密码</label>
-                  <input
-                    type="password"
-                    value={asString(registryRec["password"])}
-                    onChange={(e) => updateNestedVarField("registry", "password", e.target.value)}
-                    placeholder="••••••••"
-                    autoComplete="new-password"
-                    className="park-input font-mono-code"
-                  />
-                </div>
-                <div className="flex items-end pb-1">
+
+              <div className="space-y-4">
+                <div className="park-card p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">私有镜像仓库</span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<ShieldCheck size={12} />}
+                      onClick={() => setCaModalOpen(true)}
+                      data-testid="manage-registry-ca-btn"
+                    >
+                      {caFp ? "私库 CA · 已托管" : "配置私库 CA"}
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="sm:col-span-2">
+                      <label htmlFor="studio-registry-url" className="block mb-1 text-xs font-medium">
+                        私库地址
+                      </label>
+                      <input
+                        id="studio-registry-url"
+                        type="text"
+                        value={asString(registryRec["url"])}
+                        onChange={(e) => updateNestedVarField("registry", "url", e.target.value)}
+                        placeholder="192.168.10.50:5000/rtkk"
+                        className="park-input tabular-nums font-mono-code"
+                      />
+                    </div>
+                    <Select
+                      label="协议方案"
+                      value={asString(registryRec["scheme"], "auto")}
+                      options={REGISTRY_SCHEME_OPTIONS}
+                      onChange={(v) => updateNestedVarField("registry", "scheme", v as RegistryScheme)}
+                    />
+                    <div>
+                      <label htmlFor="studio-registry-user" className="block mb-1 text-xs font-medium">
+                        私库用户
+                      </label>
+                      <input
+                        id="studio-registry-user"
+                        type="text"
+                        value={asString(registryRec["username"])}
+                        onChange={(e) =>
+                          updateNestedVarField("registry", "username", e.target.value)
+                        }
+                        placeholder="admin"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label htmlFor="studio-registry-pass" className="block mb-1 text-xs font-medium">
+                        私库密码
+                      </label>
+                      <input
+                        id="studio-registry-pass"
+                        type="password"
+                        value={asString(registryRec["password"])}
+                        onChange={(e) =>
+                          updateNestedVarField("registry", "password", e.target.value)
+                        }
+                        placeholder="••••••••"
+                        autoComplete="new-password"
+                        className="park-input font-mono-code"
+                      />
+                    </div>
+                  </div>
                   <Switch
                     checked={asBool(registryRec["insecure"], false)}
                     onChange={(v) => updateNestedVarField("registry", "insecure", v)}
                     label="跳过私库 TLS 校验"
                   />
                 </div>
-              </div>
-            </div>
 
-            <div className="park-card p-4 space-y-3">
-              <div className="text-xs font-semibold">集群网络与证书有效期</div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block mb-1 text-xs font-medium">控制面端点</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["control_plane_endpoint"])}
-                    onChange={(e) => updateVarField("control_plane_endpoint", e.target.value)}
-                    placeholder="192.168.10.10:6443"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">Kubernetes 版本</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["kube_version"])}
-                    onChange={(e) => updateVarField("kube_version", e.target.value)}
-                    placeholder="v1.37.2"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">Pod CIDR</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["pod_subnet"])}
-                    onChange={(e) => updateVarField("pod_subnet", e.target.value)}
-                    placeholder="10.233.0.0/18"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">Service CIDR</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["service_subnet"])}
-                    onChange={(e) => updateVarField("service_subnet", e.target.value)}
-                    placeholder="10.233.64.0/18"
-                    className="park-input tabular-nums font-mono-code"
-                  />
-                </div>
-                <Select
-                  label="CNI 插件"
-                  value={asString(varsRec["cni_plugin"], "cilium")}
-                  options={CNI_OPTIONS}
-                  onChange={(v) => updateVarField("cni_plugin", v as CniPlugin)}
-                />
-                <Select
-                  label="Cilium 路由模式"
-                  value={asString(varsRec["cilium_routing_mode"], "tunnel")}
-                  options={CILIUM_ROUTING_MODE_OPTIONS}
-                  onChange={(v) => updateVarField("cilium_routing_mode", v)}
-                />
-                <div>
-                  <label className="block mb-1 text-xs font-medium">VIP 网卡</label>
-                  <input
-                    type="text"
-                    value={asString(varsRec["vip_interface"])}
-                    onChange={(e) => updateVarField("vip_interface", e.target.value)}
-                    placeholder="auto"
-                    className="park-input font-mono-code"
-                  />
-                  <div className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    留空按节点 IP 自动探测
+                <div className="park-card p-4 space-y-3">
+                  <div className="text-xs font-semibold">证书有效期</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label htmlFor="studio-ca-validity" className="block text-xs font-medium">
+                        CA 有效期
+                      </label>
+                      <input
+                        id="studio-ca-validity"
+                        type="text"
+                        value={asString(varsRec["ca_cert_validity"], "867240h")}
+                        onChange={(e) => updateVarField("ca_cert_validity", e.target.value)}
+                        placeholder="867240h / 30y / 10y"
+                        className="park-input font-mono-code tabular-nums"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {CA_VALIDITY_PRESETS.map((p) => (
+                          <button
+                            key={p.value}
+                            type="button"
+                            data-active={
+                              asString(varsRec["ca_cert_validity"], "867240h") === p.value
+                                ? "true"
+                                : "false"
+                            }
+                            onClick={() => updateVarField("ca_cert_validity", p.value)}
+                            className="rtkk-chip"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label htmlFor="studio-leaf-validity" className="block text-xs font-medium">
+                        叶证书有效期
+                      </label>
+                      <input
+                        id="studio-leaf-validity"
+                        type="text"
+                        value={asString(varsRec["cert_validity"], "867240h")}
+                        onChange={(e) => updateVarField("cert_validity", e.target.value)}
+                        placeholder="867240h / 3y / 1y"
+                        className="park-input font-mono-code tabular-nums"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {LEAF_VALIDITY_PRESETS.map((p) => (
+                          <button
+                            key={p.value}
+                            type="button"
+                            data-active={
+                              asString(varsRec["cert_validity"], "867240h") === p.value
+                                ? "true"
+                                : "false"
+                            }
+                            onClick={() => updateVarField("cert_validity", p.value)}
+                            className="rtkk-chip"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <label className="block mb-1 text-xs font-medium">NTP 服务器</label>
-                  <input
-                    type="text"
-                    value={ntpDraft}
-                    onChange={(e) => {
-                      setNtpDraft(e.target.value);
-                      const list = e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      updateVarField("ntp_servers", list);
-                    }}
-                    placeholder="192.168.10.1, ntp.internal"
-                    className="park-input font-mono-code"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <Switch
-                    checked={asBool(varsRec["require_time_sync"], false)}
-                    onChange={(v) => updateVarField("require_time_sync", v)}
-                    label="强制校验 NTP 同步"
-                    description="开启后在预检与加固阶段要求时钟已同步，未同步则阻断执行"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="studio-ca-validity" className="block text-xs font-medium">
-                    CA 有效期
-                  </label>
-                  <input
-                    id="studio-ca-validity"
-                    type="text"
-                    value={asString(varsRec["ca_cert_validity"], "867240h")}
-                    onChange={(e) => updateVarField("ca_cert_validity", e.target.value)}
-                    placeholder="867240h / 30y / 10y"
-                    className="park-input font-mono-code tabular-nums"
-                  />
-                  <div className="flex flex-wrap gap-1">
-                    {CA_VALIDITY_PRESETS.map((p) => (
-                      <button
-                        key={p.value}
-                        type="button"
-                        data-active={
-                          asString(varsRec["ca_cert_validity"], "867240h") === p.value
-                            ? "true"
-                            : "false"
-                        }
-                        onClick={() => updateVarField("ca_cert_validity", p.value)}
-                        className="rtkk-chip"
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="studio-leaf-validity" className="block text-xs font-medium">
-                    叶证书有效期
-                  </label>
-                  <input
-                    id="studio-leaf-validity"
-                    type="text"
-                    value={asString(varsRec["cert_validity"], "867240h")}
-                    onChange={(e) => updateVarField("cert_validity", e.target.value)}
-                    placeholder="867240h / 3y / 1y"
-                    className="park-input font-mono-code tabular-nums"
-                  />
-                  <div className="flex flex-wrap gap-1">
-                    {LEAF_VALIDITY_PRESETS.map((p) => (
-                      <button
-                        key={p.value}
-                        type="button"
-                        data-active={
-                          asString(varsRec["cert_validity"], "867240h") === p.value
-                            ? "true"
-                            : "false"
-                        }
-                        onClick={() => updateVarField("cert_validity", p.value)}
-                        className="rtkk-chip"
-                      >
-                        {p.label}
-                      </button>
-                    ))}
+
+                <div className="park-card p-4 space-y-3">
+                  <div className="text-xs font-semibold">内置扩展组件</div>
+                  <div className="space-y-3">
+                    <Switch
+                      checked={asBool(addonsRec["nodelocaldns"], true)}
+                      onChange={(v) => updateNestedVarField("addons", "nodelocaldns", v)}
+                      label="NodeLocalDNS"
+                    />
+                    <Switch
+                      checked={asBool(addonsRec["openebs_localpv"], true)}
+                      onChange={(v) => updateNestedVarField("addons", "openebs_localpv", v)}
+                      label="OpenEBS LocalPV"
+                    />
+                    <Switch
+                      checked={asBool(addonsRec["metrics_server"], false)}
+                      onChange={(v) => updateNestedVarField("addons", "metrics_server", v)}
+                      label="Metrics Server"
+                    />
                   </div>
                 </div>
               </div>
             </div>
-
-            <div className="park-card p-4 space-y-3">
-              <div className="text-xs font-semibold">内置扩展组件</div>
-              <div className="space-y-3">
-                <Switch
-                  checked={asBool(addonsRec["nodelocaldns"], true)}
-                  onChange={(v) => updateNestedVarField("addons", "nodelocaldns", v)}
-                  label="NodeLocalDNS"
-                />
-                <Switch
-                  checked={asBool(addonsRec["openebs_localpv"], true)}
-                  onChange={(v) => updateNestedVarField("addons", "openebs_localpv", v)}
-                  label="OpenEBS LocalPV"
-                />
-                <Switch
-                  checked={asBool(addonsRec["metrics_server"], false)}
-                  onChange={(v) => updateNestedVarField("addons", "metrics_server", v)}
-                  label="Metrics Server"
-                />
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            <div className="park-card p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-mono-code" style={{ color: "var(--text-muted)" }}>
-                  脱敏 YAML（保存后自动同步结构化表单）
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setShowManifests((v) => !v)}
-                  >
-                    {showManifests ? "收起自定义清单" : "自定义清单"}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon={<Copy size={13} />}
-                    onClick={() =>
-                      void copyTextToClipboard(rawYaml).then((ok) =>
-                        pushToast(ok ? "success" : "error", ok ? "已复制" : "复制失败"),
-                      )
-                    }
-                  >
-                    复制
-                  </Button>
-                </div>
-              </div>
-              <textarea
-                rows={20}
-                value={rawYaml}
-                onChange={(e) => {
-                  setRawYaml(e.target.value);
-                  setEditMode("yaml");
-                }}
-                className="park-textarea"
-              />
-            </div>
-
-            {showManifests ? <ClusterManifestsPanel clusterId={clusterId} /> : null}
           </div>
         )}
       </StateView>
+
+      {dirty ? (
+        <div
+          className="fixed bottom-4 right-5 z-40 park-card px-3.5 py-2 shadow-lg flex items-center gap-2.5 text-xs"
+          style={{
+            borderColor: "var(--status-warn-border)",
+            backgroundColor: "var(--card)",
+          }}
+          data-testid="floating-save-bar"
+        >
+          <span style={{ color: "var(--status-warn-fg)" }} className="font-medium">
+            存在未保存修改
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={<RotateCcw size={12} />}
+            disabled={saving}
+            onClick={() => void loadConfig()}
+          >
+            放弃
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Save size={12} />}
+            disabled={saving}
+            onClick={() => void handleSave("structured")}
+          >
+            {saving ? "保存中…" : "保存配置"}
+          </Button>
+        </div>
+      ) : null}
+
+      <Drawer
+        open={yamlDrawerOpen}
+        onOpenChange={setYamlDrawerOpen}
+        title="YAML 源码（脱敏）"
+        side="right"
+        widthClass="max-w-3xl"
+      >
+        <div className="space-y-3 h-full flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Copy size={13} />}
+              onClick={() =>
+                void copyTextToClipboard(rawYaml).then((ok) =>
+                  pushToast(ok ? "success" : "error", ok ? "已复制" : "复制失败"),
+                )
+              }
+            >
+              复制
+            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<CheckCircle2 size={13} />}
+                disabled={validating}
+                onClick={() => void handleValidate("yaml")}
+              >
+                {validating ? "校验中…" : "校验"}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Save size={13} />}
+                disabled={saving}
+                onClick={() => void handleSave("yaml")}
+              >
+                {saving ? "保存中…" : "保存源码"}
+              </Button>
+            </div>
+          </div>
+          <textarea
+            id="cluster-raw-yaml"
+            aria-label="脱敏 YAML"
+            value={rawYaml}
+            onChange={(e) => {
+              setRawYaml(e.target.value);
+              setDirty(true);
+              setEditMode("yaml");
+            }}
+            className="park-textarea flex-1 min-h-[420px] resize-none"
+          />
+        </div>
+      </Drawer>
+
+      <Drawer
+        open={manifestsDrawerOpen}
+        onOpenChange={setManifestsDrawerOpen}
+        title="自定义清单"
+        side="right"
+        widthClass="max-w-3xl"
+      >
+        <ClusterManifestsPanel clusterId={clusterId} />
+      </Drawer>
 
       <TemplatePreviewDrawer
         open={previewOpen}

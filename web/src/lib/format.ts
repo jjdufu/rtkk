@@ -21,11 +21,16 @@ export function formatDurationMs(ms: number | null | undefined): string {
     return `${Math.round(ms)} ms`;
   }
   const secs = ms / 1000;
-  if (secs < 60) {
-    return `${secs.toFixed(1)} s`;
+  if (secs < 59.95) {
+    return `${secs.toFixed(1)}s`;
   }
-  const mins = Math.floor(secs / 60);
-  const remSecs = Math.round(secs % 60);
+  const totalSecs = Math.round(secs);
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const remSecs = totalSecs % 60;
+  if (hours > 0) {
+    return `${hours}h ${mins}m`;
+  }
   return `${mins}m ${remSecs}s`;
 }
 

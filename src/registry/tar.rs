@@ -64,7 +64,7 @@ fn parse_repo_tag_for_prefix(
     Some((domain.to_string(), repo_name, tag_name))
 }
 
-fn leaf_repo_and_tag(ref_str: &str) -> Option<(&str, &str)> {
+pub(super) fn leaf_repo_and_tag(ref_str: &str) -> Option<(&str, &str)> {
     let clean = normalize_registry_host_prefix(ref_str);
     let leaf_segment = match clean.rsplit_once('/') {
         Some((_, tail)) => tail,
@@ -199,6 +199,43 @@ pub(super) fn extract_images_to_push(
     Ok(images_to_push)
 }
 
+fn select_matching_tar_entry<'a>(
+    valid_entries: &'a [(String, Vec<String>, Vec<String>)],
+    spec: &super::ImageSpec,
+    media_meta: Option<&MediaMeta>,
+    force_retag: bool,
+) -> Option<&'a (String, Vec<String>, Vec<String>)> {
+    let want_leaf = leaf_repo_and_tag(&spec.target);
+    let want_source_leaf = leaf_repo_and_tag(&spec.source);
+    let media_source_matches =
+        media_meta.and_then(|m| m.source_ref.as_deref()) == Some(spec.source.as_str());
+
+    valid_entries
+        .iter()
+        .find(|(_, _, tags)| tags.iter().any(|t| t == &spec.target))
+        .or_else(|| {
+            valid_entries
+                .iter()
+                .find(|(_, _, tags)| tags.iter().any(|t| t == &spec.source))
+        })
+        .or_else(|| {
+            valid_entries.iter().find(|(_, _, tags)| {
+                (want_leaf.is_some() && tags.iter().any(|t| leaf_repo_and_tag(t) == want_leaf))
+                    || (want_source_leaf.is_some()
+                        && tags
+                            .iter()
+                            .any(|t| leaf_repo_and_tag(t) == want_source_leaf))
+            })
+        })
+        .or_else(|| {
+            if (media_source_matches || force_retag) && valid_entries.len() == 1 {
+                valid_entries.first()
+            } else {
+                None
+            }
+        })
+}
+
 pub(super) fn extract_spec_image_to_push(
     tar_path: &str,
     spec: &super::ImageSpec,
@@ -251,28 +288,12 @@ pub(super) fn extract_spec_image_to_push(
         ));
     }
 
-    let want_leaf = leaf_repo_and_tag(&spec.target);
-    let media_source_matches = parsed
-        .media_meta
-        .as_ref()
-        .and_then(|m| m.source_ref.as_deref())
-        == Some(spec.source.as_str());
-
-    let selected = valid_entries
-        .iter()
-        .find(|(_, _, tags)| tags.iter().any(|t| t == &spec.target))
-        .or_else(|| {
-            valid_entries.iter().find(|(_, _, tags)| {
-                want_leaf.is_some() && tags.iter().any(|t| leaf_repo_and_tag(t) == want_leaf)
-            })
-        })
-        .or_else(|| {
-            if (media_source_matches || force_retag) && valid_entries.len() == 1 {
-                valid_entries.first()
-            } else {
-                None
-            }
-        });
+    let selected = select_matching_tar_entry(
+        &valid_entries,
+        spec,
+        parsed.media_meta.as_ref(),
+        force_retag,
+    );
 
     let Some((config_path, layers, matched_tags)) = selected else {
         return Err(format!(

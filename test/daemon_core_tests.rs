@@ -698,3 +698,198 @@ async fn cleanup_full_run_converges_sqlite_and_preserves_custom_certs() -> Resul
     server.abort();
     Ok(())
 }
+
+async fn seed_persisted_jobs_before_restart(
+    opts: &ServeOptions,
+) -> Result<(String, String, String, String), String> {
+    let (state1, token_path, _) = initialize_daemon_state(opts).map_err(|e| e.to_string())?;
+    let token = std::fs::read_to_string(&token_path)
+        .map_err(|e| e.to_string())?
+        .trim()
+        .to_string();
+
+    let cluster = state1
+        .store()
+        .create_cluster(CreateClusterInput {
+            id: "cls_jobs_merge".to_string(),
+            name: "jobs-merge-cluster".to_string(),
+            description: String::new(),
+            status: ClusterStatus::Configured,
+            configured: true,
+            monitor_enabled: false,
+            monitor_interval_s: 300,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let hist_global = state1
+        .jobs()
+        .spawn_scoped_job(
+            SpawnScopedJobSpec {
+                scope: JobScope::Global,
+                cluster_id: None,
+                kind: "artifacts_download".to_string(),
+                title: "Historical global artifact pull".to_string(),
+                concurrency_class: JobConcurrencyClass::Mutating,
+                lock_plan: JobLockPlan::GlobalArtifactsExclusive,
+                params_json: serde_json::json!({}),
+            },
+            |_cancel| async move { Ok(()) },
+        )
+        .await
+        .map_err(|_| "failed to spawn hist_global".to_string())?;
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let hist_cluster = state1
+        .jobs()
+        .spawn_scoped_job(
+            SpawnScopedJobSpec {
+                scope: JobScope::Cluster,
+                cluster_id: Some(cluster.id.clone()),
+                kind: "playbook_deploy".to_string(),
+                title: "Historical cluster deploy".to_string(),
+                concurrency_class: JobConcurrencyClass::Mutating,
+                lock_plan: JobLockPlan::ClusterExclusive(cluster.id.clone()),
+                params_json: serde_json::json!({}),
+            },
+            |_cancel| async move { Ok(()) },
+        )
+        .await
+        .map_err(|_| "failed to spawn hist_cluster".to_string())?;
+
+    wait_job_succeeded(&state1, &hist_global.id).await?;
+    wait_job_succeeded(&state1, &hist_cluster.id).await?;
+    Ok((token, cluster.id, hist_global.id, hist_cluster.id))
+}
+
+fn extract_job_ids(payload: &serde_json::Value) -> Vec<&str> {
+    payload
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+                .collect()
+        })
+}
+
+async fn fetch_json_authed(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value, String> {
+    client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn list_jobs_and_overview_merge_persisted_history_with_live_jobs_after_restart()
+-> Result<(), String> {
+    let dir = TempDaemonDir::new("jobs-unified")?;
+    let opts = test_serve_opts(&dir.path, dir.path.join("admin.token"));
+    let (token, cid, hist_global_id, hist_cluster_id) =
+        seed_persisted_jobs_before_restart(&opts).await?;
+
+    let (state2, _, _) = initialize_daemon_state(&opts).map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let post_restart = state2
+        .jobs()
+        .spawn_scoped_job(
+            SpawnScopedJobSpec {
+                scope: JobScope::Cluster,
+                cluster_id: Some(cid),
+                kind: "registry_pull".to_string(),
+                title: "Post-restart registry pull".to_string(),
+                concurrency_class: JobConcurrencyClass::Mutating,
+                lock_plan: JobLockPlan::GlobalArtifactsExclusive,
+                params_json: serde_json::json!({}),
+            },
+            |_cancel| async move { Ok(()) },
+        )
+        .await
+        .map_err(|_| "failed to spawn post_restart".to_string())?;
+    wait_job_succeeded(&state2, &post_restart.id).await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_app_router(state2)).await;
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let list_json = fetch_json_authed(
+        &client,
+        &format!("http://{addr}/api/v1/jobs?limit=50"),
+        &token,
+    )
+    .await?;
+    let ids = extract_job_ids(&list_json);
+    ensure(
+        ids == vec![
+            post_restart.id.as_str(),
+            hist_cluster_id.as_str(),
+            hist_global_id.as_str(),
+        ],
+        &format!(
+            "unfiltered /api/v1/jobs must return all 3 unified jobs newest-first, got {ids:?}"
+        ),
+    )?;
+
+    let page1 = fetch_json_authed(
+        &client,
+        &format!("http://{addr}/api/v1/jobs?limit=2"),
+        &token,
+    )
+    .await?;
+    let next_cursor = page1
+        .get("next_cursor")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("page1 expected non-null next_cursor")?;
+    let page2 = fetch_json_authed(
+        &client,
+        &format!("http://{addr}/api/v1/jobs?limit=2&cursor={next_cursor}"),
+        &token,
+    )
+    .await?;
+    let page2_ids = extract_job_ids(&page2);
+    ensure(
+        page2_ids == vec![hist_global_id.as_str()]
+            && page2
+                .get("next_cursor")
+                .is_some_and(serde_json::Value::is_null),
+        &format!("page2 must return remaining oldest job with null next_cursor, got {page2}"),
+    )?;
+
+    let overview = fetch_json_authed(
+        &client,
+        &format!("http://{addr}/api/v1/system/overview"),
+        &token,
+    )
+    .await?;
+    let recent_count = overview
+        .get("recent_jobs")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    ensure(
+        recent_count == 3,
+        &format!(
+            "system overview recent_jobs must include persisted + live jobs (3), got {recent_count}"
+        ),
+    )?;
+
+    server.abort();
+    Ok(())
+}

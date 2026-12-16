@@ -1,0 +1,516 @@
+- name: Disable swap permanently with reversible fstab marker
+  shell: |
+    set -eu
+    backup_dir="/var/backups/rtkk/pre-k8s"
+    changed="false"
+    if [ -n "$(swapon --show --noheadings 2>/dev/null || true)" ]; then
+      swapoff -a
+      changed="true"
+    fi
+    if [ -f /etc/fstab ] && grep -qE '^[[:space:]]*[^#[:space:]].*[[:space:]]swap[[:space:]]' /etc/fstab 2>/dev/null; then
+      install -d -m 0700 -o root -g root "$backup_dir"
+      tmp_fstab="/tmp/.rtkk-fstab.$$"
+      awk '
+        /^[[:space:]]*[^#[:space:]].*[[:space:]]swap[[:space:]]/ {
+          print "# [rtkk-pre-k8s-swap] " $0
+          next
+        }
+        { print }
+      ' /etc/fstab > "$tmp_fstab"
+      install -m 0644 "$tmp_fstab" /etc/fstab
+      rm -f "$tmp_fstab"
+      : > "$backup_dir/fstab-swap.done"
+      changed="true"
+    fi
+    if [ "$changed" = "true" ]; then printf 'updated'; fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "baseline"]
+
+- name: Load and persist required Kubernetes and BBR kernel modules
+  shell: |
+    set -eu
+    changed="false"
+    mkdir -p /etc/modules-load.d
+    tmp_mod="/tmp/.rtkk-modules.$$"
+    : > "$tmp_mod"
+    for m in br_netfilter overlay nf_conntrack; do
+      printf '%s\n' "$m" >> "$tmp_mod"
+      if [ ! -d "/sys/module/$m" ]; then
+        modprobe "$m"
+        changed="true"
+      fi
+    done
+    if [ -d /sys/module/tcp_bbr ] || modprobe tcp_bbr >/dev/null 2>&1; then
+      printf 'tcp_bbr\n' >> "$tmp_mod"
+    fi
+    if [ ! -f /etc/modules-load.d/99-zz-rtkk-k8s.conf ] || ! cmp -s "$tmp_mod" /etc/modules-load.d/99-zz-rtkk-k8s.conf; then
+      install -m 0644 "$tmp_mod" /etc/modules-load.d/99-zz-rtkk-k8s.conf
+      changed="true"
+    fi
+    rm -f "$tmp_mod"
+    if [ "$changed" = "true" ]; then printf 'updated'; fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "baseline"]
+
+- name: Archive conflicting sysctl configs and converge full Kubernetes sysctl baseline
+  shell: |
+    set -eu
+    backup_dir="/var/backups/rtkk/pre-k8s"
+    sysctl_bak_dir="$backup_dir/sysctl.d"
+    target_file="/etc/sysctl.d/99-zz-rtkk-k8s.conf"
+    disable_ipv6='{{ and (ne .sysctl_disable_ipv6 false) (ne .sysctl_disable_ipv6 "false") }}'
+    swappiness='{{ int (default "1" .sysctl_vm_swappiness) }}'
+    dirty_bg_bytes='{{ int (default "67108864" .sysctl_vm_dirty_background_bytes) }}'
+    dirty_bytes='{{ int (default "268435456" .sysctl_vm_dirty_bytes) }}'
+    max_map_count='{{ int (default "262144" .sysctl_vm_max_map_count) }}'
+    somaxconn='{{ int (default "32768" .sysctl_net_somaxconn) }}'
+    syn_backlog='{{ int (default "32768" .sysctl_tcp_max_syn_backlog) }}'
+    conntrack_max='{{ int (default "524288" .sysctl_nf_conntrack_max) }}'
+
+    conflict_re='^[[:space:]]*(net\.ipv4\.ip_forward|net\.bridge\.bridge-nf-call-ip6?tables|net\.ipv4\.conf\.[^=]+\.rp_filter|net\.ipv4\.conf\.[^=]+\.accept_redirects|net\.ipv6\.conf\.[^=]+\.disable_ipv6|vm\.(swappiness|overcommit_memory|dirty_ratio|dirty_background_ratio|dirty_bytes|dirty_background_bytes|max_map_count|vfs_cache_pressure|min_free_kbytes)|fs\.(inotify\.max_user_instances|inotify\.max_user_watches|fanotify\.max_queued_events)|net\.core\.(somaxconn|netdev_max_backlog|rmem_max|wmem_max|default_qdisc)|net\.ipv4\.(tcp_max_syn_backlog|tcp_syncookies|tcp_tw_reuse|tcp_fin_timeout|tcp_synack_retries|tcp_syn_retries|tcp_fastopen|tcp_keepalive_time|tcp_keepalive_intvl|tcp_keepalive_probes|tcp_rmem|tcp_wmem|tcp_max_orphans|tcp_max_tw_buckets|ip_local_port_range|ip_local_reserved_ports|tcp_congestion_control)|net\.netfilter\.nf_conntrack_max)[[:space:]]*='
+
+    changed="false"
+    mkdir -p /etc/sysctl.d
+
+    for legacy in /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/99-zz-rtkk-kubernetes.conf /etc/sysctl.d/99-zz-rtkk-hardening.conf; do
+      if [ -f "$legacy" ]; then
+        rm -f "$legacy"
+        changed="true"
+      fi
+    done
+
+    for f in /etc/sysctl.d/*.conf; do
+      [ -e "$f" ] || continue
+      [ -L "$f" ] && continue
+      [ -f "$f" ] || continue
+      [ "$f" = "$target_file" ] && continue
+      case "$(basename "$f")" in
+        *cilium*) continue ;;
+      esac
+      if command -v dpkg >/dev/null 2>&1 && dpkg -S "$f" >/dev/null 2>&1; then
+        continue
+      fi
+      if grep -Eq "$conflict_re" "$f" 2>/dev/null; then
+        install -d -m 0700 -o root -g root "$sysctl_bak_dir"
+        base="$(basename "$f")"
+        bak="$sysctl_bak_dir/${base}.bak"
+        if [ ! -e "$bak" ]; then
+          mv -f "$f" "$bak"
+        elif cmp -s "$f" "$bak"; then
+          rm -f "$f"
+        else
+          mv -f "$f" "$sysctl_bak_dir/${base}.$(date +%Y%m%d-%H%M%S).extra.bak"
+        fi
+        changed="true"
+      fi
+    done
+
+    if [ -f /etc/sysctl.conf ] && [ ! -L /etc/sysctl.conf ] && grep -Eq "$conflict_re" /etc/sysctl.conf 2>/dev/null; then
+      install -d -m 0700 -o root -g root "$backup_dir"
+      if [ ! -e "$backup_dir/sysctl.conf.bak" ]; then
+        cp -a /etc/sysctl.conf "$backup_dir/sysctl.conf.bak"
+      fi
+      tmp_sc="/tmp/.rtkk-sysctl-conf.$$"
+      RE="$conflict_re" awk '
+        $0 ~ ENVIRON["RE"] { print "# [rtkk-pre-k8s] " $0; next }
+        { print }
+      ' /etc/sysctl.conf > "$tmp_sc"
+      if ! cmp -s "$tmp_sc" /etc/sysctl.conf; then
+        install -m 0644 "$tmp_sc" /etc/sysctl.conf
+        changed="true"
+      fi
+      rm -f "$tmp_sc"
+    fi
+
+    mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+    has_ipv6="false"
+    if [ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then has_ipv6="true"; fi
+    has_ip6_br="false"
+    if [ -e /proc/sys/net/bridge/bridge-nf-call-ip6tables ]; then has_ip6_br="true"; fi
+    has_bbr="false"
+    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then has_bbr="true"; fi
+
+    tmp_k8s="/tmp/.rtkk-sysctl-k8s.$$"
+    {
+      printf '# Managed by RTKK (full self-contained Kubernetes + general baseline)\n'
+      printf 'net.ipv4.ip_forward = 1\n'
+      printf 'net.bridge.bridge-nf-call-iptables = 1\n'
+      if [ "$has_ip6_br" = "true" ]; then
+        printf 'net.bridge.bridge-nf-call-ip6tables = 1\n'
+      fi
+      printf 'net.ipv4.conf.all.rp_filter = 0\n'
+      printf 'net.ipv4.conf.default.rp_filter = 0\n'
+      printf 'net.ipv4.conf.all.accept_redirects = 0\n'
+      printf 'net.ipv4.conf.default.accept_redirects = 0\n'
+      if [ "$has_ipv6" = "true" ] && [ "$disable_ipv6" = "true" ]; then
+        printf 'net.ipv6.conf.all.disable_ipv6 = 1\n'
+        printf 'net.ipv6.conf.default.disable_ipv6 = 1\n'
+        printf 'net.ipv6.conf.lo.disable_ipv6 = 1\n'
+      fi
+      printf 'vm.swappiness = %s\n' "$swappiness"
+      printf 'vm.overcommit_memory = 1\n'
+      printf 'vm.dirty_background_ratio = 0\n'
+      printf 'vm.dirty_ratio = 0\n'
+      printf 'vm.dirty_background_bytes = %s\n' "$dirty_bg_bytes"
+      printf 'vm.dirty_bytes = %s\n' "$dirty_bytes"
+      printf 'vm.max_map_count = %s\n' "$max_map_count"
+      printf 'vm.vfs_cache_pressure = 50\n'
+      if [ "${mem_total_kb:-0}" -ge 4194304 ] 2>/dev/null; then
+        printf 'vm.min_free_kbytes = 65536\n'
+      fi
+      printf 'fs.inotify.max_user_instances = 8192\n'
+      printf 'fs.inotify.max_user_watches = 524288\n'
+      printf 'fs.fanotify.max_queued_events = 65536\n'
+      printf 'net.netfilter.nf_conntrack_max = %s\n' "$conntrack_max"
+      printf 'net.core.somaxconn = %s\n' "$somaxconn"
+      printf 'net.core.netdev_max_backlog = 32768\n'
+      printf 'net.ipv4.tcp_max_syn_backlog = %s\n' "$syn_backlog"
+      printf 'net.core.rmem_max = 12582912\n'
+      printf 'net.core.wmem_max = 12582912\n'
+      printf 'net.ipv4.tcp_rmem = 4096 87380 12582912\n'
+      printf 'net.ipv4.tcp_wmem = 4096 16384 12582912\n'
+      printf 'net.ipv4.ip_local_port_range = 10000 65535\n'
+      printf 'net.ipv4.ip_local_reserved_ports = 30000-32767\n'
+      printf 'net.ipv4.tcp_syncookies = 1\n'
+      printf 'net.ipv4.tcp_tw_reuse = 1\n'
+      printf 'net.ipv4.tcp_fin_timeout = 30\n'
+      printf 'net.ipv4.tcp_synack_retries = 2\n'
+      printf 'net.ipv4.tcp_syn_retries = 3\n'
+      printf 'net.ipv4.tcp_fastopen = 1\n'
+      printf 'net.ipv4.tcp_keepalive_time = 600\n'
+      printf 'net.ipv4.tcp_keepalive_intvl = 30\n'
+      printf 'net.ipv4.tcp_keepalive_probes = 5\n'
+      printf 'net.ipv4.tcp_max_orphans = 262144\n'
+      printf 'net.ipv4.tcp_max_tw_buckets = 262144\n'
+      if [ "$has_bbr" = "true" ]; then
+        printf 'net.core.default_qdisc = fq\n'
+        printf 'net.ipv4.tcp_congestion_control = bbr\n'
+      fi
+    } > "$tmp_k8s"
+
+    if [ ! -f "$target_file" ] || ! cmp -s "$tmp_k8s" "$target_file"; then
+      install -m 0644 "$tmp_k8s" "$target_file"
+      changed="true"
+    fi
+    rm -f "$tmp_k8s"
+
+    runtime_drift="false"
+    cur_dr="$(sysctl -n vm.dirty_ratio 2>/dev/null || echo -1)"
+    cur_so="$(sysctl -n net.core.somaxconn 2>/dev/null || echo 0)"
+    cur_syn="$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 0)"
+    cur_ct="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)"
+    cur_mm="$(sysctl -n vm.max_map_count 2>/dev/null || echo 0)"
+    cur_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)"
+    if [ "$cur_dr" != "0" ] || [ "$cur_so" -lt "$somaxconn" ] || [ "$cur_syn" -lt "$syn_backlog" ] || \
+       [ "$cur_ct" -lt "$conntrack_max" ] || [ "$cur_mm" -lt "$max_map_count" ] || [ "$cur_fwd" != "1" ]; then
+      runtime_drift="true"
+    fi
+    if [ "$has_ipv6" = "true" ] && [ "$disable_ipv6" = "true" ]; then
+      v6_all="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)"
+      v6_def="$(sysctl -n net.ipv6.conf.default.disable_ipv6 2>/dev/null || echo 0)"
+      v6_lo="$(sysctl -n net.ipv6.conf.lo.disable_ipv6 2>/dev/null || echo 0)"
+      if [ "$v6_all" != "1" ] || [ "$v6_def" != "1" ] || [ "$v6_lo" != "1" ]; then
+        runtime_drift="true"
+      fi
+    fi
+    for rpf in /proc/sys/net/ipv4/conf/*/rp_filter; do
+      [ -r "$rpf" ] || continue
+      iface="${rpf#/proc/sys/net/ipv4/conf/}"
+      iface="${iface%/rp_filter}"
+      [ "$iface" = "lo" ] && continue
+      if [ "$(cat "$rpf" 2>/dev/null || echo 0)" = "1" ]; then
+        runtime_drift="true"
+        break
+      fi
+    done
+
+    if [ "$changed" = "true" ] || [ "$runtime_drift" = "true" ]; then
+      sysctl --system >/dev/null
+      for rpf in /proc/sys/net/ipv4/conf/*/rp_filter; do
+        [ -w "$rpf" ] || continue
+        iface="${rpf#/proc/sys/net/ipv4/conf/}"
+        iface="${iface%/rp_filter}"
+        [ "$iface" = "lo" ] && continue
+        if [ "$(cat "$rpf" 2>/dev/null || echo 0)" = "1" ]; then
+          printf '0' > "$rpf"
+        fi
+      done
+      printf 'updated'
+    fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "baseline"]
+
+- name: Converge systemd manager limits, PAM nofile, and journald retention idempotently
+  shell: |
+    set -eu
+    changed="false"
+
+    sd_file="/etc/systemd/system.conf.d/99-zz-rtkk-systemd.conf"
+    cur_nofile="$(systemctl show -p DefaultLimitNOFILE --value 2>/dev/null || echo 0)"
+    cur_stop="$(systemctl show -p DefaultTimeoutStopUSec --value 2>/dev/null || echo 90s)"
+    sd_ok="false"
+    if [ "$cur_nofile" = "infinity" ] || [ "${cur_nofile:-0}" -ge 655350 ] 2>/dev/null; then
+      case "$cur_stop" in
+        [1-9]s|[12][0-9]s|30s|[0-9]*ms) sd_ok="true" ;;
+      esac
+    fi
+    if [ "$sd_ok" = "false" ] || [ -f "$sd_file" ]; then
+      mkdir -p /etc/systemd/system.conf.d
+      tmp_sd="/tmp/.rtkk-systemd.conf.$$"
+      printf '[Manager]\nDefaultTimeoutStartSec=90s\nDefaultTimeoutStopSec=30s\nDefaultLimitNOFILE=65535:655350\n' > "$tmp_sd"
+      if [ ! -f "$sd_file" ] || ! cmp -s "$tmp_sd" "$sd_file"; then
+        install -m 0644 "$tmp_sd" "$sd_file"
+        systemctl daemon-reexec >/dev/null 2>&1 || true
+        changed="true"
+      fi
+      rm -f "$tmp_sd"
+    fi
+
+    lim_file="/etc/security/limits.d/99-zz-rtkk-limits.conf"
+    lim_inputs=""
+    for lf in /etc/security/limits.conf /etc/security/limits.d/*.conf; do
+      [ -f "$lf" ] || continue
+      lim_inputs="${lim_inputs:+$lim_inputs }$lf"
+    done
+    if [ -n "$lim_inputs" ]; then
+      # shellcheck disable=SC2086
+      lim_ok="$(awk '
+        /^[[:space:]]*#/ || NF < 4 { next }
+        $1 == "*" && $3 == "nofile" && $4 + 0 >= 655350 { star_nf = 1 }
+        $1 == "root" && $3 == "nofile" && $4 + 0 >= 655350 { root_nf = 1 }
+        $1 == "*" && $3 == "core" && $4 == "0" { star_core = 1 }
+        END { print (star_nf && root_nf && star_core) ? "true" : "false" }
+      ' $lim_inputs 2>/dev/null || echo false)"
+    else
+      lim_ok="false"
+    fi
+    if [ "$lim_ok" != "true" ]; then
+      mkdir -p /etc/security/limits.d
+      tmp_lim="/tmp/.rtkk-limits.conf.$$"
+      cat > "$tmp_lim" <<'EOF'
+    *    soft nofile 655350
+    *    hard nofile 655350
+    *    soft nproc  unlimited
+    *    hard nproc  unlimited
+    *    soft core   0
+    *    hard core   0
+    root soft nofile 655350
+    root hard nofile 655350
+    EOF
+      if [ ! -f "$lim_file" ] || ! cmp -s "$tmp_lim" "$lim_file"; then
+        install -m 0644 "$tmp_lim" "$lim_file"
+        changed="true"
+      fi
+      rm -f "$tmp_lim"
+    fi
+
+    j_file="/etc/systemd/journald.conf.d/99-zz-rtkk-journald.conf"
+    has_other_j="false"
+    for jf in /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf; do
+      [ -f "$jf" ] || continue
+      [ "$jf" = "$j_file" ] && continue
+      if grep -Eq '^[[:space:]]*SystemMaxUse[[:space:]]*=' "$jf" 2>/dev/null; then
+        has_other_j="true"
+        break
+      fi
+    done
+    if [ "$has_other_j" = "false" ]; then
+      mkdir -p /etc/systemd/journald.conf.d
+      tmp_j="/tmp/.rtkk-journald.conf.$$"
+      printf '[Journal]\nSystemMaxUse=1G\nRuntimeMaxUse=256M\nMaxRetentionSec=7day\n' > "$tmp_j"
+      if [ ! -f "$j_file" ] || ! cmp -s "$tmp_j" "$j_file"; then
+        install -m 0644 "$tmp_j" "$j_file"
+        systemctl restart systemd-journald >/dev/null 2>&1 || true
+        changed="true"
+      fi
+      rm -f "$tmp_j"
+    fi
+
+    if [ "$changed" = "true" ]; then printf 'updated'; fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "baseline"]
+
+- name: Stop and disable disruptive background services with reversible state ledger
+  shell: |
+    set -eu
+    backup_dir="/var/backups/rtkk/pre-k8s"
+    ledger="$backup_dir/disabled-units.list"
+    changed="false"
+
+    for unit in \
+      clamav-freshclam.service \
+      clamav-freshclam-once.timer \
+      clamav-daemon.service \
+      clamav-daemon.socket \
+      apt-daily.timer \
+      apt-daily-upgrade.timer; do
+      if ! systemctl list-unit-files "$unit" 2>/dev/null | awk '{print $1}' | grep -qx "$unit"; then
+        continue
+      fi
+      en_state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+      was_enabled="false"
+      case "$en_state" in
+        enabled|enabled-runtime) was_enabled="true" ;;
+      esac
+      was_active="false"
+      if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        was_active="true"
+      fi
+      if [ "$was_enabled" = "false" ] && [ "$was_active" = "false" ]; then
+        continue
+      fi
+      install -d -m 0700 -o root -g root "$backup_dir"
+      if [ ! -f "$ledger" ] || ! grep -q "^${unit}|" "$ledger" 2>/dev/null; then
+        printf '%s|%s|%s\n' "$unit" "$was_enabled" "$was_active" >> "$ledger"
+      fi
+      if [ "$was_active" = "true" ]; then
+        systemctl stop "$unit" >/dev/null 2>&1 || true
+      fi
+      if [ "$was_enabled" = "true" ]; then
+        systemctl disable "$unit" >/dev/null 2>&1 || true
+      fi
+      changed="true"
+    done
+
+    if [ "$changed" = "true" ]; then printf 'updated'; fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "baseline"]
+
+- name: Configure internal NTP time servers via chrony or systemd-timesyncd
+  shell: |
+    set -eu
+    servers="{{- range $i, $s := .ntp_servers }}{{ if $i }} {{ end }}{{ $s }}{{- end }}"
+    if [ -z "$servers" ]; then
+      exit 0
+    fi
+    if command -v chronyd >/dev/null 2>&1 || systemctl list-unit-files chrony.service chronyd.service 2>/dev/null | grep -qE '^chronyd?\.service'; then
+      mkdir -p /etc/chrony/sources.d
+      tmp_file="/tmp/.rtkk-ntp.sources.$$"
+      : > "$tmp_file"
+      for srv in $servers; do
+        printf 'server %s iburst\n' "$srv" >> "$tmp_file"
+      done
+      changed="false"
+      if [ -f /etc/chrony/chrony.conf ] && grep -Eq '^[[:space:]]*(pool|server)[[:space:]]+' /etc/chrony/chrony.conf; then
+        sed -i -E 's/^[[:space:]]*((pool|server)[[:space:]]+.*)$/# rtkk-replaced: \1/' /etc/chrony/chrony.conf
+        changed="true"
+      fi
+      for old_src in /etc/chrony/sources.d/*.sources; do
+        if [ -f "$old_src" ] && [ "$old_src" != "/etc/chrony/sources.d/99-rtkk-ntp.sources" ]; then
+          mv -f "$old_src" "${old_src}.rtkk-disabled"
+          changed="true"
+        fi
+      done
+      if [ ! -f /etc/chrony/sources.d/99-rtkk-ntp.sources ] || ! cmp -s "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources; then
+        install -m 0644 "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources
+        rm -f /etc/chrony/conf.d/90-rtkk-ntp.conf
+        changed="true"
+      fi
+      rm -f "$tmp_file"
+      if [ "$changed" = "true" ]; then
+        if systemctl list-unit-files chrony.service 2>/dev/null | grep -q '^chrony\.service'; then
+          systemctl enable --now chrony.service >/dev/null 2>&1 || true
+          systemctl restart chrony.service
+        else
+          systemctl enable --now chronyd.service >/dev/null 2>&1 || true
+          systemctl restart chronyd.service
+        fi
+        printf 'updated'
+      fi
+    elif [ -x /lib/systemd/systemd-timesyncd ] || [ -x /usr/lib/systemd/systemd-timesyncd ]; then
+      mkdir -p /etc/systemd/timesyncd.conf.d
+      tmp_file="/tmp/.rtkk-ntp.conf.$$"
+      printf '[Time]\nNTP=\nNTP=%s\nFallbackNTP=\n' "$servers" > "$tmp_file"
+      if [ ! -f /etc/systemd/timesyncd.conf.d/zz-rtkk-ntp.conf ] || ! cmp -s "$tmp_file" /etc/systemd/timesyncd.conf.d/zz-rtkk-ntp.conf; then
+        install -m 0644 "$tmp_file" /etc/systemd/timesyncd.conf.d/zz-rtkk-ntp.conf
+        rm -f "$tmp_file"
+        rm -f /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf
+        timedatectl set-ntp true >/dev/null 2>&1 || true
+        systemctl enable --now systemd-timesyncd.service >/dev/null 2>&1 || true
+        systemctl restart systemd-timesyncd.service
+        printf 'updated'
+      else
+        rm -f "$tmp_file"
+      fi
+    else
+      echo "Neither chrony nor systemd-timesyncd is installed on {{ .inventory_hostname }}" >&2
+      exit 1
+    fi
+  when: "not (empty .ntp_servers)"
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "ntp"]
+
+- name: Verify node clock NTP synchronization status
+  shell: |
+    set -eu
+    require_sync='{{ eq (printf "%v" (default false .require_time_sync)) "true" }}'
+    synced="no"
+    if [ "$require_sync" = "true" ]; then
+      i=1
+      while [ "$i" -le 5 ]; do
+        synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'no')"
+        if [ "$synced" = "yes" ]; then
+          printf 'synchronized'
+          exit 0
+        fi
+        if [ "$i" -lt 5 ]; then
+          sleep 3
+        fi
+        i=$((i + 1))
+      done
+      echo "Node {{ .inventory_hostname }} clock is not NTP synchronized (NTPSynchronized=$synced)" >&2
+      timedatectl status >&2 || true
+      exit 1
+    else
+      synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'unknown')"
+      printf 'NTPSynchronized=%s' "$synced"
+    fi
+  changed_when: "false"
+  tags: ["preflight", "check", "ntp"]
+
+- name: Converge upstream DNS servers across cluster nodes
+  shell: |
+    set -eu
+    raw_servers='{{- if not (empty .dns_servers) -}}{{- range $i, $s := .dns_servers }}{{ if $i }} {{ end }}{{ $s }}{{- end -}}{{- else -}}{{ default "" .dns_upstream }}{{- end -}}'
+    servers="$(printf '%s' "$raw_servers" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++) printf "%s%s", (i>1?" ":""), $i}')"
+    if [ -z "$servers" ]; then
+      exit 0
+    fi
+    changed="false"
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+      mkdir -p /etc/systemd/resolved.conf.d
+      tmp_res="/tmp/.rtkk-resolved.conf.$$"
+      printf '[Resolve]\nDNS=\nDNS=%s\nFallbackDNS=\n' "$servers" > "$tmp_res"
+      if [ ! -f /etc/systemd/resolved.conf.d/zz-rtkk-dns.conf ] || ! cmp -s "$tmp_res" /etc/systemd/resolved.conf.d/zz-rtkk-dns.conf; then
+        install -m 0644 "$tmp_res" /etc/systemd/resolved.conf.d/zz-rtkk-dns.conf
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        changed="true"
+      fi
+      rm -f "$tmp_res"
+    fi
+    if [ ! -L /etc/resolv.conf ] || ! readlink -f /etc/resolv.conf 2>/dev/null | grep -q 'systemd/resolve'; then
+      tmp_resolv="/tmp/.rtkk-resolv.conf.$$"
+      {
+        printf '# Managed by RTKK\n'
+        if [ -f /etc/resolv.conf ]; then
+          grep -Ev '^[[:space:]]*(nameserver[[:space:]]|# Managed by RTKK)' /etc/resolv.conf || true
+        fi
+        for srv in $servers; do
+          printf 'nameserver %s\n' "$srv"
+        done
+      } > "$tmp_resolv"
+      if [ ! -f /etc/resolv.conf ] || ! cmp -s "$tmp_resolv" /etc/resolv.conf; then
+        if [ -f /etc/resolv.conf ] && [ ! -e /var/backups/rtkk/pre-k8s/resolv.conf.bak ] && ! grep -q '^# Managed by RTKK$' /etc/resolv.conf 2>/dev/null; then
+          install -d -m 0700 -o root -g root /var/backups/rtkk/pre-k8s
+          cp -a /etc/resolv.conf /var/backups/rtkk/pre-k8s/resolv.conf.bak
+        fi
+        install -m 0644 "$tmp_resolv" /etc/resolv.conf
+        changed="true"
+      fi
+      rm -f "$tmp_resolv"
+    fi
+    if [ "$changed" = "true" ]; then
+      printf 'updated'
+    fi
+  changed_when: 'eq .stdout "updated"'
+  tags: ["preflight", "dns", "baseline"]

@@ -474,15 +474,31 @@ impl EventSink for SqliteJobSink {
             }
         }
 
+        let should_persist = match &event {
+            ExecutionEvent::TaskProgress { .. } => false,
+            ExecutionEvent::ArtifactProgress {
+                bytes_done,
+                bytes_total,
+                ..
+            } => bytes_total.is_some_and(|total| *bytes_done >= total),
+            _ => true,
+        };
         let (event_kind, host, failed) = event_metadata(&event);
         let seq_ev = SequencedExecutionEvent {
             seq: frame_seq,
             ts_ms,
             event,
         };
-        let payload_json = serde_json::to_value(&seq_ev).unwrap_or(Value::Null);
+        let payload_json = if should_persist {
+            serde_json::to_value(&seq_ev).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let _ = self.broadcaster.send(LiveJobFrame::Execution(seq_ev));
 
+        if !should_persist {
+            return;
+        }
         let db_record = JobEventRecord {
             job_id: self.job_id.clone(),
             seq: db_seq,
@@ -658,6 +674,35 @@ impl JobManager {
         F: FnOnce(Arc<JobCancelHandle>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), String>> + Send + 'static,
     {
+        self.spawn_scoped_job_prepared(
+            spec,
+            || async { Ok(((), None)) },
+            move |cancel, ()| runner(cancel),
+        )
+        .await
+    }
+
+    /// Launches a scoped asynchronous job where `prepare` executes *after* acquiring `spec.lock_plan`
+    /// and *before* persisting the initial `jobs` row, guaranteeing atomic lock-scoped sampling of
+    /// execution snapshots and audit metadata into `jobs.params_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] (`409 CONFLICT_ACTIVE_JOB`, `400`, `404`, or `500`) if lock acquisition,
+    /// `prepare`, or persisting the job row fails (releasing locks automatically on error).
+    pub async fn spawn_scoped_job_prepared<C, P, PFut, F, Fut>(
+        self: &Arc<Self>,
+        mut spec: SpawnScopedJobSpec,
+        prepare: P,
+        runner: F,
+    ) -> Result<JobSummary, ApiError>
+    where
+        C: Send + 'static,
+        P: FnOnce() -> PFut,
+        PFut: Future<Output = Result<(C, Option<serde_json::Value>), ApiError>>,
+        F: FnOnce(Arc<JobCancelHandle>, C) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
         let created_at_ms = now_epoch_ms();
         let suffix: u32 = rand::random();
         let job_id = format!("job_{created_at_ms}_{suffix:08x}");
@@ -669,6 +714,21 @@ impl JobManager {
                 .map_err(|_| ApiError::internal("scope lock poisoned"))?;
             lock_guard.try_acquire_plan(&spec.lock_plan, &job_id)?;
         }
+
+        let prepared = match prepare().await {
+            Ok((ctx, extra_params)) => {
+                if let Some(extra) = extra_params {
+                    crate::inventory::deep_merge_json_value(&mut spec.params_json, &extra);
+                }
+                ctx
+            }
+            Err(err) => {
+                if let Ok(mut lock_guard) = self.locks.lock() {
+                    lock_guard.release_plan(&spec.lock_plan, &job_id);
+                }
+                return Err(err);
+            }
+        };
 
         let db_input = CreateJobInput {
             id: job_id.clone(),
@@ -688,6 +748,24 @@ impl JobManager {
             )));
         }
 
+        let summary =
+            self.register_and_spawn_prepared_job(job_id, created_at_ms, spec, prepared, runner)?;
+        Ok(summary)
+    }
+
+    fn register_and_spawn_prepared_job<C, F, Fut>(
+        self: &Arc<Self>,
+        job_id: String,
+        created_at_ms: u64,
+        spec: SpawnScopedJobSpec,
+        prepared: C,
+        runner: F,
+    ) -> Result<JobSummary, ApiError>
+    where
+        C: Send + 'static,
+        F: FnOnce(Arc<JobCancelHandle>, C) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
         let summary = JobSummary {
             id: job_id.clone(),
             scope: spec.scope,
@@ -742,7 +820,7 @@ impl JobManager {
             let cancel_for_select = Arc::clone(&cancel_handle);
             let outcome = with_event_sink(sink, async move {
                 tokio::select! {
-                    res = runner(Arc::clone(&cancel_for_select)) => Some(res),
+                    res = runner(Arc::clone(&cancel_for_select), prepared) => Some(res),
                     () = cancel_for_select.cancelled() => None,
                 }
             })
@@ -958,6 +1036,109 @@ impl JobManager {
         (items, next_cursor)
     }
 
+    async fn resolve_cursor_ms(&self, cursor: Option<&str>) -> Option<i64> {
+        let raw = cursor?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(ms) = raw.parse::<i64>() {
+            return Some(ms);
+        }
+        if let Some(live) = self.get_job(raw) {
+            return i64::try_from(live.summary.created_at_ms).ok();
+        }
+        self.store
+            .get_job(raw)
+            .await
+            .ok()
+            .flatten()
+            .map(|rec| rec.created_at_ms)
+    }
+
+    /// Lists persisted and active in-memory jobs in reverse chronological order with optional
+    /// scope, cluster, status, and cursor filtering.
+    ///
+    /// Active in-memory entries overlay matching `SQLite` rows so callers observe real-time status
+    /// transitions while preserving historical `SQLite` records across daemon restarts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] on storage query failure.
+    pub async fn list_jobs_unified(
+        &self,
+        scope: Option<JobScope>,
+        cluster_id: Option<String>,
+        status: Option<JobStatus>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<JobSummary>, Option<String>), ApiError> {
+        let cap = limit.clamp(1, 100);
+        let before_created_ms = self.resolve_cursor_ms(cursor).await;
+        let fetch_limit = cap.saturating_add(1);
+        let rows = self
+            .store
+            .list_jobs(crate::db::models::JobListFilter {
+                scope,
+                cluster_id: cluster_id.clone(),
+                status: status.map(JobStatus::to_db),
+                limit: fetch_limit,
+                before_created_ms,
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to list jobs: {e}")))?;
+
+        let mut merged: HashMap<String, JobSummary> = rows
+            .into_iter()
+            .map(|rec| {
+                let summary = job_summary_from_db(rec);
+                (summary.id.clone(), summary)
+            })
+            .collect();
+
+        let live_summaries: Vec<JobSummary> = self.active.lock().map_or_default(|guard| {
+            guard
+                .jobs
+                .values()
+                .map(|rec| rec.detail.summary.clone())
+                .collect()
+        });
+
+        for live in live_summaries {
+            let scope_ok = scope.is_none_or(|s| live.scope == s);
+            let cluster_ok = cluster_id
+                .as_deref()
+                .is_none_or(|cid| live.cluster_id.as_deref() == Some(cid));
+            let cursor_ok = before_created_ms
+                .is_none_or(|before| i64::try_from(live.created_at_ms).is_ok_and(|ts| ts < before));
+            if !(scope_ok && cluster_ok && cursor_ok) {
+                continue;
+            }
+            if let Some(expected_status) = status
+                && live.status != expected_status
+            {
+                merged.remove(&live.id);
+                continue;
+            }
+            merged.insert(live.id.clone(), live);
+        }
+
+        let mut items: Vec<JobSummary> = merged.into_values().collect();
+        items.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let has_more = items.len() > cap;
+        items.truncate(cap);
+        let next_cursor = if has_more {
+            items.last().map(|j| j.created_at_ms.to_string())
+        } else {
+            None
+        };
+        Ok((items, next_cursor))
+    }
+
     /// Queries persisted jobs directly from `SQLite` with optional scope/cluster/status filtering.
     ///
     /// # Errors
@@ -971,18 +1152,11 @@ impl JobManager {
         limit: usize,
         before_created_ms: Option<i64>,
     ) -> Result<Vec<JobSummary>, ApiError> {
-        let rows = self
-            .store
-            .list_jobs(crate::db::models::JobListFilter {
-                scope,
-                cluster_id,
-                status: status.map(JobStatus::to_db),
-                limit: limit.clamp(1, 200),
-                before_created_ms,
-            })
-            .await
-            .map_err(|e| ApiError::internal(format!("failed to list jobs: {e}")))?;
-        Ok(rows.into_iter().map(job_summary_from_db).collect())
+        let cursor = before_created_ms.map(|ms| ms.to_string());
+        let (items, _) = self
+            .list_jobs_unified(scope, cluster_id, status, limit, cursor.as_deref())
+            .await?;
+        Ok(items)
     }
 
     /// Retrieves detailed metadata for a single job from active memory or `SQLite`.

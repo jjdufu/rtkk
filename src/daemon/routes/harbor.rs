@@ -204,7 +204,7 @@ pub async fn list_projects(
 ) -> Result<Json<HarborProjectsResponse>, ApiError> {
     let (reg_cfg, vars) = load_cluster_registry_and_vars(state.store(), &cid).await?;
     let (mirrors, default_proj) = parse_mirror_settings_from_vars(&vars);
-    let mirrors_enabled = parse_bool_var(&vars, "enable_public_registry_mirrors", false);
+    let mirrors_enabled = parse_bool_var(&vars, "enable_public_registry_mirrors", true);
     let allow_fallback = parse_bool_var(&vars, "public_registry_mirrors_fallback", false);
     let overview = list_harbor_projects_reconciled(
         &reg_cfg,
@@ -350,7 +350,7 @@ pub async fn post_mirror_plan(
     }
     let (reg_cfg, vars) = load_cluster_registry_and_vars(state.store(), &cid).await?;
     let (_, default_proj) = parse_mirror_settings_from_vars(&vars);
-    let mirrors_enabled = parse_bool_var(&vars, "enable_public_registry_mirrors", false);
+    let mirrors_enabled = parse_bool_var(&vars, "enable_public_registry_mirrors", true);
     let allow_fallback = parse_bool_var(&vars, "public_registry_mirrors_fallback", false);
     let plans = plan_transparent_mirrors(&reg_cfg, &vars, &req.images, req.check_remote)
         .await
@@ -408,17 +408,26 @@ pub async fn post_mirror_import(
                 let (doc, ca_pem) = load_cluster_doc_and_ca(&store, &cid_clone)
                     .await
                     .map_err(|e| format!("{e:?}"))?;
+                let arch = doc
+                    .get("vars")
+                    .and_then(|v| v.get("download_arch"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "amd64" | "arm64"))
+                    .unwrap_or("amd64");
+                let img_out_dir = crate::db::artifact_paths::resolve_images_dir(
+                    &store.layout().downloads_dir(),
+                    arch,
+                )
+                .map_or_else(
+                    |_| store.layout().downloads_images_dir(),
+                    |resolved| resolved.abs_path,
+                );
                 let opts = MirrorImportOptions {
                     inventory_path: String::new(),
                     images,
                     platform,
-                    output_dir: Some(
-                        store
-                            .layout()
-                            .downloads_images_dir()
-                            .to_string_lossy()
-                            .into_owned(),
-                    ),
+                    output_dir: Some(img_out_dir.to_string_lossy().into_owned()),
                     insecure,
                     mode: MirrorExecutionMode::Execute {
                         force,

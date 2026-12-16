@@ -25,7 +25,7 @@ usage: $(basename "$0") [version] [--uninstall]
              piped:   curl .../install.sh | bash -s -- 0.0.1
   --uninstall
              delete the installed rtkk binary
-             does not delete configs, logs, downloads, or pki
+             does not delete data, logs, downloads, or pki
 
 Environment:
   RTKK_REPO     GitHub repo (default: jjdufu/rtkk)
@@ -130,7 +130,6 @@ do_install() {
   fi
 
   echo "installed $DEST"
-  echo "example configs are in the release tarball (configs/); this installer only copies the binary"
   case ":$PATH:" in
     *":$BINDIR:"*) ;;
     *) echo "note: $BINDIR is not on PATH; add it or run $DEST" ;;

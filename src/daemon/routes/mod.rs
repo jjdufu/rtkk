@@ -2,6 +2,8 @@
 
 /// Global offline artifact cache & cluster OCI registry sync endpoints.
 pub mod artifacts;
+/// Official orchestration asset catalog, validated user overrides, import/export, and reset endpoints.
+pub mod assets;
 /// Authentication and session inspection endpoints.
 pub mod auth;
 /// Cluster encrypted credentials (`ssh-key`, `registry-ca`) and custom manifests endpoints.
@@ -20,6 +22,8 @@ pub mod jobs;
 pub mod operations;
 /// Cluster-scoped diskless X.509 PKI certificate and encrypted backup export endpoints.
 pub mod pki;
+/// Global artifact download source & pull acceleration settings endpoints.
+pub mod settings;
 /// Cluster-scoped live `.gtmpl`, `images.yaml`, and custom manifest rendering preview endpoint.
 pub mod templates;
 
@@ -63,6 +67,25 @@ fn build_global_routes() -> Router<DaemonState> {
             "/api/v1/artifacts/download",
             post(artifacts::post_artifacts_download),
         )
+        .route(
+            "/api/v1/settings/artifact-sources",
+            get(settings::get_artifact_sources),
+        )
+        .route(
+            "/api/v1/settings/artifact-sources",
+            put(settings::put_artifact_sources),
+        )
+        .route(
+            "/api/v1/settings/artifact-sources",
+            delete(settings::delete_artifact_sources),
+        )
+        .route("/api/v1/assets", get(assets::list_assets))
+        .route("/api/v1/assets/import", post(assets::import_assets))
+        .route("/api/v1/assets/export", get(assets::export_assets))
+        .route("/api/v1/assets/reset-all", post(assets::reset_all_assets))
+        .route("/api/v1/assets/{*asset_path}", get(assets::get_asset))
+        .route("/api/v1/assets/{*asset_path}", put(assets::put_asset))
+        .route("/api/v1/assets/{*asset_path}", delete(assets::delete_asset))
         .route("/api/v1/jobs", get(jobs::list_jobs))
         .route("/api/v1/jobs/{id}", get(jobs::get_job))
         .route("/api/v1/jobs/{id}/events", get(jobs::stream_job_events))

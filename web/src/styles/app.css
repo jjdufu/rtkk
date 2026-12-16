@@ -75,6 +75,11 @@
   *::-webkit-scrollbar-corner {
     background: transparent;
   }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--xblue) 55%, transparent);
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
@@ -83,11 +88,6 @@
 
 .font-mono-code {
   font-family: var(--font-mono);
-}
-
-:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--xblue) 55%, transparent);
-  outline-offset: 2px;
 }
 
 /* ============================================================================
@@ -240,7 +240,8 @@
     border-color: var(--border-hover);
   }
 
-  .park-input:focus {
+  .park-input:focus,
+  .park-input:focus-visible {
     outline: none;
     background-color: var(--card);
     border-color: var(--xblue);
@@ -278,7 +279,8 @@
     border-color: var(--border-hover);
   }
 
-  .park-textarea:focus {
+  .park-textarea:focus,
+  .park-textarea:focus-visible {
     outline: none;
     background-color: var(--card);
     border-color: var(--xblue);

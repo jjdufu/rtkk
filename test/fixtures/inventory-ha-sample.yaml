@@ -1,9 +1,9 @@
-# 6-node HA (3M + 3W) test fixture decoupled from production clean-slate configs/inventory.yaml.
+# 6-node HA (3M + 3W) test fixture for offline template rendering and integration gates.
 vars:
   ansible_user: "root"
   ansible_ssh_pass: "change-me"
   rtkk_bin: "./target/release/rtkk"
-  rtkk_inventory: "configs/inventory.yaml"
+  rtkk_inventory: "test/fixtures/inventory-ha-sample.yaml"
   images_file: "configs/images.yaml"
   registry:
     url: "10.0.0.10/rtkk"

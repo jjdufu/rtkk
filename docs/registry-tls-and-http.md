@@ -172,9 +172,9 @@ server = "https://10.0.0.10"
     authorization = ["Basic <BASE64_CREDENTIAL>"]
 ```
 
-### 5.3 更新 `configs/inventory.yaml` 启用严格 HTTPS
+### 5.3 更新集群配置启用严格 HTTPS
 
-完成仓库 HTTPS 改造后，在 `configs/inventory.yaml` 中显式锁定 `scheme: "https"`、指定 `ca_cert_file`，并将 `registry.insecure` 与 `image_sync.insecure` 全部设为 `false`：
+完成仓库 HTTPS 改造后，在集群配置中显式锁定 `scheme: "https"`、上传/指定 CA 证书，并将 `registry.insecure` 与 `image_sync.insecure`（默认 `false`）全部保持为 `false`：
 
 ```yaml
 vars:
@@ -202,7 +202,7 @@ vars:
 curl -sS -o /dev/null -w "%{http_code}\n" --cacert ./pki/registry-ca.crt https://10.0.0.10/v2/
 
 # 2) 使用 rtkk 在严格 TLS 模式下推送镜像
-rtkk push-images -i configs/inventory.yaml --images-file configs/images.yaml -l logs/push-images.log
+rtkk push-images -i ./inventory.yaml --images-file configs/images.yaml -l logs/push-images.log
 ```
 
 ---

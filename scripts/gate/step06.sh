@@ -51,7 +51,7 @@ test_playbook_outline_and_tagged_run() {
   local ccode cid
   ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
     -H "$AUTH_HDR" -H "Content-Type: application/json" \
-    -d '{"name":"step06-ops"}')"
+    -d '{"name":"step06-ops","fill_recommended_versions":true}')"
   assert_eq "$ccode" "201" "create cluster for step06 must return 201"
   cid="$(json_field "$GATE_HTTP_BODY" '.id')"
   printf '%s' "$cid" > "$CID_FILE"
@@ -174,7 +174,7 @@ test_cleanup_extra_vars_guard_and_state_reset() {
   outline_code="$(http_status GET "${GATE_BASE_URL}/api/v1/playbooks/cleanup/outline" -H "$AUTH_HDR")"
   assert_eq "$outline_code" "200" "GET /api/v1/playbooks/cleanup/outline must return 200"
   plays_len="$(json_field "$GATE_HTTP_BODY" '.plays | length')"
-  assert_eq "$plays_len" "2" "cleanup.yaml outline must contain 2 plays"
+  assert_eq "$plays_len" "6" "cleanup.yaml outline must contain 6 plays"
   local st
   for st in stage1 stage2 stage3 stage4 stage5 stage6; do
     assert_contains "$(cat "$GATE_HTTP_BODY")" "\"${st}\"" "cleanup.yaml outline must include tag ${st}"

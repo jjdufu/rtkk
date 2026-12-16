@@ -81,15 +81,10 @@ export function TemplatePreviewDrawer({
       title="配置渲染预览"
       side="right"
       widthClass="max-w-5xl"
-      footer={
-        <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-          关闭
-        </Button>
-      }
     >
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="w-64">
+      <div className="flex flex-col gap-3 h-full min-h-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="w-full sm:w-72">
             <Select
               ariaLabel="目标节点"
               value={selectedHost}
@@ -137,8 +132,8 @@ export function TemplatePreviewDrawer({
           onRetry={() => selectedHost && void runRender(selectedHost)}
         >
           {files.length > 0 ? (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-4 space-y-1 max-h-[600px] overflow-y-auto">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0">
+              <div className="lg:col-span-4 space-y-1 overflow-y-auto max-h-56 lg:max-h-none pr-1">
                 {files.map((file) => {
                   const selected = file.name === activeFile?.name;
                   const byteCount = new TextEncoder().encode(file.content).length;
@@ -152,7 +147,7 @@ export function TemplatePreviewDrawer({
                       }`}
                       style={
                         selected
-                          ? { backgroundColor: "var(--sidebar-active)", color: "var(--xblue)" }
+                          ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
                           : { backgroundColor: "transparent", color: "var(--text)" }
                       }
                     >
@@ -184,11 +179,11 @@ export function TemplatePreviewDrawer({
                 })}
               </div>
 
-              <div className="lg:col-span-8 min-w-0">
+              <div className="lg:col-span-8 min-w-0 flex flex-col min-h-0">
                 {activeFile ? (
-                  <div className="park-panel overflow-hidden">
+                  <div className="park-panel overflow-hidden flex flex-col flex-1 min-h-0">
                     <div
-                      className="px-3.5 py-2 border-b flex items-center justify-between gap-2"
+                      className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
                       style={{
                         backgroundColor: "var(--surface)",
                         borderColor: "var(--border-subtle)",
@@ -207,7 +202,7 @@ export function TemplatePreviewDrawer({
                     </div>
                     {activeFile.validation_error ? (
                       <div
-                        className="px-3.5 py-2 text-xs border-b font-mono-code"
+                        className="px-3.5 py-2 text-xs border-b font-mono-code shrink-0"
                         style={{
                           borderColor: "var(--status-err-border)",
                           color: "var(--status-err-fg)",
@@ -218,7 +213,7 @@ export function TemplatePreviewDrawer({
                       </div>
                     ) : null}
                     <pre
-                      className="m-0 p-3.5 overflow-x-auto max-h-[560px] overflow-y-auto font-mono-code text-xs leading-relaxed"
+                      className="m-0 p-3.5 flex-1 min-h-0 overflow-auto font-mono-code text-xs leading-relaxed"
                       style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
                     >
                       <code>{activeFile.content}</code>

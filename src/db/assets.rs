@@ -143,6 +143,34 @@ pub const BUILTIN_ASSETS: &[BuiltinAssetSeed] = &[
         content: include_str!("../../configs/roles/custom-manifests/tasks/main.yaml"),
     },
     BuiltinAssetSeed {
+        asset_path: "roles/debian13-baseline/defaults/main.yaml",
+        kind: AssetKind::RoleDefaults,
+        logical_name: "debian13-baseline",
+        format: AssetFormat::Yaml,
+        content: include_str!("../../configs/roles/debian13-baseline/defaults/main.yaml"),
+    },
+    BuiltinAssetSeed {
+        asset_path: "roles/debian13-baseline/tasks/main.yaml",
+        kind: AssetKind::RoleTasks,
+        logical_name: "debian13-baseline",
+        format: AssetFormat::Yaml,
+        content: include_str!("../../configs/roles/debian13-baseline/tasks/main.yaml"),
+    },
+    BuiltinAssetSeed {
+        asset_path: "roles/debian13-baseline-restore/defaults/main.yaml",
+        kind: AssetKind::RoleDefaults,
+        logical_name: "debian13-baseline-restore",
+        format: AssetFormat::Yaml,
+        content: include_str!("../../configs/roles/debian13-baseline-restore/defaults/main.yaml"),
+    },
+    BuiltinAssetSeed {
+        asset_path: "roles/debian13-baseline-restore/tasks/main.yaml",
+        kind: AssetKind::RoleTasks,
+        logical_name: "debian13-baseline-restore",
+        format: AssetFormat::Yaml,
+        content: include_str!("../../configs/roles/debian13-baseline-restore/tasks/main.yaml"),
+    },
+    BuiltinAssetSeed {
         asset_path: "roles/debian13-preflight/defaults/main.yaml",
         kind: AssetKind::RoleDefaults,
         logical_name: "debian13-preflight",
@@ -218,13 +246,6 @@ pub const BUILTIN_ASSETS: &[BuiltinAssetSeed] = &[
         logical_name: "images.yaml",
         format: AssetFormat::Gtmpl,
         content: include_str!("../../configs/images.yaml"),
-    },
-    BuiltinAssetSeed {
-        asset_path: "skeletons/inventory.yaml",
-        kind: AssetKind::Skeleton,
-        logical_name: "inventory.yaml",
-        format: AssetFormat::Yaml,
-        content: include_str!("../../configs/inventory.yaml"),
     },
 ];
 

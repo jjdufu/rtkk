@@ -66,6 +66,12 @@ pub struct CreateClusterJsonRequest {
     /// Optional raw `v0.0.7` / `v1.0` `inventory.yaml` content to import during creation.
     #[serde(default)]
     pub raw_yaml: Option<String>,
+    /// When `true` (and `raw_yaml` is absent), pre-populates the 14 verified recommended component versions into `vars`.
+    #[serde(default)]
+    pub fill_recommended_versions: bool,
+    /// Optional existing cluster ID from which to one-shot copy the 14 component versions (and `download_arch`).
+    #[serde(default)]
+    pub copy_versions_from_cluster_id: Option<String>,
 }
 
 /// Request body for `PATCH /api/v1/clusters/{cid}`.
@@ -609,6 +615,8 @@ fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError
                 | "groups"
                 | "manifests"
                 | "monitoring"
+                | "stack_profile_id"
+                | "stack_profile"
         ) {
             continue;
         }
@@ -769,25 +777,18 @@ fn validate_normalized_doc(
     Ok((flat, configured, warnings))
 }
 
-async fn load_skeleton_doc(store: &SqliteStore) -> Result<Value, ApiError> {
-    if let Some(asset) = store
-        .get_builtin_asset_by_path("skeletons/inventory.yaml")
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to load skeleton asset: {e}")))?
-        && let Ok(val) = serde_yml::from_str::<Value>(&asset.content)
-    {
-        return Ok(val);
-    }
-    Ok(serde_json::json!({
+fn clean_minimal_inventory_doc() -> Value {
+    serde_json::json!({
         "vars": {},
         "hosts": {},
         "roles": {
             "kube_control_plane": [],
             "etcd": [],
-            "kube_node": []
+            "kube_node": [],
+            "k8s_cluster": ["kube_control_plane", "kube_node"]
         },
         "role_vars": {}
-    }))
+    })
 }
 
 fn apply_topology_preset(doc: &mut Value, preset: Option<&str>) {
@@ -1049,6 +1050,111 @@ pub async fn list_clusters(
     Ok(Json(ListClustersResponse { items }))
 }
 
+async fn apply_initial_version_fill(
+    store: &SqliteStore,
+    doc: &mut Value,
+    fill_recommended: bool,
+    copy_from_cid: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(src_cid) = copy_from_cid.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = ensure_cluster_exists(store, src_cid).await?;
+        let rev = store
+            .get_latest_revision(src_cid)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| {
+                ApiError::invalid_argument(format!(
+                    "Source cluster '{src_cid}' has no configuration"
+                ))
+            })?;
+        if let Some(src_vars) = rev.vars_json.as_object()
+            && let Some(root) = doc.as_object_mut()
+            && let Some(target_vars) = ensure_nested_object(root, "vars")
+        {
+            for key in crate::db::models::REQUIRED_VERSION_KEYS {
+                if let Some(val) = src_vars.get(key) {
+                    target_vars.insert(key.to_owned(), val.clone());
+                }
+            }
+            if let Some(arch) = src_vars.get("download_arch") {
+                target_vars.insert("download_arch".to_owned(), arch.clone());
+            }
+        }
+        return Ok(());
+    }
+    if fill_recommended
+        && let Some(root) = doc.as_object_mut()
+        && let Some(target_vars) = ensure_nested_object(root, "vars")
+    {
+        for (k, v) in crate::db::recommended_stacks::recommended_stack_versions().to_json_map() {
+            target_vars.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
+struct ParsedCreateClusterInput {
+    name_raw: String,
+    description: String,
+    initial_doc: Value,
+    source: RevisionSource,
+    fill_recommended_versions: bool,
+    copy_versions_from_cluster_id: Option<String>,
+}
+
+fn parse_create_cluster_payload(
+    headers: &HeaderMap,
+    query: CreateClusterQuery,
+    body: &Bytes,
+) -> Result<ParsedCreateClusterInput, ApiError> {
+    if is_yaml_content_type(headers) {
+        let yaml_str = std::str::from_utf8(body)
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid UTF-8 YAML body: {e}")))?;
+        let parsed: Value = serde_yml::from_str(yaml_str)
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory YAML: {e}")))?;
+        let name_raw = query
+            .name
+            .unwrap_or_else(|| format!("imported-{:06x}", rand::random::<u32>() & 0x00ff_ffff));
+        let description = query
+            .description
+            .unwrap_or_else(|| "Imported from inventory.yaml".to_owned());
+        return Ok(ParsedCreateClusterInput {
+            name_raw,
+            description,
+            initial_doc: parsed,
+            source: RevisionSource::YamlImport,
+            fill_recommended_versions: false,
+            copy_versions_from_cluster_id: None,
+        });
+    }
+
+    let req: CreateClusterJsonRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::invalid_argument(format!("Invalid JSON body: {e}")))?;
+    if let Some(raw_yaml) = req.raw_yaml.as_deref().filter(|s| !s.trim().is_empty()) {
+        let parsed: Value = serde_yml::from_str(raw_yaml)
+            .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory YAML: {e}")))?;
+        Ok(ParsedCreateClusterInput {
+            name_raw: req.name,
+            description: req.description,
+            initial_doc: parsed,
+            source: RevisionSource::YamlImport,
+            fill_recommended_versions: false,
+            copy_versions_from_cluster_id: None,
+        })
+    } else {
+        let mut doc = clean_minimal_inventory_doc();
+        apply_topology_preset(&mut doc, req.preset.as_deref());
+        Ok(ParsedCreateClusterInput {
+            name_raw: req.name,
+            description: req.description,
+            initial_doc: doc,
+            source: RevisionSource::Webui,
+            fill_recommended_versions: req.fill_recommended_versions,
+            copy_versions_from_cluster_id: req.copy_versions_from_cluster_id,
+        })
+    }
+}
+
 /// Creates a new cluster from JSON options or imports a `v0.0.7` `inventory.yaml` (`POST /api/v1/clusters`).
 ///
 /// # Errors
@@ -1061,38 +1167,16 @@ pub async fn create_cluster(
     Query(query): Query<CreateClusterQuery>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ClusterRecord>), ApiError> {
-    let (name_raw, description, initial_doc, source) = if is_yaml_content_type(&headers) {
-        let yaml_str = std::str::from_utf8(&body)
-            .map_err(|e| ApiError::invalid_argument(format!("Invalid UTF-8 YAML body: {e}")))?;
-        let parsed: Value = serde_yml::from_str(yaml_str)
-            .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory YAML: {e}")))?;
-        let default_name = query
-            .name
-            .unwrap_or_else(|| format!("imported-{:06x}", rand::random::<u32>() & 0x00ff_ffff));
-        let desc = query
-            .description
-            .unwrap_or_else(|| "Imported from inventory.yaml".to_owned());
-        (default_name, desc, parsed, RevisionSource::YamlImport)
-    } else {
-        let req: CreateClusterJsonRequest = serde_json::from_slice(&body)
-            .map_err(|e| ApiError::invalid_argument(format!("Invalid JSON body: {e}")))?;
-        if let Some(raw_yaml) = req.raw_yaml.as_deref().filter(|s| !s.trim().is_empty()) {
-            let parsed: Value = serde_yml::from_str(raw_yaml)
-                .map_err(|e| ApiError::invalid_argument(format!("Invalid inventory YAML: {e}")))?;
-            (
-                req.name,
-                req.description,
-                parsed,
-                RevisionSource::YamlImport,
-            )
-        } else {
-            let mut skeleton = load_skeleton_doc(state.store()).await?;
-            apply_topology_preset(&mut skeleton, req.preset.as_deref());
-            (req.name, req.description, skeleton, RevisionSource::Webui)
-        }
-    };
+    let mut parsed = parse_create_cluster_payload(&headers, query, &body)?;
+    apply_initial_version_fill(
+        state.store(),
+        &mut parsed.initial_doc,
+        parsed.fill_recommended_versions,
+        parsed.copy_versions_from_cluster_id.as_deref(),
+    )
+    .await?;
 
-    let name = validate_cluster_name(&name_raw)?;
+    let name = validate_cluster_name(&parsed.name_raw)?;
     if state
         .store()
         .get_cluster_by_name(&name)
@@ -1105,7 +1189,7 @@ pub async fn create_cluster(
         )));
     }
 
-    let norm = normalize_inventory_doc(&initial_doc)?;
+    let norm = normalize_inventory_doc(&parsed.initial_doc)?;
     let (_flat, configured, _warnings) = validate_normalized_doc(&norm)?;
     let status = if configured {
         ClusterStatus::Configured
@@ -1122,7 +1206,7 @@ pub async fn create_cluster(
         .create_cluster(CreateClusterInput {
             id: cid.clone(),
             name,
-            description,
+            description: parsed.description,
             status,
             configured,
             monitor_enabled,
@@ -1140,7 +1224,7 @@ pub async fn create_cluster(
             roles_json: norm.roles,
             role_vars_json: norm.role_vars,
             change_note: "Initial cluster creation".to_owned(),
-            source,
+            source: parsed.source,
             configured,
             status: Some(status),
         })
@@ -1606,8 +1690,8 @@ pub async fn reset_cluster_config(
         .jobs()
         .try_acquire_cluster_lock(&cid, "reset_config")?;
     let _ = ensure_cluster_exists(state.store(), &cid).await?;
-    let skeleton = load_skeleton_doc(state.store()).await?;
-    let norm = normalize_inventory_doc(&skeleton)?;
+    let blank_doc = clean_minimal_inventory_doc();
+    let norm = normalize_inventory_doc(&blank_doc)?;
 
     let rev = state
         .store()
@@ -1617,7 +1701,7 @@ pub async fn reset_cluster_config(
             hosts_json: norm.hosts,
             roles_json: norm.roles,
             role_vars_json: norm.role_vars,
-            change_note: "Reset to clean-slate skeleton".to_owned(),
+            change_note: "Reset to clean blank config".to_owned(),
             source: RevisionSource::ApiPut,
             configured: false,
             status: Some(ClusterStatus::Draft),
@@ -1812,13 +1896,23 @@ pub async fn validate_cluster_config(
     };
 
     let norm = normalize_inventory_doc(&candidate)?;
-    let (flat, configured, warnings) = validate_normalized_doc(&norm)?;
+    let (flat, configured, mut warnings) = validate_normalized_doc(&norm)?;
     let _ = build_target_configs_with_options(
         &flat,
         Some(&state.store().layout().known_hosts_path()),
         None,
     )
     .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+
+    if let Some(obj) = norm.vars.as_object() {
+        let missing = crate::inventory::missing_required_version_keys(obj);
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "Missing component version keys (fill all 14 versions in cluster vars): {}",
+                missing.join(", ")
+            ));
+        }
+    }
 
     Ok(Json(ValidateConfigResponse {
         valid: true,

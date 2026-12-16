@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "./components/layout/AppShell";
 import { ToastProvider } from "./components/primitives/Toast";
-import { ActiveClusterProvider } from "./hooks/useActiveCluster";
+import { ActiveClusterProvider, useActiveCluster } from "./hooks/useActiveCluster";
 import {
   fetchAuthMe,
   fetchSystemOverview,
@@ -17,29 +17,125 @@ import { ClusterWorkspacePage } from "./pages/ClusterWorkspacePage";
 import { JobDetailPage } from "./pages/JobDetailPage";
 import { JobsPage } from "./pages/JobsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { SettingsPage } from "./pages/SettingsPage";
+
+interface AuthenticatedConsoleProps {
+  authInfo: AuthMeResponse;
+  pathname: string;
+  search: string;
+  activeJobsCount: number;
+  onNavigate: (path: string, replace?: boolean) => void;
+  onLogout: () => void;
+}
+
+function AuthenticatedConsole({
+  authInfo,
+  pathname,
+  search,
+  activeJobsCount,
+  onNavigate,
+  onLogout,
+}: AuthenticatedConsoleProps) {
+  const { clusters, activeClusterId, setActiveClusterId } = useActiveCluster();
+  const resolved = resolveRoute(pathname, search);
+  const effectiveClusterId = resolved.clusterId ?? activeClusterId;
+
+  useEffect(() => {
+    if (
+      resolved.clusterId &&
+      resolved.clusterId !== activeClusterId &&
+      clusters.some((c) => c.id === resolved.clusterId)
+    ) {
+      setActiveClusterId(resolved.clusterId);
+    }
+  }, [resolved.clusterId, activeClusterId, clusters, setActiveClusterId]);
+
+  const handleSelectCluster = useCallback(
+    (nextClusterId: string) => {
+      setActiveClusterId(nextClusterId);
+      if (resolved.entry.clusterSubTab) {
+        onNavigate(buildClusterPath(nextClusterId, resolved.clusterTab));
+      }
+    },
+    [setActiveClusterId, resolved.entry.clusterSubTab, resolved.clusterTab, onNavigate],
+  );
+
+  return (
+    <AppShell
+      activeRouteKey={resolved.entry.key}
+      pageTitle={resolved.entry.label}
+      showClusterSwitcher={Boolean(resolved.entry.clusterAware)}
+      selectedClusterId={effectiveClusterId}
+      onSelectCluster={handleSelectCluster}
+      authInfo={authInfo}
+      activeJobsCount={activeJobsCount}
+      onNavigate={(p) => onNavigate(p)}
+      onClusterCreatedOrImported={(cid) => {
+        setActiveClusterId(cid);
+        onNavigate(buildClusterPath(cid, "nodes"));
+      }}
+      onClusterDeleted={(cid) => {
+        if (resolved.clusterId === cid) {
+          onNavigate("/clusters", true);
+        }
+      }}
+      onLogout={onLogout}
+    >
+      {resolved.entry.key === "clusters" ? (
+        <ClustersPage onNavigate={(p) => onNavigate(p)} />
+      ) : resolved.entry.clusterSubTab ? (
+        <ClusterWorkspacePage
+          clusterId={effectiveClusterId}
+          activeTab={resolved.clusterTab}
+          onNavigate={(p) => onNavigate(p)}
+        />
+      ) : resolved.entry.key === "packages" ? (
+        <ArtifactsPage mode="packages" dataDir={authInfo.data_dir} onNavigate={(p) => onNavigate(p)} />
+      ) : resolved.entry.key === "images" ? (
+        <ArtifactsPage mode="images" dataDir={authInfo.data_dir} onNavigate={(p) => onNavigate(p)} />
+      ) : resolved.entry.key === "sources" ? (
+        <SettingsPage mode="sources" />
+      ) : resolved.entry.key === "assets" ? (
+        <SettingsPage mode="assets" />
+      ) : resolved.entry.key === "job_detail" && resolved.jobId ? (
+        <JobDetailPage jobId={resolved.jobId} onNavigate={(p) => onNavigate(p)} />
+      ) : (
+        <JobsPage onNavigate={(p) => onNavigate(p)} />
+      )}
+    </AppShell>
+  );
+}
 
 function RouterRoot() {
-  const [pathname, setPathname] = useState<string>(() =>
-    typeof window !== "undefined" ? window.location.pathname : "/clusters",
+  const [locationState, setLocationState] = useState<{ pathname: string; search: string }>(() =>
+    typeof window !== "undefined"
+      ? { pathname: window.location.pathname, search: window.location.search }
+      : { pathname: "/clusters", search: "" },
   );
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authInfo, setAuthInfo] = useState<AuthMeResponse | null>(null);
   const [activeJobsCount, setActiveJobsCount] = useState(0);
 
   const navigate = useCallback((nextPath: string, replace = false) => {
-    if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
+    const [pathOnly, queryPart] = nextPath.split("?");
+    const pathname = pathOnly || "/clusters";
+    const search = queryPart ? `?${queryPart}` : "";
+    if (
+      typeof window !== "undefined" &&
+      (window.location.pathname !== pathname || window.location.search !== search)
+    ) {
       if (replace) {
-        window.history.replaceState(null, "", nextPath);
+        window.history.replaceState(null, "", `${pathname}${search}`);
       } else {
-        window.history.pushState(null, "", nextPath);
+        window.history.pushState(null, "", `${pathname}${search}`);
       }
     }
-    setPathname(nextPath);
+    setLocationState({ pathname, search });
   }, []);
 
   useEffect(() => {
     const onPopState = () => {
-      setPathname(window.location.pathname);
+      setLocationState({ pathname: window.location.pathname, search: window.location.search });
     };
     window.addEventListener("popstate", onPopState);
     return () => {
@@ -63,16 +159,9 @@ function RouterRoot() {
       const me = await fetchAuthMe();
       if (me.authenticated) {
         setAuthInfo(me);
-        if (
-          window.location.pathname === "/login" ||
-          window.location.pathname === "/" ||
-          window.location.pathname === "/overview"
-        ) {
+        if (window.location.pathname === "/login" || window.location.pathname === "/") {
           navigate("/clusters", true);
         }
-        fetchSystemOverview()
-          .then((ov) => setActiveJobsCount(ov.active_cluster_jobs + ov.active_global_jobs))
-          .catch(() => setActiveJobsCount(0));
       } else {
         setAuthInfo(null);
         navigate("/login", true);
@@ -91,12 +180,19 @@ function RouterRoot() {
 
   useEffect(() => {
     if (!authInfo) {
-      return;
+      return undefined;
     }
-    fetchSystemOverview()
-      .then((ov) => setActiveJobsCount(ov.active_cluster_jobs + ov.active_global_jobs))
-      .catch(() => setActiveJobsCount(0));
-  }, [pathname, authInfo]);
+    const refreshOverview = () => {
+      fetchSystemOverview()
+        .then((ov) => setActiveJobsCount(ov.active_cluster_jobs + ov.active_global_jobs))
+        .catch(() => setActiveJobsCount(0));
+    };
+    refreshOverview();
+    window.addEventListener("rtkk:refresh-overview", refreshOverview);
+    return () => {
+      window.removeEventListener("rtkk:refresh-overview", refreshOverview);
+    };
+  }, [locationState.pathname, authInfo]);
 
   const handleLoginSuccess = useCallback(() => {
     void refreshSession().then(() => {
@@ -129,44 +225,21 @@ function RouterRoot() {
     );
   }
 
-  const resolved = resolveRoute(pathname);
-
+  const resolved = resolveRoute(locationState.pathname, locationState.search);
   if (!authInfo || resolved.entry.key === "login") {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
   return (
     <ActiveClusterProvider>
-      <AppShell
-        activeRouteKey={resolved.entry.key}
-        pageTitle={resolved.entry.label}
+      <AuthenticatedConsole
         authInfo={authInfo}
+        pathname={locationState.pathname}
+        search={locationState.search}
         activeJobsCount={activeJobsCount}
-        onNavigate={(p) => navigate(p)}
-        onClusterCreatedOrImported={(cid) => navigate(buildClusterPath(cid, "config"))}
-        onClusterDeleted={(cid) => {
-          if (resolved.clusterId === cid) {
-            navigate("/clusters", true);
-          }
-        }}
+        onNavigate={navigate}
         onLogout={() => void handleLogout()}
-      >
-        {resolved.entry.key === "clusters" ? (
-          <ClustersPage onNavigate={(p) => navigate(p)} />
-        ) : resolved.entry.key === "cluster_detail" && resolved.clusterId ? (
-          <ClusterWorkspacePage
-            clusterId={resolved.clusterId}
-            activeTab={resolved.clusterTab}
-            onNavigate={(p) => navigate(p)}
-          />
-        ) : resolved.entry.key === "artifacts" ? (
-          <ArtifactsPage dataDir={authInfo.data_dir} onNavigate={(p) => navigate(p)} />
-        ) : resolved.entry.key === "job_detail" && resolved.jobId ? (
-          <JobDetailPage jobId={resolved.jobId} onNavigate={(p) => navigate(p)} />
-        ) : (
-          <JobsPage onNavigate={(p) => navigate(p)} />
-        )}
-      </AppShell>
+      />
     </ActiveClusterProvider>
   );
 }

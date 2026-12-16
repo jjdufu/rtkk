@@ -426,34 +426,6 @@
         rm -f /usr/local/bin/etcd* /usr/bin/kubeadm /usr/bin/kubelet /usr/bin/kubectl /usr/bin/helm 2>/dev/null || true
         rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /var/lib/cilium /etc/cni /opt/cni /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /etc/apiserver /var/log/pods /var/log/containers 2>/dev/null || true
 
-        rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/*cilium* 2>/dev/null || true
-        sysctl --system >/dev/null 2>&1 || true
-
-        if [ "$keep_docker" = "false" ]; then
-          rm -f /etc/modules-load.d/br_netfilter.conf /etc/modules-load.d/overlay.conf /etc/modules-load.d/nf_conntrack.conf 2>/dev/null || true
-        fi
-
-        chrony_changed="false"
-        for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
-          if [ -f "$f" ]; then
-            rm -f "$f"
-            chrony_changed="true"
-          fi
-        done
-        if [ "$chrony_changed" = "true" ]; then
-          systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
-        fi
-        timesyncd_changed="false"
-        for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
-          if [ -f "$f" ]; then
-            rm -f "$f"
-            timesyncd_changed="true"
-          fi
-        done
-        if [ "$timesyncd_changed" = "true" ]; then
-          systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
-        fi
-
         rm -rf /root/.kube 2>/dev/null || true
         if [ -n "$auser" ] && [ "$auser" != "root" ]; then
           uhome="$(getent passwd "$auser" 2>/dev/null | cut -d: -f6 || true)"
@@ -501,6 +473,15 @@
         exit 0
       tags: ["stage4"]
 
+- name: Play 1b - Restore Pre-K8s Host Baseline on Kubernetes Cluster Nodes
+  hosts: k8s_cluster
+  roles:
+    - role: debian13-baseline-restore
+      tags: ["stage4"]
+
+- name: Play 1c - Verify Zero-Residue Cleanliness and Optional Reboot on Kubernetes Cluster Nodes
+  hosts: k8s_cluster
+  tasks:
     - name: Stage 5 - Verify Zero-Residue Cleanliness on Cluster Node
       shell: |
         set -u
@@ -606,6 +587,10 @@
             break
           fi
         done
+
+        if [ -e /etc/sysctl.d/99-zz-rtkk-k8s.conf ] || [ -e /var/backups/rtkk/pre-k8s ]; then
+          add_residue "baseline"
+        fi
 
         if [ "$keep_docker" = "true" ]; then
           if [ -f /lib/systemd/system/containerd.service ] || [ -f /usr/lib/systemd/system/containerd.service ] || [ -f /etc/systemd/system/containerd.service ]; then
@@ -727,29 +712,6 @@
 
             rm -f /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer /usr/local/bin/etcd* 2>/dev/null || true
             rm -rf /etc/etcd /etc/ssl/etcd /var/lib/etcd 2>/dev/null || true
-            rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf 2>/dev/null || true
-            sysctl --system >/dev/null 2>&1 || true
-
-            chrony_changed="false"
-            for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
-              if [ -f "$f" ]; then
-                rm -f "$f"
-                chrony_changed="true"
-              fi
-            done
-            if [ "$chrony_changed" = "true" ]; then
-              systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
-            fi
-            timesyncd_changed="false"
-            for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
-              if [ -f "$f" ]; then
-                rm -f "$f"
-                timesyncd_changed="true"
-              fi
-            done
-            if [ "$timesyncd_changed" = "true" ]; then
-              systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
-            fi
 
             if [ -f /etc/hosts ]; then
               sed -i -e '/^# RTKK HOSTS START$/,/^# RTKK HOSTS END$/d' -e '/^# BEGIN RTKK HOSTS$/,/^# END RTKK HOSTS$/d' /etc/hosts 2>/dev/null || true
@@ -766,6 +728,19 @@
             exit 0
           tags: ["stage4"]
 
+- name: Play 2b - Restore Pre-K8s Host Baseline on Dedicated External Etcd Nodes
+  hosts: etcd
+  roles:
+    - role: debian13-baseline-restore
+      when: 'not (has .inventory_hostname .groups.k8s_cluster)'
+      tags: ["stage4"]
+
+- name: Play 2c - Verify Zero-Residue Cleanliness and Optional Reboot on Dedicated External Etcd Nodes
+  hosts: etcd
+  tasks:
+    - name: Dedicated external Etcd node zero-residue verification and reboot workflow
+      when: 'not (has .inventory_hostname .groups.k8s_cluster)'
+      block:
         - name: Stage 5 - Verify Zero-Residue Cleanliness on External Etcd Node
           shell: |
             set -u
@@ -818,6 +793,9 @@
                 break
               fi
             done
+            if [ -e /etc/sysctl.d/99-zz-rtkk-k8s.conf ] || [ -e /var/backups/rtkk/pre-k8s ]; then
+              add_residue "baseline"
+            fi
             if [ -z "$residues" ]; then
               printf 'CLEAN'
             else

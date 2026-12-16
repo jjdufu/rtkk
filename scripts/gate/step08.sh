@@ -107,6 +107,16 @@ test_clean_slate_and_agent_curl_workflow() {
   assert_eq "$put_yaml_code" "200" "PUT cluster config with application/x-yaml must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.configured')" "true" "YAML PUT must keep configured=true"
 
+  # 5b. Fill all 14 recommended component versions into agent-prod so deploy/templates render cleanly
+  local src_code rec_versions patch_ver_code
+  src_code="$(http_status GET "${GATE_BASE_URL}/api/v1/settings/artifact-sources" -H "$AUTH_HDR")"
+  assert_eq "$src_code" "200" "GET artifact-sources for step08 must return 200"
+  rec_versions="$(jq -c '.recommended_versions' "$GATE_HTTP_BODY")"
+  patch_ver_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson v "$rec_versions" '{vars: $v}')")"
+  assert_eq "$patch_ver_code" "200" "patch recommended versions onto agent-prod must return 200"
+
   # 6. Trigger tagged diskless job & verify GET /api/v1/jobs/{id}/logs
   local run_code job_id state logs_code
   run_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/operations/run" \
@@ -146,28 +156,33 @@ test_control_plane_kubevip_etcd_kubelet() {
   local cid
   cid="$(cat "$CID_FILE")"
 
+  local src_code rec_versions
+  src_code="$(http_status GET "${GATE_BASE_URL}/api/v1/settings/artifact-sources" -H "$AUTH_HDR")"
+  assert_eq "$src_code" "200" "GET artifact-sources after config reset must return 200"
+  rec_versions="$(jq -c '.recommended_versions' "$GATE_HTTP_BODY")"
+
   local patch_code
   patch_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
     -H "$AUTH_HDR" -H "Content-Type: application/json" \
-    -d '{
-      "vars": {
-        "control_plane_endpoint": "192.168.26.30:6443",
-        "vip_interface": "ens18",
-        "dns_upstream": "192.168.26.1",
-        "registry": {"url": "192.168.26.3/rtkk", "host": "192.168.26.3", "username": "admin", "password": "secret"}
-      },
-      "role_vars": {
-        "kube_control_plane": {
-          "kubelet_system_reserved_memory": "512Mi",
-          "kubelet_kube_reserved_memory": "512Mi"
+    -d "$(jq -nc --argjson rv "$rec_versions" '{
+      vars: ($rv + {
+        control_plane_endpoint: "192.168.26.30:6443",
+        vip_interface: "ens18",
+        dns_upstream: "192.168.26.1",
+        registry: {url: "192.168.26.3/rtkk", host: "192.168.26.3", username: "admin", password: "secret"}
+      }),
+      role_vars: {
+        kube_control_plane: {
+          kubelet_system_reserved_memory: "512Mi",
+          kubelet_kube_reserved_memory: "512Mi"
         },
-        "kube_node": {
-          "kubelet_system_reserved_memory": "1Gi",
-          "kubelet_kube_reserved_memory": "1Gi",
-          "kubelet_eviction_hard_memory_available": "1Gi"
+        kube_node: {
+          kubelet_system_reserved_memory: "1Gi",
+          kubelet_kube_reserved_memory: "1Gi",
+          kubelet_eviction_hard_memory_available: "1Gi"
         }
       },
-      "hosts": {
+      hosts: {
         "host-p31": "192.168.26.31",
         "host-p32": "192.168.26.32",
         "host-p33": "192.168.26.33",
@@ -182,12 +197,12 @@ test_control_plane_kubevip_etcd_kubelet() {
         "host-p48": "192.168.26.48",
         "host-p49": "192.168.26.49"
       },
-      "roles": {
-        "kube_control_plane": ["host-p31", "host-p32", "host-p33"],
-        "kube_node": ["host-p40", "host-p41", "host-p42", "host-p43", "host-p44", "host-p45", "host-p46", "host-p47", "host-p48", "host-p49"],
-        "etcd": ["host-p31", "host-p32", "host-p33"]
+      roles: {
+        kube_control_plane: ["host-p31", "host-p32", "host-p33"],
+        kube_node: ["host-p40", "host-p41", "host-p42", "host-p43", "host-p44", "host-p45", "host-p46", "host-p47", "host-p48", "host-p49"],
+        etcd: ["host-p31", "host-p32", "host-p33"]
       }
-    }')"
+    }')")"
   assert_eq "$patch_code" "200" "PATCH 3M+10W topology must return 200"
   assert_eq "$(json_field "$GATE_HTTP_BODY" '.hosts_count')" "13" "3M+10W topology must report 13 hosts"
 

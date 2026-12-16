@@ -7,7 +7,7 @@
 ## 铁律一：离线零外部运行时依赖
 
 1. **受控节点零额外依赖**：目标 Debian 13（`Trixie`）集群节点仅依赖标准 OpenSSH（SSH / SFTP）与基础系统工具，严禁要求目标节点预装 Python 解释器、Ansible、crane、skopeo 或预置容器守护进程。
-2. **单二进制纯离线 WebUI 与内嵌 SQLite**：前端构建产物（`web/dist/`）与 28 份官方编排资产完整编译内嵌至单一 `rtkk` 可执行文件，嵌入式 SQLite（`rusqlite` `bundled`）零外部数据库依赖；严禁在 HTML、CSS 或 TypeScript 中引用任何公网字体、外部图标库或第三方 CDN 地址。
+2. **单二进制纯离线 WebUI 与内嵌 SQLite**：前端构建产物（`web/dist/`）与 28 份官方编排资产完整编译内嵌至单一 `rtkk` 可执行文件且不向发行包释放 `configs/`；集群配置、版本栈、下载源、额外镜像清单与用户编排覆写统一持久化至嵌入式 SQLite（`rusqlite` `bundled`），零外部数据库依赖；`web/src/` 严格保持零公网字体、外部图标库与外部 URL 字面量（官方下载源预设由后端 API 下发）。
 3. **依赖准入与许可证红线**：新增任何 Rust crate 或前端 npm 依赖前，必须先在 [A6-DEPENDENCY-BASELINE.md](./docs/standards/A6-DEPENDENCY-BASELINE.md) 完成准入登记、说明现有依赖无法覆盖的原因并核验开源许可证；严禁引入 `AGPL`、`SSPL`、`BUSL` 等传染性或商业限制许可证组件。
 
 ---
@@ -48,6 +48,9 @@
 2. **纯 Daemon 最小暴露与双层作用域并发锁**：
    - `rtkk` 在宿主机直接启动时默认绑定回环地址 `127.0.0.1:19912`（Compose 容器显式传 `--listen 0.0.0.0:19912 --data-dir /data`），强制开启 CSPRNG 高熵令牌与常量时间比对会话鉴权。
    - 并发控制按 `ClusterLock(cid)` + `GlobalArtifactsRwLock` + `InspectRunning(cid)` 分层隔离：不同集群可并行部署与读取共享制品，同集群写任务冲突立即返回 `409 CONFLICT_ACTIVE_JOB`，12 项基础设施巡检自动避让集群写锁。
+3. **编排覆写层安全守卫与威胁模型**：
+   - 单管理员 Bearer Token 鉴权模型下，写入 `asset_overrides` 具备与运维操作员等同的编排执行权限；`asset_overrides.content` 与 `builtin_assets.content` 同为明文编排正文，凭据一律经 `cluster_secrets` 信封加密托管，严禁写入编排正文。
+   - 写入或批量导入覆写资产前强制执行四道静态校验：① **白名单路径校验**（仅允许覆写官方 28 份资产对应的规范路径，拒绝路径穿越与任意文件名）；② **静态编译与沙盒语法校验**（Playbook/Role 走内存 Overlay 全量编译全部 7 份官方剧本，校验 Role `defaults` 为合法 YAML Mapping、任务内联模板语法与全部 `hosts.toml` 任务锁定 `mode: "0600"`；`.gtmpl` 模板走纯解析入口不求值；`specs/images.yaml` 在隔离沙盒试渲染校验非空 `ImagesFile`；YAML 拒绝行首 Tab 与无引号 `mode:`）；③ **零凭据拦截**（拒绝私钥 PEM 头与非注释行携带 `userinfo` 的 URL）；④ **可审计与可回滚**（记录 `updated_at_ms`、`source` 与基线 `base_builtin_sha256`，支持单条与全部一键恢复官方基线）。
 
 ---
 

@@ -1,0 +1,121 @@
+- name: Restore pre-Kubernetes sysctl, systemd, limits, services, NTP, DNS, and swap baseline
+  shell: |
+    set -u
+    backup_dir="/var/backups/rtkk/pre-k8s"
+    cleanup_profile='{{ default "rtkk" .cleanup_profile }}'
+    purge_docker='{{ eq (printf "%v" (default false .purge_docker)) "true" }}'
+    keep_docker="false"
+    if [ "$cleanup_profile" = "universal" ] && [ "$purge_docker" = "true" ]; then
+      keep_docker="false"
+    elif command -v dockerd >/dev/null 2>&1 || systemctl list-unit-files docker.service docker.socket 2>/dev/null | grep -qE '^docker\.(service|socket)[[:space:]]'; then
+      keep_docker="true"
+    fi
+
+    rm -f /etc/sysctl.d/99-zz-rtkk-k8s.conf \
+          /etc/sysctl.d/99-zz-rtkk-kubernetes.conf \
+          /etc/sysctl.d/99-zz-rtkk-hardening.conf \
+          /etc/sysctl.d/99-kubernetes.conf \
+          /etc/sysctl.d/99-rtkk-hardening.conf \
+          /etc/sysctl.d/*cilium* 2>/dev/null || true
+
+    if [ -d "$backup_dir/sysctl.d" ]; then
+      for bak in "$backup_dir/sysctl.d"/*.bak; do
+        [ -f "$bak" ] || continue
+        case "$bak" in
+          *.extra.bak) continue ;;
+        esac
+        orig_name="$(basename "$bak" .bak)"
+        mv -f "$bak" "/etc/sysctl.d/$orig_name" 2>/dev/null || true
+      done
+      rm -rf "$backup_dir/sysctl.d" 2>/dev/null || true
+    fi
+
+    if [ -f "$backup_dir/sysctl.conf.bak" ]; then
+      mv -f "$backup_dir/sysctl.conf.bak" /etc/sysctl.conf 2>/dev/null || true
+    elif [ -f /etc/sysctl.conf ] && grep -q '^# \[rtkk-pre-k8s\] ' /etc/sysctl.conf 2>/dev/null; then
+      sed -i 's/^# \[rtkk-pre-k8s\] //' /etc/sysctl.conf 2>/dev/null || true
+    fi
+    sysctl --system >/dev/null 2>&1 || true
+
+    sd_removed="false"
+    if [ -f /etc/systemd/system.conf.d/99-zz-rtkk-systemd.conf ]; then
+      rm -f /etc/systemd/system.conf.d/99-zz-rtkk-systemd.conf
+      sd_removed="true"
+    fi
+    rm -f /etc/security/limits.d/99-zz-rtkk-limits.conf 2>/dev/null || true
+    if [ -f /etc/systemd/journald.conf.d/99-zz-rtkk-journald.conf ]; then
+      rm -f /etc/systemd/journald.conf.d/99-zz-rtkk-journald.conf
+      systemctl restart systemd-journald >/dev/null 2>&1 || true
+    fi
+    if [ "$sd_removed" = "true" ]; then
+      systemctl daemon-reexec >/dev/null 2>&1 || true
+    fi
+
+    if [ -f "$backup_dir/disabled-units.list" ]; then
+      while IFS='|' read -r unit was_enabled was_active; do
+        [ -n "$unit" ] || continue
+        if [ "$was_enabled" = "true" ]; then
+          systemctl enable "$unit" >/dev/null 2>&1 || true
+        fi
+        if [ "$was_active" = "true" ]; then
+          systemctl start "$unit" >/dev/null 2>&1 || true
+        fi
+      done < "$backup_dir/disabled-units.list"
+      rm -f "$backup_dir/disabled-units.list" 2>/dev/null || true
+    fi
+
+    chrony_changed="false"
+    for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
+      if [ -f "$f" ]; then rm -f "$f"; chrony_changed="true"; fi
+    done
+    for dis in /etc/chrony/sources.d/*.sources.rtkk-disabled; do
+      [ -f "$dis" ] || continue
+      mv -f "$dis" "${dis%.rtkk-disabled}" 2>/dev/null || true
+      chrony_changed="true"
+    done
+    if [ -f /etc/chrony/chrony.conf ] && grep -q '^# rtkk-replaced: ' /etc/chrony/chrony.conf 2>/dev/null; then
+      sed -i 's/^# rtkk-replaced: //' /etc/chrony/chrony.conf 2>/dev/null || true
+      chrony_changed="true"
+    fi
+    if [ "$chrony_changed" = "true" ]; then
+      systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
+    fi
+
+    timesyncd_changed="false"
+    for f in /etc/systemd/timesyncd.conf.d/zz-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
+      if [ -f "$f" ]; then rm -f "$f"; timesyncd_changed="true"; fi
+    done
+    if [ "$timesyncd_changed" = "true" ]; then
+      systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
+    fi
+
+    if [ -f /etc/systemd/resolved.conf.d/zz-rtkk-dns.conf ]; then
+      rm -f /etc/systemd/resolved.conf.d/zz-rtkk-dns.conf
+      systemctl restart systemd-resolved >/dev/null 2>&1 || true
+    fi
+    if [ -f "$backup_dir/resolv.conf.bak" ]; then
+      if [ ! -L /etc/resolv.conf ] || ! readlink -f /etc/resolv.conf 2>/dev/null | grep -q 'systemd/resolve'; then
+        mv -f "$backup_dir/resolv.conf.bak" /etc/resolv.conf 2>/dev/null || true
+      else
+        rm -f "$backup_dir/resolv.conf.bak" 2>/dev/null || true
+      fi
+    fi
+
+    if [ -f "$backup_dir/fstab-swap.done" ]; then
+      if [ -f /etc/fstab ] && grep -q '^# \[rtkk-pre-k8s-swap\] ' /etc/fstab 2>/dev/null; then
+        sed -i 's/^# \[rtkk-pre-k8s-swap\] //' /etc/fstab 2>/dev/null || true
+        swapon -a >/dev/null 2>&1 || true
+      fi
+      rm -f "$backup_dir/fstab-swap.done" 2>/dev/null || true
+    fi
+
+    if [ "$keep_docker" = "false" ]; then
+      rm -f /etc/modules-load.d/99-zz-rtkk-k8s.conf \
+            /etc/modules-load.d/br_netfilter.conf \
+            /etc/modules-load.d/overlay.conf \
+            /etc/modules-load.d/nf_conntrack.conf 2>/dev/null || true
+    fi
+
+    rmdir "$backup_dir" 2>/dev/null || true
+    rmdir /var/backups/rtkk 2>/dev/null || true
+    exit 0

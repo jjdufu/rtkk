@@ -7,6 +7,7 @@ export interface SwitchProps {
   description?: string;
   disabled?: boolean;
   ariaLabel?: string;
+  inline?: boolean;
 }
 
 export function Switch({
@@ -16,13 +17,14 @@ export function Switch({
   description,
   disabled = false,
   ariaLabel,
+  inline = false,
 }: SwitchProps) {
   return (
     <ArkSwitch.Root
       checked={checked}
       disabled={disabled}
       onCheckedChange={(details) => onChange(details.checked)}
-      className={`inline-flex items-center justify-between gap-3 ${
+      className={`${inline ? "inline-flex" : "flex w-full"} items-center justify-between gap-3 ${
         disabled ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
       }`}
     >

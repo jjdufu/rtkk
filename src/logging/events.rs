@@ -60,7 +60,7 @@ pub enum ExecutionEvent {
         bytes_done: u64,
         /// Total expected byte size if advertised.
         bytes_total: Option<u64>,
-        /// Transfer stage (`"pull_blob"`, `"push_blob"`, `"download_file"`).
+        /// Transfer stage (`"pull_blob"`, `"pull_image"`, `"push_blob"`, `"push_image"`, `"download_file"`).
         phase: String,
     },
     /// Diagnostic log record scoped to the active execution context.

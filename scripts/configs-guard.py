@@ -56,40 +56,30 @@ def scan_yaml_file(path: Path, errors: list[str]) -> None:
                 )
 
 
-def check_private_registry_hosts_toml(errors: list[str]) -> None:
-    deploy_path = REPO_ROOT / "configs" / "deploy.yaml"
-    if not deploy_path.is_file():
-        errors.append("configs/deploy.yaml: missing file")
-        return
-
-    text = deploy_path.read_text(encoding="utf-8")
-    # Split tasks on '    - name:' boundaries in deploy.yaml
-    task_blocks = re.split(r"\n(?=\s*-\s+name\s*:)", text)
-    matched_private_hosts_toml = False
-    for block in task_blocks:
-        if "hosts.toml" in block and ".registry." in block:
-            matched_private_hosts_toml = True
-            if not re.search(r'^\s*mode\s*:\s*["\']0600["\']\s*$', block, re.M):
-                errors.append(
-                    'configs/deploy.yaml: private registry hosts.toml task must explicitly declare mode: "0600"'
-                )
-    if not matched_private_hosts_toml:
-        errors.append("configs/deploy.yaml: could not locate private registry hosts.toml task block")
-
-
-def check_sample_inventory_hygiene(errors: list[str]) -> None:
-    inv_path = REPO_ROOT / "configs" / "inventory.yaml"
-    if not inv_path.is_file():
-        errors.append("configs/inventory.yaml: missing file")
-        return
-    text = inv_path.read_text(encoding="utf-8")
-    for key in ("ansible_ssh_pass", "password"):
-        for m in re.finditer(rf'^\s*{key}\s*:\s*["\']?([^"\'#\n]+)["\']?', text, re.M):
-            val = m.group(1).strip()
-            if val not in {"change-me", "<STRONG_PASSWORD>", "********", ""}:
-                errors.append(
-                    f"configs/inventory.yaml: {key} must use safe placeholder 'change-me', got {val!r}"
-                )
+def check_hosts_toml_mode_0600(errors: list[str]) -> None:
+    expected_files = (
+        ("configs/deploy.yaml", 4),
+        ("configs/scale-add.yaml", 4),
+    )
+    for rel, min_tasks in expected_files:
+        pb_path = REPO_ROOT / rel
+        if not pb_path.is_file():
+            errors.append(f"{rel}: missing file")
+            continue
+        text = pb_path.read_text(encoding="utf-8")
+        task_blocks = re.split(r"\n(?=\s*-\s+name\s*:)", text)
+        matched = 0
+        for block in task_blocks:
+            if "hosts.toml" in block and re.search(r"^\s*dest\s*:\s*.*hosts\.toml", block, re.M):
+                matched += 1
+                if not re.search(r'^\s*mode\s*:\s*["\']0600["\']\s*$', block, re.M):
+                    errors.append(
+                        f'{rel}: hosts.toml task block must explicitly declare mode: "0600"'
+                    )
+        if matched < min_tasks:
+            errors.append(
+                f"{rel}: expected at least {min_tasks} hosts.toml task blocks, found {matched}"
+            )
 
 
 def main() -> int:
@@ -104,15 +94,16 @@ def main() -> int:
     for path in yaml_files:
         scan_yaml_file(path, errors)
 
-    check_private_registry_hosts_toml(errors)
-    check_sample_inventory_hygiene(errors)
+    check_hosts_toml_mode_0600(errors)
 
     if errors:
         for err in errors:
             print(f"FAIL configs-guard: {err}", file=sys.stderr)
         return 1
 
-    print(f"ok  configs-guard ({len(yaml_files)} YAML files verified, modes quoted & hosts.toml 0600 enforced)")
+    print(
+        f"ok  configs-guard ({len(yaml_files)} YAML files verified, modes quoted & all hosts.toml 0600 enforced)"
+    )
     return 0
 
 

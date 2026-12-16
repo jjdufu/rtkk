@@ -989,3 +989,423 @@ async fn finalize_cluster_cleanup_preserves_custom_certs_and_guards_scheduled_in
     }
     Ok(())
 }
+
+fn seed_legacy_v12_database(db_path: &Path) -> Result<(), String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;\n\
+         PRAGMA foreign_keys = ON;\n\
+         CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);\n\
+         INSERT INTO schema_migrations VALUES (1, '0001_init_v1_platform', 1000);\n\
+         CREATE TABLE system_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);\n\
+         CREATE TABLE clusters (\n\
+             id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',\n\
+             status TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, current_revision INTEGER NOT NULL DEFAULT 0,\n\
+             health_score INTEGER, last_inspected_ms INTEGER, monitor_enabled INTEGER NOT NULL DEFAULT 0,\n\
+             monitor_interval_s INTEGER NOT NULL DEFAULT 300, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         INSERT INTO clusters VALUES ('cls_legacy', 'legacy-prod', 'v1.2', 'configured', 1, 1, NULL, NULL, 0, 300, 1000, 1000);\n\
+         CREATE TABLE builtin_assets (\n\
+             asset_path TEXT PRIMARY KEY, kind TEXT NOT NULL, logical_name TEXT NOT NULL,\n\
+             format TEXT NOT NULL, builtin_version TEXT NOT NULL, content TEXT NOT NULL,\n\
+             content_sha256 TEXT NOT NULL, updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         CREATE TABLE jobs (\n\
+             id TEXT PRIMARY KEY, scope TEXT NOT NULL, cluster_id TEXT, kind TEXT NOT NULL,\n\
+             title TEXT NOT NULL, concurrency_class TEXT NOT NULL, status TEXT NOT NULL,\n\
+             params_json TEXT NOT NULL, host_stats_json TEXT NOT NULL, error TEXT,\n\
+             created_at_ms INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER\n\
+         );",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn seed_phase5_v2_database_with_bound_stack(db_path: &Path) -> Result<(), String> {
+    let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;\n\
+         PRAGMA foreign_keys = ON;\n\
+         CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);\n\
+         INSERT INTO schema_migrations VALUES (1, '0001_init_v1_platform', 1000);\n\
+         INSERT INTO schema_migrations VALUES (2, '0002_sqlite_first_stacks_and_overrides', 1000);\n\
+         CREATE TABLE system_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);\n\
+         CREATE TABLE stack_profiles (\n\
+             id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',\n\
+             arch TEXT NOT NULL DEFAULT 'amd64', versions_json TEXT NOT NULL,\n\
+             extra_images_json TEXT NOT NULL DEFAULT '[]', sources_override_json TEXT,\n\
+             origin TEXT NOT NULL DEFAULT 'custom', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         INSERT INTO stack_profiles VALUES (\n\
+             'stk_legacy', 'legacy-stack', '', 'arm64',\n\
+             '{\"kube_version\":\"v1.37.2\",\"etcd_version\":\"v3.7.4\"}',\n\
+             '[]', NULL, 'custom', 1000, 1000\n\
+         );\n\
+         CREATE TABLE asset_overrides (\n\
+             asset_path TEXT PRIMARY KEY, kind TEXT NOT NULL, logical_name TEXT NOT NULL,\n\
+             format TEXT NOT NULL, content TEXT NOT NULL, content_sha256 TEXT NOT NULL,\n\
+             base_builtin_sha256 TEXT NOT NULL, source TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',\n\
+             updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         CREATE TABLE clusters (\n\
+             id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',\n\
+             status TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, current_revision INTEGER NOT NULL DEFAULT 0,\n\
+             health_score INTEGER, last_inspected_ms INTEGER, monitor_enabled INTEGER NOT NULL DEFAULT 0,\n\
+             monitor_interval_s INTEGER NOT NULL DEFAULT 300,\n\
+             stack_profile_id TEXT REFERENCES stack_profiles(id) ON DELETE SET NULL,\n\
+             created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         CREATE INDEX idx_clusters_stack_profile ON clusters(stack_profile_id);\n\
+         INSERT INTO clusters VALUES ('cls_bound', 'bound-prod', 'p5', 'configured', 1, 1, NULL, NULL, 0, 300, 'stk_legacy', 1000, 1000);\n\
+         CREATE TABLE cluster_config_revisions (\n\
+             id INTEGER PRIMARY KEY AUTOINCREMENT, cluster_id TEXT NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,\n\
+             revision INTEGER NOT NULL, vars_json TEXT NOT NULL, hosts_json TEXT NOT NULL,\n\
+             roles_json TEXT NOT NULL, role_vars_json TEXT NOT NULL, change_note TEXT NOT NULL DEFAULT '',\n\
+             source TEXT NOT NULL, created_at_ms INTEGER NOT NULL, UNIQUE(cluster_id, revision)\n\
+         );\n\
+         INSERT INTO cluster_config_revisions (cluster_id, revision, vars_json, hosts_json, roles_json, role_vars_json, change_note, source, created_at_ms)\n\
+         VALUES ('cls_bound', 1, '{\"kube_version\":\"v1.37.4\"}', '{}', '{}', '{}', 'init', 'webui', 1000);\n\
+         CREATE TABLE builtin_assets (\n\
+             asset_path TEXT PRIMARY KEY, kind TEXT NOT NULL, logical_name TEXT NOT NULL,\n\
+             format TEXT NOT NULL, builtin_version TEXT NOT NULL, content TEXT NOT NULL,\n\
+             content_sha256 TEXT NOT NULL, updated_at_ms INTEGER NOT NULL\n\
+         );\n\
+         CREATE TABLE jobs (\n\
+             id TEXT PRIMARY KEY, scope TEXT NOT NULL, cluster_id TEXT, kind TEXT NOT NULL,\n\
+             title TEXT NOT NULL, concurrency_class TEXT NOT NULL, status TEXT NOT NULL,\n\
+             params_json TEXT NOT NULL, host_stats_json TEXT NOT NULL, error TEXT,\n\
+             created_at_ms INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER\n\
+         );",
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn migration_0002_cold_start_and_legacy_v12_upgrade() -> Result<(), String> {
+    use serde_json::Value;
+    let fresh_dir = TempDir::new("mig0003-fresh")?;
+    let fresh_store = SqliteStore::open(DataDirLayout::new(fresh_dir.path().join("data")))
+        .map_err(|e| e.to_string())?;
+    if !fresh_store
+        .list_clusters()
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty()
+        || fresh_store
+            .get_artifact_sources()
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err("fresh cold start must have 0 clusters and no artifact_sources".to_owned());
+    }
+    let details = fresh_store
+        .list_effective_asset_details(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    if details.iter().any(|d| d.is_overridden) {
+        return Err("fresh cold start must have 0 asset_overrides".to_owned());
+    }
+
+    // Upgrade from schema 0001 (v1.2.0)
+    let legacy_dir = TempDir::new("mig0003-v12")?;
+    let legacy_layout = DataDirLayout::new(legacy_dir.path().join("data"));
+    legacy_layout
+        .ensure_initialized()
+        .map_err(|e| e.to_string())?;
+    seed_legacy_v12_database(&legacy_layout.db_path())?;
+
+    let upgraded = SqliteStore::open(legacy_layout).map_err(|e| e.to_string())?;
+    let legacy_cls = upgraded
+        .get_cluster("cls_legacy")
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("legacy cluster lost after 0002/0003 migration")?;
+    if legacy_cls.name != "legacy-prod" {
+        return Err(format!(
+            "unexpected legacy cluster name: {}",
+            legacy_cls.name
+        ));
+    }
+
+    // Upgrade from schema 0002 (with stack_profiles & bound cluster): inlines stack versions without losing overrides
+    let p5_dir = TempDir::new("mig0003-p5")?;
+    let p5_layout = DataDirLayout::new(p5_dir.path().join("data"));
+    p5_layout.ensure_initialized().map_err(|e| e.to_string())?;
+    seed_phase5_v2_database_with_bound_stack(&p5_layout.db_path())?;
+
+    let p5_upgraded = SqliteStore::open(p5_layout).map_err(|e| e.to_string())?;
+    let bound_cls = p5_upgraded
+        .get_cluster("cls_bound")
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("bound cluster lost after 0003 migration")?;
+    if bound_cls.name != "bound-prod" {
+        return Err(format!("unexpected bound cluster name: {}", bound_cls.name));
+    }
+    let rev = p5_upgraded
+        .get_latest_revision("cls_bound")
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("bound cluster revision lost after 0003 migration")?;
+    if rev.vars_json.get("kube_version").and_then(Value::as_str) != Some("v1.37.4") {
+        return Err(
+            "cluster explicit kube_version override must win over inlined stack".to_owned(),
+        );
+    }
+    if rev.vars_json.get("etcd_version").and_then(Value::as_str) != Some("v3.7.4") {
+        return Err("bound stack etcd_version must be inlined during 0003 migration".to_owned());
+    }
+    if rev.vars_json.get("download_arch").and_then(Value::as_str) != Some("arm64") {
+        return Err("bound stack arch must be inlined during 0003 migration".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_artifact_sources_overlay_cluster_transport_defaults() -> Result<(), String> {
+    use rtkk::db::models::ArtifactSources;
+    use rtkk::inventory::load_effective_cluster_vars;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("global-sources-overlay")?;
+    let store = SqliteStore::open(DataDirLayout::new(dir.path().join("data")))
+        .map_err(|e| e.to_string())?;
+    store
+        .create_cluster(sample_cluster("cls_imp", "imported-cls"))
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .create_revision(CreateRevisionInput {
+            cluster_id: "cls_imp".to_owned(),
+            vars_json: json!({
+                "download_arch": "arm64",
+                "image_sync": {
+                    "platform": "linux/arm64",
+                    "retries": 3,
+                    "layer_concurrency": 4,
+                    "http_timeout_secs": 600,
+                    "insecure": false
+                }
+            }),
+            hosts_json: json!({}),
+            roles_json: json!({}),
+            role_vars_json: json!({}),
+            change_note: "imported".to_owned(),
+            source: RevisionSource::YamlImport,
+            configured: false,
+            status: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut mirrors = BTreeMap::new();
+    mirrors.insert("docker.io".to_owned(), "mirror.local/dockerhub".to_owned());
+    store
+        .set_artifact_sources(&ArtifactSources {
+            download_arch: "amd64".to_owned(),
+            k8s_base_url: "https://mirror.local/k8s".to_owned(),
+            github_base_url: "https://mirror.local/gh".to_owned(),
+            helm_base_url: "https://mirror.local/helm".to_owned(),
+            cilium_helm_base_url: "https://mirror.local/cilium".to_owned(),
+            source_mirrors: mirrors,
+            http_timeout_secs: 1200,
+            retries: 6,
+            layer_concurrency: 2,
+            insecure: true,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let eff = load_effective_cluster_vars(&store, "cls_imp")
+        .await
+        .map_err(|e| e.to_string())?;
+    if eff.merged_vars.get("download_arch").and_then(Value::as_str) != Some("arm64") {
+        return Err("cluster explicit download_arch must be preserved".to_owned());
+    }
+    if eff
+        .merged_vars
+        .get("download_k8s_base_url")
+        .and_then(Value::as_str)
+        != Some("https://mirror.local/k8s")
+    {
+        return Err("global k8s_base_url must apply".to_owned());
+    }
+    let sync = eff
+        .merged_vars
+        .get("image_sync")
+        .and_then(Value::as_object)
+        .ok_or("missing image_sync object")?;
+    if sync.get("platform").and_then(Value::as_str) != Some("linux/arm64") {
+        return Err("cluster image_sync.platform must be preserved".to_owned());
+    }
+    if sync.get("http_timeout_secs").and_then(Value::as_u64) != Some(1200)
+        || sync.get("layer_concurrency").and_then(Value::as_u64) != Some(2)
+        || sync.get("insecure").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(format!(
+            "global transport settings must override stale defaults: {sync:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn asset_override_snapshot_drift_and_validator() -> Result<(), String> {
+    use rtkk::db::AssetStore as _;
+    use rtkk::db::models::{AssetFormat, AssetKind, AssetOverrideSource, UpsertAssetOverrideInput};
+    use rtkk::playbook::validate::validate_asset_overrides_overlay;
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("override-and-validator")?;
+    let layout = DataDirLayout::new(dir.path().join("data"));
+    let store = SqliteStore::open(layout).map_err(|e| e.to_string())?;
+
+    let asset_path = "templates/kube-vip.yaml.gtmpl";
+    let baseline = store
+        .get_builtin_asset_by_path(asset_path)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing kube-vip builtin asset")?;
+
+    let override_v1 = format!("# override-v1\n{}", baseline.content);
+    store
+        .upsert_asset_override(UpsertAssetOverrideInput {
+            asset_path: asset_path.to_owned(),
+            kind: AssetKind::Template,
+            logical_name: baseline.logical_name.clone(),
+            format: AssetFormat::Gtmpl,
+            content: override_v1.clone(),
+            base_builtin_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                .to_owned(),
+            source: AssetOverrideSource::Webui,
+            note: "drift check".to_owned(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let still_builtin = store
+        .get_builtin_asset_by_path(asset_path)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing builtin")?;
+    let effective = store
+        .get_builtin_asset(asset_path)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing effective asset")?;
+    let detail = store
+        .get_effective_asset_detail(asset_path)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing detail")?;
+    if still_builtin.content != baseline.content
+        || effective.content != override_v1
+        || !detail.is_overridden
+        || !detail.base_drifted
+    {
+        return Err("override priority or drift detection mismatch".to_owned());
+    }
+
+    let snap = store
+        .snapshot_effective_assets()
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .delete_asset_override(asset_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let from_snap = snap
+        .get_builtin_asset(asset_path)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("missing asset in snapshot")?;
+    if from_snap.content != override_v1 {
+        return Err("SnapshotAssetStore must remain immutable after DB delete".to_owned());
+    }
+
+    for (path, bad_body) in [
+        (
+            "specs/images.yaml",
+            "images:\n  - name: a\n    source: '{{ tpl \"{{ fileExists \\\"/etc/passwd\\\" }}\" . }}'\n    target: x\n",
+        ),
+        ("roles/cni-cilium/defaults/main.yaml", "- not-a-mapping\n"),
+        (
+            "templates/kube-vip.yaml.gtmpl",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc\n",
+        ),
+        (
+            "playbooks/download.yaml",
+            "- name: bad\n  hosts: localhost\n  tasks:\n    - name: x\n      copy:\n        dest: /etc/containerd/certs.d/a/hosts.toml\n        mode: \"0644\"\n",
+        ),
+    ] {
+        let mut map = BTreeMap::new();
+        map.insert(path.to_owned(), bad_body.to_owned());
+        if validate_asset_overrides_overlay(&snap, &map, AssetOverrideSource::Webui, "")
+            .await
+            .is_ok()
+        {
+            return Err(format!("validator must reject unsafe override for {path}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v2_artifact_paths_contract_and_legacy_fallback() -> Result<(), String> {
+    use rtkk::db::artifact_paths::{
+        ArtifactPathMode, extract_image_tag_dir, resolve_archive_path, resolve_binary_path,
+        resolve_debian_deps_path, resolve_upload_v2_path,
+    };
+
+    let dir = TempDir::new("artifact-paths-v2")?;
+    let layout = DataDirLayout::new(dir.path().join("data"));
+    layout.ensure_initialized().map_err(|e| e.to_string())?;
+    let dl_root = layout.downloads_dir();
+    std::fs::write(dl_root.join("bin/kubectl"), b"legacy-kubectl").map_err(|e| e.to_string())?;
+    let read_leg = resolve_binary_path(
+        &dl_root,
+        "amd64",
+        "kubectl",
+        "v1.37.2",
+        ArtifactPathMode::Read,
+    )
+    .map_err(|e| e.to_string())?;
+    let write_v2 = resolve_binary_path(
+        &dl_root,
+        "amd64",
+        "kubectl",
+        "v1.37.2",
+        ArtifactPathMode::Write,
+    )
+    .map_err(|e| e.to_string())?;
+    let arch_tar = resolve_archive_path(
+        &dl_root,
+        "arm64",
+        "cni_plugins",
+        "v1.10.0",
+        ArtifactPathMode::Write,
+    )
+    .map_err(|e| e.to_string())?;
+    let debs = resolve_debian_deps_path(&dl_root, "amd64", ArtifactPathMode::Write)
+        .map_err(|e| e.to_string())?;
+    if !read_leg.legacy
+        || write_v2.legacy
+        || arch_tar.rel_path != "v2/arm64/tar/cni_plugins/v1.10.0/cni-plugins.tgz"
+        || debs.rel_path != "v2/amd64/debs/debian13-deps.tar.gz"
+        || extract_image_tag_dir("quay.io/cilium/cilium:v1.20.5@sha256:ABCDEF0123")
+            != "sha256-abcdef0123"
+        || resolve_upload_v2_path(
+            &dl_root,
+            "bin",
+            "amd64",
+            Some("kubectl"),
+            Some("../bad"),
+            None,
+        )
+        .is_ok()
+    {
+        return Err("artifact_paths contract assertion failed".to_owned());
+    }
+    Ok(())
+}

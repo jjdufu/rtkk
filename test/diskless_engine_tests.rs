@@ -506,3 +506,107 @@ async fn diskless_pki_bridge_fetch_copy_roundtrip_sa_pub_and_traversal_block() -
 
     Ok(())
 }
+
+#[tokio::test]
+async fn v2_artifact_paths_file_exists_and_diskless_copy_independent_of_cwd() -> Result<(), String>
+{
+    use rtkk::connector::{Connector, LocalConnector};
+    use rtkk::db::artifact_paths::{ArtifactPathMode, resolve_debian_deps_path};
+    use rtkk::inventory::load_inventory_from_cluster_store;
+    use rtkk::tasks::{Task, TaskExecutionContext, execute_task_module_with_context};
+    use rtkk::template::render_template_string;
+
+    let dir = TempDir::new("v2-artifact-cwd")?;
+    let store = setup_cluster_store(dir.path(), "cls_v2_cwd").await?;
+    store
+        .create_revision(CreateRevisionInput {
+            cluster_id: "cls_v2_cwd".to_owned(),
+            vars_json: json!({
+                "kube_version": "v1.37.2",
+                "containerd_version": "2.4.2",
+                "runc_version": "v1.5.3",
+                "cni_version": "v1.10.0",
+                "etcd_version": "v3.7.4",
+                "helm_version": "v4.3.2",
+                "cilium_version": "v1.20.5",
+                "download_arch": "amd64",
+                "registry": {"url": "127.0.0.1:5000/rtkk", "host": "127.0.0.1:5000"},
+                "control_plane_endpoint": "127.0.0.1:6443",
+            }),
+            hosts_json: json!({
+                "node1": {"ip": "127.0.0.1", "ansible_connection": "local"}
+            }),
+            roles_json: json!({
+                "kube_control_plane": ["node1"],
+                "kube_node": ["node1"],
+                "etcd": ["node1"],
+                "k8s_cluster": ["kube_control_plane", "kube_node"]
+            }),
+            role_vars_json: json!({}),
+            change_note: "v2 cwd test".to_owned(),
+            source: RevisionSource::ApiPut,
+            configured: true,
+            status: Some(ClusterStatus::Configured),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Place offline debian13-deps.tar.gz inside v2 data_dir (NOT in process CWD ./downloads/)
+    let debs_res = resolve_debian_deps_path(
+        &store.layout().downloads_dir(),
+        "amd64",
+        ArtifactPathMode::Write,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(parent) = debs_res.abs_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&debs_res.abs_path, b"offline-deb-bundle-bytes").map_err(|e| e.to_string())?;
+
+    let loaded = load_inventory_from_cluster_store(&store, "cls_v2_cwd", &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    let host_vars = loaded
+        .flat
+        .host_vars
+        .get("node1")
+        .cloned()
+        .ok_or("missing node1 host_vars")?;
+
+    // Verify fileExists against artifact_paths.debian_deps.path returns true even outside data_dir CWD
+    let mut vars_val = serde_json::to_value(&host_vars).map_err(|e| e.to_string())?;
+    let gtmpl_ctx = rtkk::template::json_to_gtmpl(&vars_val);
+    let exists_rendered = render_template_string(
+        r#"{{ fileExists (index . "artifact_paths" "debian_deps" "path") }}"#,
+        &gtmpl_ctx,
+    )?;
+    if exists_rendered.trim() != "true" {
+        return Err(format!(
+            "expected fileExists on v2 debian_deps path to be true, got '{exists_rendered}'"
+        ));
+    }
+
+    // Verify diskless copy using artifact_paths.debian_deps.uri succeeds
+    let out_file = dir.path().join("copied-debs.tar.gz");
+    let copy_task = Task {
+        copy: Some(json!({
+            "src": r#"{{ index . "artifact_paths" "debian_deps" "uri" }}"#,
+            "dest": out_file.to_string_lossy(),
+            "mode": "0644"
+        })),
+        ..Task::default()
+    };
+    let connector = Connector::Local(LocalConnector::new());
+    let task_ctx = TaskExecutionContext {
+        asset_store: Some(store),
+        cluster_id: Some("cls_v2_cwd".to_owned()),
+    };
+    execute_task_module_with_context(&copy_task, &connector, &mut vars_val, &task_ctx)
+        .await
+        .map_err(|e| format!("diskless v2 copy failed: {e}"))?;
+    let copied = std::fs::read(&out_file).map_err(|e| e.to_string())?;
+    if copied != b"offline-deb-bundle-bytes" {
+        return Err("copied v2 debian_deps content mismatch".to_owned());
+    }
+    Ok(())
+}

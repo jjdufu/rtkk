@@ -1,5 +1,7 @@
 import {
   ArrowRight,
+  CheckCircle2,
+  Clock,
   Download,
   Loader2,
   MoreHorizontal,
@@ -12,7 +14,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiClientError } from "../../lib/api/client";
 import { fetchClusterConfig } from "../../lib/api/clusters";
 import {
@@ -30,6 +32,12 @@ import {
 } from "../../lib/api/operations";
 import { triggerBackupsArchiveDownload } from "../../lib/api/pki";
 import { formatDurationMs, formatTimestampMs } from "../../lib/format";
+import {
+  formatJobTitle,
+  formatShortJobId,
+  jobStatusBadgeClass,
+  jobStatusLabel,
+} from "../../lib/jobLabels";
 import { buildJobPath } from "../../modules/registry";
 import { Button, IconButton } from "../primitives/Button";
 import { Checkbox } from "../primitives/Checkbox";
@@ -43,6 +51,7 @@ import { useToast } from "../primitives/Toast";
 
 export interface ClusterDeployTabProps {
   clusterId: string;
+  clusterName: string;
   onNavigate: (path: string) => void;
   initialHardenTags: string[];
   onConsumeInitialHardenTags: () => void;
@@ -54,23 +63,22 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function jobStatusLabel(status: JobStatus): string {
-  switch (status) {
-    case "queued":
-      return "排队中";
-    case "running":
-      return "运行中";
-    case "succeeded":
-      return "成功";
-    case "failed":
-      return "失败";
-    case "cancelled":
-      return "已取消";
+function StatusIcon({ status }: { status: JobStatus }) {
+  if (status === "succeeded") {
+    return <CheckCircle2 size={12} className="shrink-0" />;
   }
+  if (status === "failed") {
+    return <XCircle size={12} className="shrink-0" />;
+  }
+  if (status === "running") {
+    return <Loader2 size={12} className="shrink-0 animate-spin" />;
+  }
+  return <Clock size={12} className="shrink-0" />;
 }
 
 export function ClusterDeployTab({
   clusterId,
+  clusterName,
   onNavigate,
   initialHardenTags,
   onConsumeInitialHardenTags,
@@ -86,9 +94,10 @@ export function ClusterDeployTab({
 
   const [deployOpen, setDeployOpen] = useState(false);
   const [deployMode, setDeployMode] = useState<DeployMode>("deploy");
-  const [forks, setForks] = useState(20);
+  const [forksDraft, setForksDraft] = useState("20");
   const [forceReinstall, setForceReinstall] = useState(false);
   const [bestEffortPrep, setBestEffortPrep] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [hardenOpen, setHardenOpen] = useState(false);
   const [hardenTags, setHardenTags] = useState<Set<string>>(new Set());
@@ -161,6 +170,24 @@ export function ClusterDeployTab({
     void loadContext();
   }, [loadContext]);
 
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => !isTerminalJobStatus(j.status)),
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (!hasActiveJobs) {
+      return undefined;
+    }
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [hasActiveJobs]);
+
+  const parsedForks = () => {
+    const n = Number.parseInt(forksDraft.trim(), 10);
+    return Number.isFinite(n) ? Math.min(64, Math.max(1, n)) : 20;
+  };
+
   const triggerRun = async (params: {
     pb: PlaybookName;
     tags?: string[];
@@ -172,7 +199,7 @@ export function ClusterDeployTab({
       const res = await startPlaybookOperation(clusterId, {
         playbook: params.pb,
         tags: params.tags && params.tags.length > 0 ? params.tags : undefined,
-        forks,
+        forks: parsedForks(),
         target_hosts:
           params.targetHosts && params.targetHosts.length > 0 ? params.targetHosts : undefined,
         extra_vars: params.extra,
@@ -269,48 +296,55 @@ export function ClusterDeployTab({
 
   const columns: DataTableColumn<JobSummary>[] = [
     {
-      key: "id",
-      header: "任务 ID",
-      tabularNums: true,
-      render: (row) => (
-        <button
-          type="button"
-          onClick={() => onNavigate(buildJobPath(row.id))}
-          className="font-mono-code text-xs hover:underline cursor-pointer"
-          style={{ color: "var(--xblue)" }}
-        >
-          {row.id}
-        </button>
-      ),
-    },
-    {
       key: "title",
-      header: "任务名称",
-      render: (row) => <span className="font-medium text-xs">{row.title || row.kind}</span>,
+      header: "任务",
+      render: (row) => (
+        <div className="min-w-0 py-0.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate(buildJobPath(row.id))}
+              className="text-xs font-semibold hover:underline cursor-pointer text-left truncate"
+              style={{ color: "var(--text)" }}
+            >
+              {formatJobTitle(row.kind, row.title)}
+            </button>
+            <span
+              className="text-[11px] font-mono-code tabular-nums shrink-0"
+              style={{ color: "var(--text-muted)" }}
+              title={row.id}
+            >
+              #{formatShortJobId(row.id)}
+            </span>
+          </div>
+          {row.status === "failed" && row.error ? (
+            <div
+              className="text-[11px] truncate max-w-md mt-0.5"
+              style={{ color: "var(--status-err-fg)" }}
+              title={row.error}
+            >
+              {row.error}
+            </div>
+          ) : null}
+        </div>
+      ),
     },
     {
       key: "status",
       header: "状态",
+      widthClass: "whitespace-nowrap",
       render: (row) => (
-        <span
-          className={`park-badge ${
-            row.status === "failed"
-              ? "park-badge-err"
-              : row.status === "succeeded"
-                ? "park-badge-ok"
-                : row.status === "running"
-                  ? "park-badge-blue"
-                  : ""
-          }`}
-        >
-          {jobStatusLabel(row.status)}
+        <span className={jobStatusBadgeClass(row.status)}>
+          <StatusIcon status={row.status} />
+          <span>{jobStatusLabel(row.status)}</span>
         </span>
       ),
     },
     {
       key: "created",
-      header: "创建时间",
+      header: "开始时间",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (row) => (
         <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
           {formatTimestampMs(row.created_at_ms)}
@@ -322,25 +356,35 @@ export function ClusterDeployTab({
       header: "耗时",
       align: "right",
       tabularNums: true,
+      widthClass: "whitespace-nowrap",
       render: (row) => {
-        const dur =
-          row.started_at_ms && row.finished_at_ms ? row.finished_at_ms - row.started_at_ms : null;
-        return <span className="font-mono-code text-xs">{formatDurationMs(dur)}</span>;
+        const start = row.started_at_ms ?? row.created_at_ms;
+        const dur = row.finished_at_ms
+          ? Math.max(0, row.finished_at_ms - start)
+          : !isTerminalJobStatus(row.status)
+            ? Math.max(0, nowMs - start)
+            : null;
+        return (
+          <span className="font-mono-code text-xs" style={{ color: "var(--text-muted)" }}>
+            {formatDurationMs(dur)}
+          </span>
+        );
       },
     },
     {
       key: "actions",
       header: "操作",
       align: "right",
+      widthClass: "whitespace-nowrap",
       render: (row) => (
         <div className="inline-flex items-center justify-end gap-1">
           <button
             type="button"
             onClick={() => onNavigate(buildJobPath(row.id))}
-            className="px-2 h-6 rounded-md text-xs font-medium cursor-pointer transition-colors rtkk-btn-ghost"
+            className="px-2.5 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors rtkk-btn-ghost shrink-0"
             style={{ color: "var(--xblue)" }}
           >
-            详情
+            查看
           </button>
           {!isTerminalJobStatus(row.status) ? (
             <Button
@@ -357,64 +401,69 @@ export function ClusterDeployTab({
     },
   ];
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-semibold">集群运维记录</span>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Wrench size={13} />}
-            disabled={submitting}
-            onClick={() => setHardenOpen(true)}
-          >
-            优化加固
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Server size={13} />}
-            disabled={submitting}
-            onClick={() => setScaleOpen(true)}
-          >
-            扩缩容
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Play size={13} />}
-            disabled={submitting}
-            onClick={() => {
-              setDeployMode("deploy");
-              setForceReinstall(false);
-              setDeployOpen(true);
-            }}
-          >
-            部署集群
-          </Button>
-          <DropdownMenu
-            trigger={
-              <IconButton size="sm" aria-label="更多运维操作" title="更多运维操作">
-                <MoreHorizontal size={14} />
-              </IconButton>
-            }
-            items={[
-              {
-                key: "cleanup",
-                label: "清理集群",
-                icon: <ShieldAlert size={13} />,
-                danger: true,
-                disabled: submitting,
-                onSelect: openCleanupDialog,
-              },
-            ]}
-          />
-          <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadContext()}>
-            <RefreshCw size={13} />
+  const actionButtons = (
+    <>
+      <Button
+        variant="secondary"
+        size="sm"
+        icon={<Wrench size={13} />}
+        disabled={submitting}
+        onClick={() => setHardenOpen(true)}
+      >
+        优化加固
+      </Button>
+      <Button
+        variant="secondary"
+        size="sm"
+        icon={<Server size={13} />}
+        disabled={submitting}
+        onClick={() => setScaleOpen(true)}
+      >
+        扩缩容
+      </Button>
+      <Button
+        variant="primary"
+        size="sm"
+        icon={<Play size={13} />}
+        disabled={submitting}
+        onClick={() => {
+          setDeployMode("deploy");
+          setForceReinstall(false);
+          setDeployOpen(true);
+        }}
+      >
+        部署集群
+      </Button>
+      <DropdownMenu
+        trigger={
+          <IconButton size="sm" aria-label="更多运维操作" title="更多运维操作">
+            <MoreHorizontal size={14} />
           </IconButton>
-        </div>
+        }
+        items={[
+          {
+            key: "cleanup",
+            label: "清理集群",
+            icon: <ShieldAlert size={13} />,
+            danger: true,
+            disabled: submitting,
+            onSelect: openCleanupDialog,
+          },
+        ]}
+      />
+      <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadContext()}>
+        <RefreshCw size={13} />
+      </IconButton>
+    </>
+  );
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
+          集群运维记录 · 共 {jobs.length} 条
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">{actionButtons}</div>
       </div>
 
       {runningJob ? (
@@ -424,9 +473,11 @@ export function ClusterDeployTab({
         >
           <div className="flex items-center gap-2 min-w-0">
             <Loader2 size={14} className="animate-spin shrink-0" style={{ color: "var(--xblue)" }} />
-            <span className="font-semibold truncate">{runningJob.title || runningJob.kind}</span>
-            <span className="font-mono-code" style={{ color: "var(--text-muted)" }}>
-              {runningJob.id}
+            <span className="font-semibold truncate">
+              {formatJobTitle(runningJob.kind, runningJob.title)}
+            </span>
+            <span className="font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
+              #{formatShortJobId(runningJob.id)}
             </span>
           </div>
           <Button
@@ -452,7 +503,7 @@ export function ClusterDeployTab({
       <Dialog
         open={deployOpen}
         onOpenChange={setDeployOpen}
-        title="部署集群"
+        title={`部署集群 · ${clusterName}`}
         footer={
           <>
             <Button variant="secondary" disabled={submitting} onClick={() => setDeployOpen(false)}>
@@ -494,15 +545,15 @@ export function ClusterDeployTab({
               ))}
             </div>
             {deployMode === "deploy" ? (
-              <p className="text-[11px] text-[var(--color-text-muted)]">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 网段、VIP、Kubernetes 版本与证书期限需重建或走证书续期，不通过重跑热改。
               </p>
             ) : deployMode === "registry" ? (
-              <p className="text-[11px] text-[var(--color-text-muted)]">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 同步 containerd 配置与私库镜像规则，仅在 config.toml 变更时逐节点重启 containerd。
               </p>
             ) : deployMode === "addons" ? (
-              <p className="text-[11px] text-[var(--color-text-muted)]">
+              <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                 应用 CNI、核心插件与自定义清单，仅在 Cilium 清单变更时滚动重启。
               </p>
             ) : null}
@@ -511,15 +562,17 @@ export function ClusterDeployTab({
           {deployMode !== "prep_hosts" ? (
             <div>
               <label htmlFor="deploy-forks-input" className="block mb-1 text-xs font-medium">
-                并发节点数 (forks)
+                并发节点数
               </label>
               <input
                 id="deploy-forks-input"
                 type="number"
                 min={1}
                 max={64}
-                value={forks}
-                onChange={(e) => setForks(Math.max(1, Number.parseInt(e.target.value || "20", 10)))}
+                value={forksDraft}
+                onChange={(e) => setForksDraft(e.target.value)}
+                onBlur={() => setForksDraft(String(parsedForks()))}
+                placeholder="20"
                 className="park-input tabular-nums font-mono-code"
               />
             </div>
@@ -546,7 +599,7 @@ export function ClusterDeployTab({
       <Dialog
         open={hardenOpen}
         onOpenChange={setHardenOpen}
-        title="优化加固"
+        title={`优化加固 · ${clusterName}`}
         footer={
           <>
             <Button variant="secondary" disabled={submitting} onClick={() => setHardenOpen(false)}>
@@ -575,7 +628,7 @@ export function ClusterDeployTab({
               <Checkbox
                 key={item.value}
                 checked={hardenTags.has(item.value)}
-                label={item.value}
+                label={item.label}
                 onChange={(checked) => {
                   setHardenTags((prev) => {
                     const next = new Set(prev);
@@ -596,7 +649,7 @@ export function ClusterDeployTab({
       <Dialog
         open={scaleOpen}
         onOpenChange={setScaleOpen}
-        title="节点扩缩容"
+        title={`节点扩缩容 · ${clusterName}`}
         footer={
           <>
             <Button variant="secondary" disabled={submitting} onClick={() => setScaleOpen(false)}>
@@ -754,7 +807,7 @@ export function ClusterDeployTab({
       <Dialog
         open={cleanupOpen}
         onOpenChange={setCleanupOpen}
-        title="清理集群"
+        title={`清理集群 · ${clusterName}`}
         footer={
           <>
             <Button variant="secondary" disabled={submitting} onClick={() => setCleanupOpen(false)}>

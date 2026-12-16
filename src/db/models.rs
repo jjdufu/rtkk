@@ -1,7 +1,26 @@
 //! Strongly-typed records and DTOs for the embedded `SQLite` multi-cluster store.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// All 14 required Kubernetes and addon component version variable keys.
+pub const REQUIRED_VERSION_KEYS: [&str; 14] = [
+    "kube_version",
+    "etcd_version",
+    "containerd_version",
+    "runc_version",
+    "cni_version",
+    "helm_version",
+    "coredns_version",
+    "kube_vip_version",
+    "pause_version",
+    "nodelocaldns_version",
+    "cilium_version",
+    "cilium_envoy_version",
+    "openebs_version",
+    "metrics_server_version",
+];
 
 /// Lifecycle status of a managed cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,8 +134,6 @@ pub enum AssetKind {
     Template,
     /// Container image specification (`specs/images.yaml`).
     ImagesSpec,
-    /// Clean-slate inventory skeleton (`skeletons/inventory.yaml`).
-    Skeleton,
 }
 
 impl AssetKind {
@@ -129,7 +146,6 @@ impl AssetKind {
             Self::RoleDefaults => "role_defaults",
             Self::Template => "template",
             Self::ImagesSpec => "images_spec",
-            Self::Skeleton => "skeleton",
         }
     }
 
@@ -142,7 +158,6 @@ impl AssetKind {
             "role_defaults" => Some(Self::RoleDefaults),
             "template" => Some(Self::Template),
             "images_spec" => Some(Self::ImagesSpec),
-            "skeleton" => Some(Self::Skeleton),
             _ => None,
         }
     }
@@ -858,4 +873,376 @@ pub struct SystemOverviewStats {
     pub active_cluster_jobs: i64,
     /// Number of currently running global-scoped jobs.
     pub active_global_jobs: i64,
+}
+
+/// Complete 14-component Kubernetes and addon version specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackVersions {
+    /// Kubernetes release version (e.g. `v1.37.2`).
+    pub kube_version: String,
+    /// External etcd release version (e.g. `v3.7.4`).
+    pub etcd_version: String,
+    /// Containerd release version (e.g. `2.4.2`).
+    pub containerd_version: String,
+    /// runc release version (e.g. `v1.5.3`).
+    pub runc_version: String,
+    /// CNI plugins release version (e.g. `v1.10.0`).
+    pub cni_version: String,
+    /// Helm release version (e.g. `v4.3.2`).
+    pub helm_version: String,
+    /// `CoreDNS` image tag (e.g. `v1.14.6`).
+    pub coredns_version: String,
+    /// kube-vip image tag (e.g. `v1.3.2`).
+    pub kube_vip_version: String,
+    /// Sandbox pause image tag (e.g. `3.10.2`).
+    pub pause_version: String,
+    /// `NodeLocalDNS` image tag (e.g. `1.27.1`).
+    pub nodelocaldns_version: String,
+    /// Cilium image & chart version (e.g. `v1.20.5`).
+    pub cilium_version: String,
+    /// Cilium Envoy image tag (may include build commit suffix).
+    pub cilium_envoy_version: String,
+    /// `OpenEBS` `LocalPV` provisioner tag (e.g. `4.6.0`).
+    pub openebs_version: String,
+    /// Metrics Server image tag (e.g. `v0.8.1`).
+    pub metrics_server_version: String,
+}
+
+impl StackVersions {
+    /// Iterates over all 14 `(key, value)` pairs in canonical order.
+    #[must_use]
+    pub fn entries(&self) -> [(&'static str, &str); 14] {
+        [
+            ("kube_version", self.kube_version.as_str()),
+            ("etcd_version", self.etcd_version.as_str()),
+            ("containerd_version", self.containerd_version.as_str()),
+            ("runc_version", self.runc_version.as_str()),
+            ("cni_version", self.cni_version.as_str()),
+            ("helm_version", self.helm_version.as_str()),
+            ("coredns_version", self.coredns_version.as_str()),
+            ("kube_vip_version", self.kube_vip_version.as_str()),
+            ("pause_version", self.pause_version.as_str()),
+            ("nodelocaldns_version", self.nodelocaldns_version.as_str()),
+            ("cilium_version", self.cilium_version.as_str()),
+            ("cilium_envoy_version", self.cilium_envoy_version.as_str()),
+            ("openebs_version", self.openebs_version.as_str()),
+            (
+                "metrics_server_version",
+                self.metrics_server_version.as_str(),
+            ),
+        ]
+    }
+
+    /// Converts all 14 versions into a JSON object map for inventory variable merging.
+    #[must_use]
+    pub fn to_json_map(&self) -> Map<String, Value> {
+        let mut map = Map::with_capacity(14);
+        for (k, v) in self.entries() {
+            map.insert(k.to_owned(), Value::String(v.trim().to_owned()));
+        }
+        map
+    }
+
+    /// Validates that all 14 component versions are non-empty safe single path segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::RtkkError::Storage`] if any version is blank or contains unsafe path characters.
+    pub fn validate(&self) -> Result<(), crate::error::RtkkError> {
+        for (k, v) in self.entries() {
+            crate::db::artifact_paths::validate_path_segment(k, v)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a list of missing or blank required version keys in `vars`.
+    #[must_use]
+    pub fn missing_keys_in_vars(vars: &Map<String, Value>) -> Vec<&'static str> {
+        REQUIRED_VERSION_KEYS
+            .iter()
+            .copied()
+            .filter(|key| {
+                vars.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            })
+            .collect()
+    }
+}
+
+fn default_download_arch() -> String {
+    "amd64".to_owned()
+}
+
+const fn default_http_timeout_secs() -> u64 {
+    600
+}
+
+const fn default_retries() -> u32 {
+    3
+}
+
+const fn default_layer_concurrency() -> usize {
+    4
+}
+
+/// Global offline binary/chart download source URLs and OCI image pull acceleration settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSources {
+    /// Default target CPU architecture (`amd64` or `arm64`).
+    #[serde(default = "default_download_arch")]
+    pub download_arch: String,
+    /// Kubernetes release binary base URL (`download_k8s_base_url`).
+    pub k8s_base_url: String,
+    /// GitHub release asset base URL (`download_github_base_url`).
+    pub github_base_url: String,
+    /// Helm release archive base URL (`download_helm_base_url`).
+    pub helm_base_url: String,
+    /// Cilium Helm chart base URL (`download_cilium_helm_base_url`).
+    pub cilium_helm_base_url: String,
+    /// Upstream OCI registry pull acceleration mirror map (`image_sync.source_mirrors`).
+    #[serde(default)]
+    pub source_mirrors: BTreeMap<String, String>,
+    /// HTTP client timeout in seconds (`image_sync.http_timeout_secs`).
+    #[serde(default = "default_http_timeout_secs")]
+    pub http_timeout_secs: u64,
+    /// Maximum retry attempts (`image_sync.retries`).
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// Concurrent OCI layer downloads (`image_sync.layer_concurrency`).
+    #[serde(default = "default_layer_concurrency")]
+    pub layer_concurrency: usize,
+    /// Skip TLS certificate verification for download/pull sources (`image_sync.insecure`).
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+impl ArtifactSources {
+    /// Validates architecture, URL schemes (`http`/`https`), and positive transport bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::RtkkError::Storage`] if any field is invalid.
+    pub fn validate(&self) -> Result<(), crate::error::RtkkError> {
+        crate::db::artifact_paths::validate_arch(&self.download_arch)?;
+        validate_http_url("k8s_base_url", &self.k8s_base_url)?;
+        validate_http_url("github_base_url", &self.github_base_url)?;
+        validate_http_url("helm_base_url", &self.helm_base_url)?;
+        validate_http_url("cilium_helm_base_url", &self.cilium_helm_base_url)?;
+        for (registry_host, mirror_val) in &self.source_mirrors {
+            if registry_host.trim().is_empty() {
+                return Err(crate::error::RtkkError::Storage(
+                    "source_mirrors registry host key cannot be empty".to_owned(),
+                ));
+            }
+            let trimmed_val = mirror_val.trim();
+            if !trimmed_val.is_empty() && trimmed_val.contains('@') {
+                return Err(crate::error::RtkkError::Storage(format!(
+                    "source_mirrors entry for '{registry_host}' must not embed credentials"
+                )));
+            }
+        }
+        if self.http_timeout_secs == 0 {
+            return Err(crate::error::RtkkError::Storage(
+                "http_timeout_secs must be >= 1".to_owned(),
+            ));
+        }
+        if self.layer_concurrency == 0 {
+            return Err(crate::error::RtkkError::Storage(
+                "layer_concurrency must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Expands this configuration into inventory top-level variable keys (`download_*`, `image_sync.*`).
+    #[must_use]
+    pub fn to_inventory_vars(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert(
+            "download_arch".to_owned(),
+            Value::String(self.download_arch.trim().to_owned()),
+        );
+        out.insert(
+            "download_k8s_base_url".to_owned(),
+            Value::String(self.k8s_base_url.trim().to_owned()),
+        );
+        out.insert(
+            "download_github_base_url".to_owned(),
+            Value::String(self.github_base_url.trim().to_owned()),
+        );
+        out.insert(
+            "download_helm_base_url".to_owned(),
+            Value::String(self.helm_base_url.trim().to_owned()),
+        );
+        out.insert(
+            "download_cilium_helm_base_url".to_owned(),
+            Value::String(self.cilium_helm_base_url.trim().to_owned()),
+        );
+
+        let mut mirrors_map = Map::new();
+        for (k, v) in &self.source_mirrors {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                mirrors_map.insert(k.trim().to_owned(), Value::String(trimmed.to_owned()));
+            }
+        }
+        let mut image_sync = Map::new();
+        image_sync.insert("source_mirrors".to_owned(), Value::Object(mirrors_map));
+        image_sync.insert(
+            "http_timeout_secs".to_owned(),
+            Value::Number(self.http_timeout_secs.into()),
+        );
+        image_sync.insert("retries".to_owned(), Value::Number(self.retries.into()));
+        image_sync.insert(
+            "layer_concurrency".to_owned(),
+            Value::Number(self.layer_concurrency.into()),
+        );
+        image_sync.insert("insecure".to_owned(), Value::Bool(self.insecure));
+
+        out.insert("image_sync".to_owned(), Value::Object(image_sync));
+        out
+    }
+}
+
+fn validate_http_url(field: &str, raw: &str) -> Result<(), crate::error::RtkkError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::error::RtkkError::Storage(format!(
+            "{field} cannot be empty"
+        )));
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            crate::error::RtkkError::Storage(format!(
+                "{field} must start with 'http://' or 'https://'"
+            ))
+        })?;
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(crate::error::RtkkError::Storage(format!(
+            "{field} must include a host"
+        )));
+    }
+    if authority.contains('@') {
+        return Err(crate::error::RtkkError::Storage(format!(
+            "{field} must not contain embedded userinfo credentials"
+        )));
+    }
+    Ok(())
+}
+
+/// Creation origin of an entry in `asset_overrides`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetOverrideSource {
+    /// Edited directly in the `WebUI` editor.
+    Webui,
+    /// Batch-imported via `POST /api/v1/assets/import`.
+    Import,
+}
+
+impl AssetOverrideSource {
+    /// Returns the canonical database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Webui => "webui",
+            Self::Import => "import",
+        }
+    }
+
+    /// Parses a database string value into an [`AssetOverrideSource`].
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Option<Self> {
+        match raw {
+            "webui" => Some(Self::Webui),
+            "import" => Some(Self::Import),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent row in `asset_overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetOverrideRecord {
+    /// Canonical official asset path primary key.
+    pub asset_path: String,
+    /// Asset kind matching `builtin_assets`.
+    pub kind: AssetKind,
+    /// Logical name matching `builtin_assets`.
+    pub logical_name: String,
+    /// Format (`yaml` or `gtmpl`).
+    pub format: AssetFormat,
+    /// Overridden UTF-8 content.
+    pub content: String,
+    /// Lowercase hex `SHA-256` digest of `content`.
+    pub content_sha256: String,
+    /// `builtin_assets.content_sha256` at the time this override was saved.
+    pub base_builtin_sha256: String,
+    /// Origin of this override (`webui` or `import`).
+    pub source: AssetOverrideSource,
+    /// Optional operator note.
+    pub note: String,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
+}
+
+/// Parameters for creating or updating an `asset_overrides` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertAssetOverrideInput {
+    /// Canonical official asset path.
+    pub asset_path: String,
+    /// Asset kind.
+    pub kind: AssetKind,
+    /// Logical name.
+    pub logical_name: String,
+    /// Format (`yaml` or `gtmpl`).
+    pub format: AssetFormat,
+    /// Validated override content.
+    pub content: String,
+    /// Baseline `builtin_assets.content_sha256` recorded for drift detection.
+    pub base_builtin_sha256: String,
+    /// Override source (`webui` or `import`).
+    pub source: AssetOverrideSource,
+    /// Optional operator note.
+    pub note: String,
+}
+
+/// Joined view of an official built-in asset and its optional user override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveAssetDetail {
+    /// Canonical asset path.
+    pub asset_path: String,
+    /// Asset category.
+    pub kind: AssetKind,
+    /// Logical name.
+    pub logical_name: String,
+    /// Document format (`yaml` or `gtmpl`).
+    pub format: AssetFormat,
+    /// Binary version that wrote the built-in baseline.
+    pub builtin_version: String,
+    /// Official built-in content.
+    pub builtin_content: String,
+    /// `SHA-256` digest of `builtin_content`.
+    pub builtin_sha256: String,
+    /// Active effective content (override if present, else built-in).
+    pub effective_content: String,
+    /// `SHA-256` digest of `effective_content`.
+    pub effective_sha256: String,
+    /// Whether an active user override exists in `asset_overrides`.
+    pub is_overridden: bool,
+    /// `true` when `is_overridden` and `base_builtin_sha256 != builtin_sha256` (binary upgraded).
+    pub base_drifted: bool,
+    /// Baseline `SHA-256` recorded when the override was written, if overridden.
+    pub base_builtin_sha256: Option<String>,
+    /// Override source, if overridden.
+    pub override_source: Option<AssetOverrideSource>,
+    /// Override operator note, if overridden.
+    pub override_note: Option<String>,
+    /// Last modification timestamp of the active version in Unix epoch milliseconds.
+    pub updated_at_ms: i64,
 }

@@ -136,8 +136,13 @@ fn ssh_config_from_vars(
     default_known_hosts: Option<&Path>,
     in_memory_key: Option<&str>,
     in_memory_passphrase: Option<&str>,
-) -> Option<SshConfig> {
-    let user = vars.get("ansible_user").and_then(Value::as_str)?;
+) -> SshConfig {
+    let user = vars
+        .get("ansible_user")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("root");
     let password = vars
         .get("ansible_ssh_pass")
         .and_then(Value::as_str)
@@ -183,7 +188,7 @@ fn ssh_config_from_vars(
         .map(crate::utils::expand_tilde_str)
         .or_else(|| default_known_hosts.map(|p| p.to_string_lossy().into_owned()));
 
-    Some(SshConfig {
+    SshConfig {
         username: user.to_string(),
         port,
         private_key_content,
@@ -193,7 +198,7 @@ fn ssh_config_from_vars(
         private_key_fallback_password,
         host_key_policy: host_key_policy_from_vars(vars),
         known_hosts_file,
-    })
+    }
 }
 
 fn privilege_from_vars(
@@ -302,7 +307,7 @@ pub fn build_target_configs_with_options(
             TargetConfig {
                 host: host_ip,
                 connector_type: connector_type_from_vars(vars),
-                ssh,
+                ssh: Some(ssh),
                 privilege,
             },
         );
@@ -509,8 +514,76 @@ fn inject_secrets_into_host_vars(
     }
 }
 
-/// Loads a cluster's latest configuration revision, decrypts its `cluster_secrets` in memory,
-/// injects enabled `cluster_manifests`, and binds managed `<data_dir>/known_hosts`.
+/// Injects `downloads_dir`, `artifact_paths`, `image_sync.output_dir`, and default `image_sync.platform`
+/// into every host variable map based on `downloads_root` and `mode`.
+///
+/// # Errors
+///
+/// Returns [`RtkkError`] if `download_arch` is invalid.
+pub fn inject_artifact_paths_into_host_vars<S1, S2>(
+    host_vars: &mut HashMap<String, HashMap<String, Value, S2>, S1>,
+    downloads_root: &Path,
+    mode: crate::db::artifact_paths::ArtifactPathMode,
+) -> Result<(), RtkkError>
+where
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+{
+    let downloads_str = downloads_root.to_string_lossy().into_owned();
+    for vars in host_vars.values_mut() {
+        vars.insert(
+            "downloads_dir".to_owned(),
+            Value::String(downloads_str.clone()),
+        );
+        let arch = vars
+            .get("download_arch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("amd64")
+            .to_owned();
+        let vars_map: serde_json::Map<String, Value> =
+            vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let artifact_paths = crate::db::artifact_paths::build_artifact_paths_var(
+            downloads_root,
+            &arch,
+            &vars_map,
+            mode,
+        )?;
+        let images_dir_path = artifact_paths
+            .get("images_dir")
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        vars.insert("artifact_paths".to_owned(), artifact_paths);
+
+        let sync_entry = vars
+            .entry("image_sync".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !sync_entry.is_object() {
+            *sync_entry = Value::Object(serde_json::Map::new());
+        }
+        if let Some(sync_obj) = sync_entry.as_object_mut() {
+            if let Some(img_path) = images_dir_path {
+                sync_obj.insert("output_dir".to_owned(), Value::String(img_path));
+            }
+            let platform_missing = sync_obj
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if platform_missing {
+                sync_obj.insert(
+                    "platform".to_owned(),
+                    Value::String(format!("linux/{arch}")),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Loads a cluster's latest configuration revision with [`crate::db::artifact_paths::ArtifactPathMode::Read`].
 ///
 /// # Errors
 ///
@@ -520,6 +593,91 @@ pub async fn load_inventory_from_cluster_store(
     cluster_id: &str,
     set_vars: &[(String, String)],
 ) -> Result<LoadedInventory, RtkkError> {
+    load_inventory_from_cluster_store_with_mode(
+        store,
+        cluster_id,
+        set_vars,
+        crate::db::artifact_paths::ArtifactPathMode::Read,
+    )
+    .await
+}
+
+/// Recursively deep-merges `overlay` into `base` (JSON objects merge key-by-key;
+/// scalars and arrays replace).
+pub fn deep_merge_json_value(base: &mut Value, overlay: &Value) {
+    if let (Some(base_obj), Some(overlay_obj)) = (base.as_object_mut(), overlay.as_object()) {
+        for (k, v) in overlay_obj {
+            if let Some(existing) = base_obj.get_mut(k) {
+                if existing.is_object() && v.is_object() {
+                    deep_merge_json_value(existing, v);
+                } else {
+                    *existing = v.clone();
+                }
+            } else {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *base = overlay.clone();
+    }
+}
+
+/// Returns missing or blank required 14-component version keys in `vars`.
+#[must_use]
+pub fn missing_required_version_keys(vars: &serde_json::Map<String, Value>) -> Vec<&'static str> {
+    crate::db::models::StackVersions::missing_keys_in_vars(vars)
+}
+
+/// Validates that all 14 required component versions are non-empty on every host in `flat`.
+///
+/// # Errors
+///
+/// Returns [`RtkkError::Inventory`] listing exact missing version keys.
+pub fn validate_required_versions_in_flat(flat: &FlatInventory) -> Result<(), RtkkError> {
+    if let Some((_, hvars)) = flat.host_vars.iter().next() {
+        let map: serde_json::Map<String, Value> =
+            hvars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let missing = missing_required_version_keys(&map);
+        if !missing.is_empty() {
+            return Err(RtkkError::Inventory(format!(
+                "missing required component version keys (configure all 14 versions in cluster vars): {}",
+                missing.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Synthesized cluster variables alongside audit metadata (revision and global artifact sources).
+#[derive(Debug, Clone)]
+pub struct EffectiveClusterVars {
+    /// Cluster metadata record.
+    pub cluster: crate::db::models::ClusterRecord,
+    /// Latest cluster configuration revision.
+    pub revision: ClusterRevisionRecord,
+    /// Last modification timestamp of global `artifact_sources` setting, if configured.
+    pub artifact_sources_updated_at_ms: Option<i64>,
+    /// Merged `vars` JSON object (`cluster rev.vars_json` overlaid with explicit global `artifact_sources`).
+    pub merged_vars: serde_json::Map<String, Value>,
+}
+
+/// Computes the effective variable map for a cluster (`cluster rev.vars_json` + explicit global `artifact_sources`).
+///
+/// When global `artifact_sources` is explicitly configured in `system_settings`, bastion-level download URLs,
+/// upstream pull mirrors, and HTTP transport settings overlay cluster defaults so operator network overrides
+/// take effect even on imported clusters that carry default `image_sync` transport fields.
+///
+/// # Errors
+///
+/// Returns [`RtkkError`] if the cluster or its latest revision is missing or database reads fail.
+pub async fn load_effective_cluster_vars(
+    store: &SqliteStore,
+    cluster_id: &str,
+) -> Result<EffectiveClusterVars, RtkkError> {
+    let cluster = store
+        .get_cluster(cluster_id)
+        .await?
+        .ok_or_else(|| RtkkError::Inventory(format!("cluster '{cluster_id}' not found")))?;
     let rev = store
         .get_latest_revision(cluster_id)
         .await?
@@ -528,11 +686,64 @@ pub async fn load_inventory_from_cluster_store(
                 "cluster '{cluster_id}' has no configuration revision"
             ))
         })?;
+    let global_sources = store.get_artifact_sources().await?;
+
+    let mut merged = Value::Object(serde_json::Map::new());
+
+    // Layer 1: cluster revision vars_json (canonical single source of truth for topology, versions, addons)
+    if rev.vars_json.is_object() {
+        deep_merge_json_value(&mut merged, &rev.vars_json);
+    }
+
+    // Layer 2: explicit global artifact_sources (bastion download prefixes, pull mirrors & transport)
+    if let Some((ref sources, _)) = global_sources {
+        let mut global_vars = sources.to_inventory_vars();
+        let cluster_has_arch = merged
+            .as_object()
+            .and_then(|m| m.get("download_arch"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if cluster_has_arch {
+            global_vars.remove("download_arch");
+        }
+        deep_merge_json_value(&mut merged, &Value::Object(global_vars));
+    }
+
+    let merged_vars = match merged {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+
+    Ok(EffectiveClusterVars {
+        cluster,
+        revision: rev,
+        artifact_sources_updated_at_ms: global_sources.map(|(_, ts)| ts),
+        merged_vars,
+    })
+}
+
+/// Loads a cluster's latest configuration revision, applying explicit global `artifact_sources`
+/// and runtime variables, decrypting `cluster_secrets` in memory after merging.
+///
+/// # Errors
+///
+/// Returns [`RtkkError`] if the cluster has no revision, decryption fails, or topology resolution fails.
+pub async fn load_inventory_from_cluster_store_with_mode(
+    store: &SqliteStore,
+    cluster_id: &str,
+    set_vars: &[(String, String)],
+    path_mode: crate::db::artifact_paths::ArtifactPathMode,
+) -> Result<LoadedInventory, RtkkError> {
+    let eff = load_effective_cluster_vars(store, cluster_id).await?;
+    let mut rev_with_merged = eff.revision;
+    rev_with_merged.vars_json = Value::Object(eff.merged_vars);
+
     let raw_secrets = store.decrypt_all_secrets(cluster_id).await?;
     let secrets = InMemoryClusterSecrets::from_raw_map(&raw_secrets);
     let enabled_manifests = store.list_manifests(cluster_id, true).await?;
 
-    let inventory = inventory_from_revision(&rev)?;
+    let inventory = inventory_from_revision(&rev_with_merged)?;
     let mut flat = resolve_inventory(&inventory).map_err(RtkkError::Inventory)?;
 
     let manifests_json: Vec<Value> = enabled_manifests
@@ -546,25 +757,22 @@ pub async fn load_inventory_from_cluster_store(
             })
         })
         .collect();
-    let downloads_str = store
-        .layout()
-        .downloads_dir()
-        .to_string_lossy()
-        .into_owned();
 
     for vars in flat.host_vars.values_mut() {
         vars.insert(
             "cluster_manifests".to_owned(),
             Value::Array(manifests_json.clone()),
         );
-        vars.insert(
-            "downloads_dir".to_owned(),
-            Value::String(downloads_str.clone()),
-        );
         for (k, v) in set_vars {
             vars.insert(k.clone(), Value::String(v.clone()));
         }
     }
+
+    inject_artifact_paths_into_host_vars(
+        &mut flat.host_vars,
+        &store.layout().downloads_dir(),
+        path_mode,
+    )?;
 
     inject_secrets_into_host_vars(&mut flat.host_vars, &secrets);
     validate_cert_validity_vars(&flat)?;

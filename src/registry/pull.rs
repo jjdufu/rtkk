@@ -329,7 +329,6 @@ impl PullWorker {
     ) -> Result<(), String> {
         let url = format!("{}/v2/{}/blobs/{digest}", self.base_url, self.repository);
         let progress_label = format!("Pull {label} {}", short_digest(digest));
-        crate::logging::start_task("localhost", &progress_label);
         let attempts = self.retries.max(1);
         let mut last_err = String::new();
         for attempt in 1..=attempts {
@@ -337,10 +336,7 @@ impl PullWorker {
                 .try_download_blob_with_auth(&url, dest, digest, &progress_label)
                 .await
             {
-                Ok(()) => {
-                    crate::logging::finish_task_success("localhost", &progress_label);
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     last_err = e;
                     let _ = std::fs::remove_file(dest);
@@ -351,7 +347,6 @@ impl PullWorker {
                 }
             }
         }
-        crate::logging::finish_task_failed("localhost", &progress_label, &last_err);
         Err(last_err)
     }
 
@@ -387,6 +382,17 @@ impl PullWorker {
     }
 }
 
+const BLOB_PULL_PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn emit_blob_pull_progress(progress_label: &str, downloaded: u64, total: u64) {
+    let _ = crate::logging::emit_event(crate::logging::ExecutionEvent::ArtifactProgress {
+        item: progress_label.to_string(),
+        bytes_done: downloaded,
+        bytes_total: (total > 0).then_some(total),
+        phase: "pull_blob".to_string(),
+    });
+}
+
 async fn stream_and_verify_blob(
     res: reqwest::Response,
     url: &str,
@@ -410,6 +416,8 @@ async fn stream_and_verify_blob(
         .map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
+    let mut last_report_at: Option<std::time::Instant> = None;
+    let mut reported_complete = false;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("blob stream error: {e}"))?;
         hasher.update(&chunk);
@@ -417,23 +425,22 @@ async fn stream_and_verify_blob(
             .await
             .map_err(|e| format!("write blob failed: {e}"))?;
         downloaded = downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-        let _ = crate::logging::emit_event(crate::logging::ExecutionEvent::ArtifactProgress {
-            item: progress_label.to_string(),
-            bytes_done: downloaded,
-            bytes_total: (total > 0).then_some(total),
-            phase: "pull_blob".to_string(),
+        let now = std::time::Instant::now();
+        let is_complete = total > 0 && downloaded >= total;
+        let should_report = last_report_at.is_none_or(|prev| {
+            now.duration_since(prev) >= BLOB_PULL_PROGRESS_MIN_INTERVAL
+                || (is_complete && !reported_complete)
         });
-        if let Some(pct_u64) = downloaded.saturating_mul(100).checked_div(total) {
-            let pct = u32::try_from(pct_u64).unwrap_or(0);
-            let downloaded_mb = crate::utils::u64_to_f64(downloaded) / (1024.0 * 1024.0);
-            let total_mb = crate::utils::u64_to_f64(total) / (1024.0 * 1024.0);
-            crate::logging::update_task(
-                "localhost",
-                progress_label,
-                pct.min(100),
-                &format!("{downloaded_mb:.1}MB/{total_mb:.1}MB"),
-            );
+        if should_report {
+            emit_blob_pull_progress(progress_label, downloaded, total);
+            last_report_at = Some(now);
+            if is_complete {
+                reported_complete = true;
+            }
         }
+    }
+    if downloaded > 0 && !reported_complete {
+        emit_blob_pull_progress(progress_label, downloaded, total.max(downloaded));
     }
     file.flush()
         .await

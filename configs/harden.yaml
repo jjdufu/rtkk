@@ -101,103 +101,8 @@
 
 - name: Stage 1a - Converge NTP Time Sync and Kernel Sysctl Baseline Across All Nodes
   hosts: all
-  tasks:
-    - name: Converge chrony or systemd-timesyncd NTP configuration
-      shell: |
-        set -eu
-        servers="{{- range $i, $s := .ntp_servers }}{{ if $i }} {{ end }}{{ $s }}{{- end }}"
-        if [ -z "$servers" ]; then
-          exit 0
-        fi
-        if command -v chronyd >/dev/null 2>&1 || systemctl list-unit-files chrony.service chronyd.service 2>/dev/null | grep -qE '^chronyd?\.service'; then
-          mkdir -p /etc/chrony/sources.d
-          tmp_file="/tmp/.rtkk-ntp.sources.$$"
-          : > "$tmp_file"
-          for srv in $servers; do
-            printf 'server %s iburst\n' "$srv" >> "$tmp_file"
-          done
-          if [ ! -f /etc/chrony/sources.d/99-rtkk-ntp.sources ] || ! cmp -s "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources; then
-            install -m 0644 "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources
-            rm -f "$tmp_file"
-            rm -f /etc/chrony/conf.d/90-rtkk-ntp.conf
-            if systemctl list-unit-files chrony.service 2>/dev/null | grep -q '^chrony\.service'; then
-              systemctl enable --now chrony.service >/dev/null 2>&1 || true
-              systemctl restart chrony.service
-            else
-              systemctl enable --now chronyd.service >/dev/null 2>&1 || true
-              systemctl restart chronyd.service
-            fi
-            printf 'updated'
-          else
-            rm -f "$tmp_file"
-          fi
-        elif [ -x /lib/systemd/systemd-timesyncd ] || [ -x /usr/lib/systemd/systemd-timesyncd ]; then
-          mkdir -p /etc/systemd/timesyncd.conf.d
-          tmp_file="/tmp/.rtkk-ntp.conf.$$"
-          printf '[Time]\nNTP=%s\n' "$servers" > "$tmp_file"
-          if [ ! -f /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf ] || ! cmp -s "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf; then
-            install -m 0644 "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf
-            rm -f "$tmp_file"
-            rm -f /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf
-            timedatectl set-ntp true >/dev/null 2>&1 || true
-            systemctl enable --now systemd-timesyncd.service >/dev/null 2>&1 || true
-            systemctl restart systemd-timesyncd.service
-            printf 'updated'
-          else
-            rm -f "$tmp_file"
-          fi
-        else
-          echo "Neither chrony nor systemd-timesyncd is installed on {{ .inventory_hostname }}" >&2
-          exit 1
-        fi
-      when: "not (empty .ntp_servers)"
-      changed_when: 'eq .stdout "updated"'
-      tags: ["ntp"]
-    - name: Verify node clock NTP synchronization status
-      shell: |
-        set -eu
-        require_sync='{{ eq (printf "%v" (default false .require_time_sync)) "true" }}'
-        synced="no"
-        if [ "$require_sync" = "true" ]; then
-          i=1
-          while [ "$i" -le 5 ]; do
-            synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'no')"
-            if [ "$synced" = "yes" ]; then
-              printf 'synchronized'
-              exit 0
-            fi
-            if [ "$i" -lt 5 ]; then
-              sleep 3
-            fi
-            i=$((i + 1))
-          done
-          echo "Node {{ .inventory_hostname }} clock is not NTP synchronized (NTPSynchronized=$synced)" >&2
-          timedatectl status >&2 || true
-          exit 1
-        else
-          synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'unknown')"
-          printf 'NTPSynchronized=%s' "$synced"
-        fi
-      changed_when: "false"
-      tags: ["ntp"]
-    - name: Converge RTKK production kernel sysctl parameters
-      copy:
-        content: |
-          vm.dirty_ratio = 0
-          vm.dirty_background_ratio = 0
-          vm.dirty_bytes = {{ int (default "268435456" .sysctl_vm_dirty_bytes) }}
-          vm.dirty_background_bytes = {{ int (default "67108864" .sysctl_vm_dirty_background_bytes) }}
-          net.core.somaxconn = {{ int (default "32768" .sysctl_net_somaxconn) }}
-          net.ipv4.tcp_max_syn_backlog = {{ int (default "16384" .sysctl_tcp_max_syn_backlog) }}
-          net.netfilter.nf_conntrack_max = {{ int (default "262144" .sysctl_nf_conntrack_max) }}
-        dest: "/etc/sysctl.d/99-rtkk-hardening.conf"
-        mode: "0644"
-      register: rtkk_sysctl_file
-      tags: ["baseline"]
-    - name: Apply sysctl settings idempotently
-      shell: "sysctl --system"
-      when: 'and .rtkk_sysctl_file (eq (printf "%v" .rtkk_sysctl_file.changed) "true")'
-      tags: ["baseline"]
+  roles:
+    - role: debian13-baseline
 
 - name: Stage 1b - Converge CoreDNS HA, OpenEBS RBAC and Metrics-Server
   hosts: kube_control_plane
@@ -533,17 +438,41 @@
       tags: ["kubelet"]
       block:
         - name: Cordon node before restarting kubelet
-          shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf cordon {{ .inventory_hostname }}"
+          shell: |
+            set -eu
+            target_ip='{{ default "" .ip }}'
+            k8s_node='{{ .inventory_hostname }}'
+            if [ -n "$target_ip" ]; then
+              found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+              if [ -n "$found" ]; then k8s_node="$found"; fi
+            fi
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf cordon "$k8s_node"
           delegate_to: "{{ .first_control_plane }}"
         - name: Reload systemd and restart kubelet
           shell: "systemctl daemon-reload && systemctl restart kubelet"
         - name: Wait for node Ready condition to return True
-          shell: 'test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ .inventory_hostname }} -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" = "True"'
+          shell: |
+            set -eu
+            target_ip='{{ default "" .ip }}'
+            k8s_node='{{ .inventory_hostname }}'
+            if [ -n "$target_ip" ]; then
+              found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+              if [ -n "$found" ]; then k8s_node="$found"; fi
+            fi
+            test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node "$k8s_node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
           delegate_to: "{{ .first_control_plane }}"
           retries: 30
           delay: 2
           changed_when: "false"
       always:
         - name: Always uncordon node to prevent SchedulingDisabled stranding
-          shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf uncordon {{ .inventory_hostname }}"
+          shell: |
+            set -eu
+            target_ip='{{ default "" .ip }}'
+            k8s_node='{{ .inventory_hostname }}'
+            if [ -n "$target_ip" ]; then
+              found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+              if [ -n "$found" ]; then k8s_node="$found"; fi
+            fi
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf uncordon "$k8s_node"
           delegate_to: "{{ .first_control_plane }}"

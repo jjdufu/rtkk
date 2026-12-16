@@ -1,5 +1,5 @@
 import { apiRequest, apiRequestRaw } from "./client";
-import type { ArtifactUploadCategory } from "./enums";
+import type { ArtifactScope, ArtifactUploadCategory, TargetArch } from "./enums";
 
 export interface ArtifactsLockSnapshot {
   writing: boolean;
@@ -26,6 +26,7 @@ export interface FileArtifactItem {
   size_bytes: number;
   modified_ms: number | null;
   optional: boolean;
+  legacy_path: boolean;
 }
 
 export interface ImageArtifactItem {
@@ -37,9 +38,15 @@ export interface ImageArtifactItem {
   size_bytes: number;
   repo_tags_matched: boolean;
   has_media_manifest: boolean;
+  cache_ready: boolean;
+  legacy_path: boolean;
 }
 
 export interface ArtifactsStatusResponse {
+  scope: ArtifactScope;
+  target_id: string | null;
+  target_name: string | null;
+  arch: string;
   lock: ArtifactsLockSnapshot;
   summary: ArtifactsSummary;
   binaries: FileArtifactItem[];
@@ -73,15 +80,19 @@ export interface RegistryPingResponse {
 }
 
 export function fetchArtifactsStatus(
-  clusterId?: string,
+  params?: { clusterId?: string },
   signal?: AbortSignal,
 ): Promise<ArtifactsStatusResponse> {
-  const qs = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : "";
-  return apiRequest<ArtifactsStatusResponse>(`/api/v1/artifacts/status${qs}`, { signal });
+  const qs = new URLSearchParams();
+  if (params?.clusterId) {
+    qs.set("cluster_id", params.clusterId);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest<ArtifactsStatusResponse>(`/api/v1/artifacts/status${suffix}`, { signal });
 }
 
 export function startArtifactsDownload(params: {
-  cluster_id?: string;
+  cluster_id: string;
   scopes: string[];
   force: boolean;
 }): Promise<AsyncJobSpawnResponse> {
@@ -93,14 +104,26 @@ export function startArtifactsDownload(params: {
 
 export function uploadArtifactFile(params: {
   category: ArtifactUploadCategory;
-  filename: string;
+  arch: TargetArch | string;
+  component?: string;
+  version?: string;
+  tag?: string;
   file: File;
   sha256?: string;
 }): Promise<ArtifactUploadResponse> {
   const qs = new URLSearchParams({
     category: params.category,
-    filename: params.filename,
+    arch: params.arch,
   });
+  if (params.component?.trim()) {
+    qs.set("component", params.component.trim());
+  }
+  if (params.version?.trim()) {
+    qs.set("version", params.version.trim());
+  }
+  if (params.tag?.trim()) {
+    qs.set("tag", params.tag.trim());
+  }
   if (params.sha256?.trim()) {
     qs.set("sha256", params.sha256.trim());
   }

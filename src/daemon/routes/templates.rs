@@ -164,9 +164,9 @@ fn should_include(req: &RenderTemplatesRequest, logical: &str, source: &str) -> 
 }
 
 async fn build_builtin_registry(
-    store: &crate::db::SqliteStore,
+    snapshot: &crate::db::SnapshotAssetStore,
 ) -> Result<TemplateRegistry, ApiError> {
-    let builtin_templates = store
+    let builtin_templates = snapshot
         .list_builtin_templates()
         .await
         .map_err(|e| ApiError::internal(format!("failed to load built-in templates: {e}")))?;
@@ -178,6 +178,9 @@ async fn build_builtin_registry(
             .unwrap_or(&asset.asset_path);
         registry
             .register(short, &asset.content)
+            .map_err(ApiError::internal)?;
+        registry
+            .register(&asset.asset_path, &asset.content)
             .map_err(ApiError::internal)?;
     }
     Ok(registry)
@@ -199,6 +202,8 @@ pub async fn render_templates(
     let loaded = load_inventory_from_cluster_store(state.store(), &cid, &[])
         .await
         .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    crate::inventory::validate_required_versions_in_flat(&loaded.flat)
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
 
     let selected_host = if req.host.trim().is_empty() {
         loaded
@@ -219,15 +224,19 @@ pub async fn render_templates(
     let host_vars_val =
         serde_json::to_value(host_vars_map).map_err(|e| ApiError::internal(e.to_string()))?;
     let gtmpl_ctx = json_to_gtmpl(&host_vars_val);
-    let registry = build_builtin_registry(state.store()).await?;
+    let snapshot = state
+        .store()
+        .snapshot_effective_assets()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let registry = build_builtin_registry(&snapshot).await?;
 
     let mut files = Vec::new();
     for &(logical_name, asset_path, fmt_kind) in PREVIEW_TEMPLATES {
         if !should_include(&req, logical_name, asset_path) {
             continue;
         }
-        let asset = state
-            .store()
+        let asset = snapshot
             .get_builtin_asset(asset_path)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?

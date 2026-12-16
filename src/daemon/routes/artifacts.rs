@@ -8,17 +8,24 @@ use crate::daemon::jobs::{
 use crate::daemon::mask::restore_masked_secrets;
 use crate::daemon::routes::clusters::ensure_cluster_exists;
 use crate::daemon::state::{ApiError, DaemonState};
-use crate::db::assets::BUILTIN_ASSETS;
+use crate::db::artifact_paths::{
+    ARCHIVE_COMPONENTS, ArtifactPathMode, BINARY_COMPONENTS, DEBIAN_DEPS_FILENAME,
+    resolve_archive_path, resolve_binary_path, resolve_debian_deps_path, resolve_images_dir,
+    resolve_upload_v2_path, validate_arch,
+};
 use crate::db::models::JobScope;
 use crate::db::{AssetStore as _, SqliteStore};
 use crate::inventory::{
-    InMemoryClusterSecrets, load_inventory_from_cluster_store, load_inventory_from_yaml_str,
+    InMemoryClusterSecrets, load_inventory_from_cluster_store,
+    load_inventory_from_cluster_store_with_mode, missing_required_version_keys,
+    validate_required_versions_in_flat,
 };
 use crate::playbook::{ExecutionEngine, compile_playbook_from_store};
 use crate::registry::{
     RegistryConfig, RegistryPingReport, execute_pull_images_in_memory,
     execute_push_images_in_memory, extract_vars_and_sync, inspect_local_image_tar,
     load_rendered_image_specs_from_str, ping_registry_endpoint, registry_from_doc,
+    validate_uploaded_image_tar,
 };
 use axum::Json;
 use axum::body::Body;
@@ -28,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tokio::io::AsyncWriteExt as _;
 
@@ -70,6 +77,19 @@ pub struct FileArtifactItem {
     pub modified_ms: Option<u64>,
     /// Whether this item is optional (e.g. offline `.deb` bundle).
     pub optional: bool,
+    /// `true` when resolved via legacy flat `downloads/{bin,tar}` fallback.
+    pub legacy_path: bool,
+}
+
+/// Readiness flags flattened into [`ImageArtifactItem`] JSON serialization.
+#[derive(Debug, Serialize)]
+pub struct ImageArtifactFlags {
+    /// Whether `manifest.json` `RepoTags` matches `target`.
+    pub repo_tags_matched: bool,
+    /// Whether `rtkk-media.json` is intact and matches `source`.
+    pub has_media_manifest: bool,
+    /// Whether this image satisfies cross-cluster shared cache readiness.
+    pub cache_ready: bool,
 }
 
 /// Single container image `.tar` checklist item.
@@ -87,24 +107,33 @@ pub struct ImageArtifactItem {
     pub exists: bool,
     /// File size in bytes.
     pub size_bytes: u64,
-    /// Whether `manifest.json` `RepoTags` matches `target`.
-    pub repo_tags_matched: bool,
-    /// Whether `rtkk-media.json` is intact and matches `source`.
-    pub has_media_manifest: bool,
+    /// Flattened readiness and retag verification flags.
+    #[serde(flatten)]
+    pub flags: ImageArtifactFlags,
+    /// `true` when resolved via legacy flat `downloads/images/<name>.tar` fallback.
+    pub legacy_path: bool,
 }
 
 /// Response returned by `GET /api/v1/artifacts/status`.
 #[derive(Debug, Serialize)]
 pub struct ArtifactsStatusResponse {
+    /// Active reference scope (`"empty"`, `"cluster"`, or `"cluster_unconfigured"`).
+    pub scope: String,
+    /// Optional target cluster ID.
+    pub target_id: Option<String>,
+    /// Optional target cluster name.
+    pub target_name: Option<String>,
+    /// Effective target CPU architecture (`"amd64"` or `"arm64"`).
+    pub arch: String,
     /// Current `GlobalArtifactsRwLock` snapshot.
     pub lock: ArtifactsLockSnapshot,
     /// High-level readiness counters.
     pub summary: ArtifactsSummary,
-    /// Expected binaries under `downloads/bin`.
+    /// Expected binaries under `downloads/v2/<arch>/bin` (with legacy fallback).
     pub binaries: Vec<FileArtifactItem>,
-    /// Expected archives under `downloads/tar`.
+    /// Expected archives under `downloads/v2/<arch>/tar` & `debs` (with legacy fallback).
     pub archives: Vec<FileArtifactItem>,
-    /// Expected container image tarballs under `downloads/images`.
+    /// Expected container image tarballs under `downloads/v2/<arch>/images` (with legacy fallback).
     pub images: Vec<ImageArtifactItem>,
 }
 
@@ -127,7 +156,7 @@ pub struct SpawnedJobResponse {
 /// Request body for `POST /api/v1/artifacts/download`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ArtifactDownloadRequest {
-    /// Optional cluster ID whose version & registry variables drive `download.yaml`.
+    /// Target cluster ID whose version & registry variables drive `download.yaml`.
     pub cluster_id: Option<String>,
     /// Optional tag scopes (`"binaries"`, `"archives"`, `"charts"`, `"debs"`, `"images"`).
     #[serde(default)]
@@ -140,10 +169,20 @@ pub struct ArtifactDownloadRequest {
 /// Query parameters for streaming artifact upload (`POST /api/v1/artifacts/upload`).
 #[derive(Debug, Deserialize)]
 pub struct ArtifactUploadQuery {
-    /// Target subdirectory (`"bin"`, `"tar"`, or `"images"`).
+    /// Target category (`"bin"`, `"tar"`, `"debs"`, or `"images"`).
     pub category: String,
-    /// Safe target filename (no path separators or `..`).
-    pub filename: String,
+    /// Target CPU architecture (`"amd64"` or `"arm64"`).
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// Logical component or image stem name.
+    #[serde(default)]
+    pub component: Option<String>,
+    /// Component version segment for `bin`/`tar`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Image tag or `sha256-<hex>` segment for `images`.
+    #[serde(default)]
+    pub tag: Option<String>,
     /// Optional expected lowercase hex `SHA-256` digest verified before atomic rename.
     pub sha256: Option<String>,
 }
@@ -212,104 +251,142 @@ fn inspect_file(path: &Path) -> (bool, u64, Option<u64>) {
     (true, meta.len(), mtime)
 }
 
-pub(crate) const CORE_BINARY_SPECS: &[(&str, &str)] = &[
-    ("kubeadm", "kube_version"),
-    ("kubelet", "kube_version"),
-    ("kubectl", "kube_version"),
-    ("runc", "runc_version"),
-    ("helm", "helm_version"),
-];
-
-pub(crate) const CORE_ARCHIVE_SPECS: &[(&str, &str)] = &[
-    ("containerd.tar.gz", "containerd_version"),
-    ("etcd.tar.gz", "etcd_version"),
-    ("cni-plugins.tgz", "cni_version"),
-    ("helm.tar.gz", "helm_version"),
-    ("cilium-chart.tgz", "cilium_version"),
-];
-
-pub(crate) const OPTIONAL_DEBS_ARCHIVE: &str = "debian13-deps.tar.gz";
-
-fn skeleton_default_vars() -> &'static Value {
-    static DEFAULTS: OnceLock<Value> = OnceLock::new();
-    DEFAULTS.get_or_init(|| {
-        BUILTIN_ASSETS
-            .iter()
-            .find(|seed| seed.asset_path == "skeletons/inventory.yaml")
-            .and_then(|seed| serde_yml::from_str::<Value>(seed.content).ok())
-            .and_then(|doc| doc.get("vars").cloned())
-            .unwrap_or(Value::Null)
-    })
-}
-
 fn var_str(vars: Option<&Value>, key: &str) -> String {
     vars.and_then(|v| v.get(key))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| skeleton_default_vars().get(key).and_then(Value::as_str))
         .unwrap_or("")
         .to_owned()
 }
 
-fn scan_binaries_and_archives(
+pub(crate) fn resolve_arch_from_vars(vars: Option<&Value>) -> String {
+    vars.and_then(|v| v.get("download_arch"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "amd64" | "arm64"))
+        .unwrap_or("amd64")
+        .to_owned()
+}
+
+fn scan_core_binaries(
     downloads_root: &Path,
+    arch: &str,
     vars: Option<&Value>,
     summary: &mut ArtifactsSummary,
-) -> (Vec<FileArtifactItem>, Vec<FileArtifactItem>) {
-    summary.binaries_total = CORE_BINARY_SPECS.len();
-    summary.archives_total = CORE_ARCHIVE_SPECS.len();
-
-    let mut binaries = Vec::with_capacity(CORE_BINARY_SPECS.len());
-    for (name, ver_key) in CORE_BINARY_SPECS {
-        let sub = format!("bin/{name}");
-        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(&sub));
+) -> Vec<FileArtifactItem> {
+    summary.binaries_total = BINARY_COMPONENTS.len();
+    let mut binaries = Vec::with_capacity(BINARY_COMPONENTS.len());
+    for &(component, ver_key, filename) in BINARY_COMPONENTS {
+        let ver = var_str(vars, ver_key);
+        let (rel_path, abs_path, legacy_path) = if !ver.is_empty()
+            && let Ok(res) = resolve_binary_path(
+                downloads_root,
+                arch,
+                component,
+                &ver,
+                ArtifactPathMode::Read,
+            ) {
+            (
+                format!("downloads/{}", res.rel_path),
+                res.abs_path,
+                res.legacy,
+            )
+        } else {
+            let sub = format!("bin/{filename}");
+            let p = downloads_root.join(&sub);
+            (format!("downloads/{sub}"), p, false)
+        };
+        let (exists, size_bytes, modified_ms) = inspect_file(&abs_path);
         if exists {
             summary.binaries_ready = summary.binaries_ready.saturating_add(1);
             summary.total_bytes = summary.total_bytes.saturating_add(size_bytes);
         }
         binaries.push(FileArtifactItem {
-            name: (*name).to_owned(),
-            version: var_str(vars, ver_key),
-            rel_path: format!("downloads/{sub}"),
+            name: filename.to_owned(),
+            version: ver,
+            rel_path,
             exists,
             size_bytes,
             modified_ms,
             optional: false,
+            legacy_path: exists && legacy_path,
         });
     }
+    binaries
+}
 
-    let mut archives = Vec::with_capacity(CORE_ARCHIVE_SPECS.len().saturating_add(1));
-    for (name, ver_key) in CORE_ARCHIVE_SPECS {
-        let sub = format!("tar/{name}");
-        let (exists, size_bytes, modified_ms) = inspect_file(&downloads_root.join(&sub));
+pub(crate) fn scan_binaries_and_archives(
+    downloads_root: &Path,
+    vars: Option<&Value>,
+    summary: &mut ArtifactsSummary,
+) -> (Vec<FileArtifactItem>, Vec<FileArtifactItem>) {
+    summary.archives_total = ARCHIVE_COMPONENTS.len();
+    let arch = resolve_arch_from_vars(vars);
+    let binaries = scan_core_binaries(downloads_root, &arch, vars, summary);
+
+    let mut archives = Vec::with_capacity(ARCHIVE_COMPONENTS.len().saturating_add(1));
+    for &(component, ver_key, filename) in ARCHIVE_COMPONENTS {
+        let ver = var_str(vars, ver_key);
+        let (rel_path, abs_path, legacy_path) = if !ver.is_empty()
+            && let Ok(res) = resolve_archive_path(
+                downloads_root,
+                &arch,
+                component,
+                &ver,
+                ArtifactPathMode::Read,
+            ) {
+            (
+                format!("downloads/{}", res.rel_path),
+                res.abs_path,
+                res.legacy,
+            )
+        } else {
+            let sub = format!("tar/{filename}");
+            let p = downloads_root.join(&sub);
+            (format!("downloads/{sub}"), p, false)
+        };
+        let (exists, size_bytes, modified_ms) = inspect_file(&abs_path);
         if exists {
             summary.total_bytes = summary.total_bytes.saturating_add(size_bytes);
             summary.archives_ready = summary.archives_ready.saturating_add(1);
         }
         archives.push(FileArtifactItem {
-            name: (*name).to_owned(),
-            version: var_str(vars, ver_key),
-            rel_path: format!("downloads/{sub}"),
+            name: filename.to_owned(),
+            version: ver,
+            rel_path,
             exists,
             size_bytes,
             modified_ms,
             optional: false,
+            legacy_path: exists && legacy_path,
         });
     }
-    let debs_sub = format!("tar/{OPTIONAL_DEBS_ARCHIVE}");
-    let (debs_exists, debs_size, debs_mtime) = inspect_file(&downloads_root.join(&debs_sub));
+
+    let (debs_rel, debs_abs, debs_legacy) =
+        if let Ok(res) = resolve_debian_deps_path(downloads_root, &arch, ArtifactPathMode::Read) {
+            (
+                format!("downloads/{}", res.rel_path),
+                res.abs_path,
+                res.legacy,
+            )
+        } else {
+            let sub = format!("tar/{DEBIAN_DEPS_FILENAME}");
+            (format!("downloads/{sub}"), downloads_root.join(&sub), false)
+        };
+    let (debs_exists, debs_size, debs_mtime) = inspect_file(&debs_abs);
     if debs_exists {
         summary.total_bytes = summary.total_bytes.saturating_add(debs_size);
         summary.debs_bundle_ready = true;
     }
     archives.push(FileArtifactItem {
-        name: OPTIONAL_DEBS_ARCHIVE.to_owned(),
+        name: DEBIAN_DEPS_FILENAME.to_owned(),
         version: "debian13".to_owned(),
-        rel_path: format!("downloads/{debs_sub}"),
+        rel_path: debs_rel,
         exists: debs_exists,
         size_bytes: debs_size,
         modified_ms: debs_mtime,
         optional: true,
+        legacy_path: debs_exists && debs_legacy,
     });
     (binaries, archives)
 }
@@ -369,35 +446,154 @@ pub(crate) async fn load_cluster_doc_and_ca(
     Ok((doc, secrets.registry_ca_crt))
 }
 
-async fn load_reference_doc(
+pub(crate) struct ReferenceContext {
+    pub(crate) scope: String,
+    pub(crate) target_id: Option<String>,
+    pub(crate) target_name: Option<String>,
+    pub(crate) arch: String,
+    pub(crate) doc: Option<Value>,
+}
+
+fn ensure_placeholder_registry_url(doc: &mut Value, placeholder: &str) {
+    let Some(vars_obj) = doc.get_mut("vars").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let needs_url = vars_obj
+        .get("registry")
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if needs_url {
+        let reg_entry = vars_obj
+            .entry("registry".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(reg_obj) = reg_entry.as_object_mut() {
+            reg_obj.insert("url".to_owned(), Value::String(placeholder.to_owned()));
+        } else {
+            *reg_entry = serde_json::json!({ "url": placeholder });
+        }
+    }
+}
+
+fn doc_has_all_required_versions(doc: &Value) -> bool {
+    let Some(vars_obj) = doc.get("vars").and_then(Value::as_object) else {
+        return false;
+    };
+    missing_required_version_keys(vars_obj).is_empty()
+}
+
+async fn resolve_default_arch(store: &SqliteStore) -> String {
+    if let Ok(Some((sources, _))) = store.get_artifact_sources().await {
+        let arch = sources.download_arch.trim();
+        if matches!(arch, "amd64" | "arm64") {
+            return arch.to_owned();
+        }
+    }
+    "amd64".to_owned()
+}
+
+pub(crate) async fn load_reference_context(
     store: &SqliteStore,
     cluster_id: Option<&str>,
-) -> Result<Value, ApiError> {
-    if let Some(cid) = cluster_id.filter(|s| !s.trim().is_empty()) {
-        let _ = ensure_cluster_exists(store, cid).await?;
-        let (doc, _) = load_cluster_doc_and_ca(store, cid).await?;
-        return Ok(doc);
+) -> Result<ReferenceContext, ApiError> {
+    if let Some(cid) = cluster_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cluster = ensure_cluster_exists(store, cid).await?;
+        let (mut doc, _) = load_cluster_doc_and_ca(store, cid).await?;
+        let arch = resolve_arch_from_vars(doc.get("vars"));
+        if !doc_has_all_required_versions(&doc) {
+            return Ok(ReferenceContext {
+                scope: "cluster_unconfigured".to_owned(),
+                target_id: Some(cluster.id),
+                target_name: Some(cluster.name),
+                arch,
+                doc: None,
+            });
+        }
+        ensure_placeholder_registry_url(&mut doc, "cluster.local/rtkk");
+        return Ok(ReferenceContext {
+            scope: "cluster".to_owned(),
+            target_id: Some(cluster.id),
+            target_name: Some(cluster.name),
+            arch,
+            doc: Some(doc),
+        });
     }
     let clusters = store
         .list_clusters()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    if let Some(first) = clusters.first()
-        && let Ok((doc, _)) = load_cluster_doc_and_ca(store, &first.id).await
-    {
-        return Ok(doc);
+    for cluster in &clusters {
+        if let Ok((mut doc, _)) = load_cluster_doc_and_ca(store, &cluster.id).await
+            && doc_has_all_required_versions(&doc)
+        {
+            let arch = resolve_arch_from_vars(doc.get("vars"));
+            ensure_placeholder_registry_url(&mut doc, "cluster.local/rtkk");
+            return Ok(ReferenceContext {
+                scope: "cluster".to_owned(),
+                target_id: Some(cluster.id.clone()),
+                target_name: Some(cluster.name.clone()),
+                arch,
+                doc: Some(doc),
+            });
+        }
     }
-    let skeleton_str = store
-        .get_builtin_asset_by_path("skeletons/inventory.yaml")
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_or_else(|| "vars: {}\nhosts: {}\n".to_owned(), |a| a.content);
-    let doc: Value = serde_yml::from_str(&skeleton_str)
-        .map_err(|e| ApiError::internal(format!("invalid built-in skeleton inventory: {e}")))?;
-    Ok(doc)
+    Ok(ReferenceContext {
+        scope: "empty".to_owned(),
+        target_id: None,
+        target_name: None,
+        arch: resolve_default_arch(store).await,
+        doc: None,
+    })
 }
 
-/// Scans shared `<data_dir>/downloads/{bin,tar,images}` readiness (`GET /api/v1/artifacts/status`).
+pub(crate) fn scan_images_against_doc(
+    downloads_root: &Path,
+    doc: &Value,
+    images_yaml: &str,
+    summary: &mut ArtifactsSummary,
+) -> Result<Vec<ImageArtifactItem>, ApiError> {
+    let vars_ctx = doc.get("vars").unwrap_or(doc);
+    let arch_inner = resolve_arch_from_vars(doc.get("vars"));
+    let specs = load_rendered_image_specs_from_str(vars_ctx, images_yaml)
+        .map_err(ApiError::template_render)?;
+    summary.images_total = specs.len();
+    let img_dir_path = resolve_images_dir(downloads_root, &arch_inner)
+        .map_or_else(|_| downloads_root.join("images"), |r| r.abs_path);
+    let img_dir_str = img_dir_path.to_string_lossy().into_owned();
+    let mut images = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let st = inspect_local_image_tar(&img_dir_str, &spec);
+        let exists = st.exists();
+        if exists {
+            summary.total_bytes = summary.total_bytes.saturating_add(st.size_bytes);
+            if st.cache_ready {
+                summary.images_ready = summary.images_ready.saturating_add(1);
+            }
+        }
+        let rel_path = st.path.strip_prefix(downloads_root).map_or_else(
+            |_| format!("downloads/images/{}.tar", spec.name),
+            |p| format!("downloads/{}", p.to_string_lossy()),
+        );
+        images.push(ImageArtifactItem {
+            rel_path,
+            name: spec.name,
+            source: spec.source,
+            target: spec.target,
+            exists,
+            size_bytes: st.size_bytes,
+            flags: ImageArtifactFlags {
+                repo_tags_matched: st.repo_tags_matched,
+                has_media_manifest: st.has_media_manifest,
+                cache_ready: st.cache_ready,
+            },
+            legacy_path: st.is_legacy(),
+        });
+    }
+    Ok(images)
+}
+
+/// Scans shared `<data_dir>/downloads/` readiness (`GET /api/v1/artifacts/status`).
 ///
 /// # Errors
 ///
@@ -407,59 +603,113 @@ pub async fn get_artifacts_status(
     State(state): State<DaemonState>,
     Query(query): Query<ArtifactsStatusQuery>,
 ) -> Result<Json<ArtifactsStatusResponse>, ApiError> {
-    let doc = load_reference_doc(state.store(), query.cluster_id.as_deref()).await?;
+    let ref_ctx = load_reference_context(state.store(), query.cluster_id.as_deref()).await?;
+    let lock = state.jobs().artifacts_lock_snapshot();
+    let Some(doc) = ref_ctx.doc else {
+        return Ok(Json(ArtifactsStatusResponse {
+            scope: ref_ctx.scope,
+            target_id: ref_ctx.target_id,
+            target_name: ref_ctx.target_name,
+            arch: ref_ctx.arch,
+            lock,
+            summary: ArtifactsSummary::default(),
+            binaries: Vec::new(),
+            archives: Vec::new(),
+            images: Vec::new(),
+        }));
+    };
     let images_yaml = state
         .store()
-        .get_builtin_asset_by_path("specs/images.yaml")
+        .get_effective_asset_by_path("specs/images.yaml")
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("Missing built-in specs/images.yaml"))?
         .content;
     let downloads_root = state.store().layout().downloads_dir();
-    let lock = state.jobs().artifacts_lock_snapshot();
 
     let (summary, binaries, archives, images) = tokio::task::spawn_blocking(move || {
         let mut summary = ArtifactsSummary::default();
         let (binaries, archives) =
             scan_binaries_and_archives(&downloads_root, doc.get("vars"), &mut summary);
-
-        let vars_ctx = doc.get("vars").unwrap_or(&doc);
-        let specs = load_rendered_image_specs_from_str(vars_ctx, &images_yaml)
-            .map_err(ApiError::template_render)?;
-        summary.images_total = specs.len();
-        let img_dir_str = downloads_root.join("images").to_string_lossy().into_owned();
-        let mut images = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let st = inspect_local_image_tar(&img_dir_str, &spec);
-            if st.exists {
-                summary.total_bytes = summary.total_bytes.saturating_add(st.size_bytes);
-                if st.repo_tags_matched {
-                    summary.images_ready = summary.images_ready.saturating_add(1);
-                }
-            }
-            images.push(ImageArtifactItem {
-                rel_path: format!("downloads/images/{}.tar", spec.name),
-                name: spec.name,
-                source: spec.source,
-                target: spec.target,
-                exists: st.exists,
-                size_bytes: st.size_bytes,
-                repo_tags_matched: st.repo_tags_matched,
-                has_media_manifest: st.has_media_manifest,
-            });
-        }
+        let images = scan_images_against_doc(&downloads_root, &doc, &images_yaml, &mut summary)?;
         Ok::<_, ApiError>((summary, binaries, archives, images))
     })
     .await
     .map_err(|e| ApiError::internal(format!("Artifacts status join error: {e}")))??;
 
     Ok(Json(ArtifactsStatusResponse {
+        scope: ref_ctx.scope,
+        target_id: ref_ctx.target_id,
+        target_name: ref_ctx.target_name,
+        arch: ref_ctx.arch,
         lock,
         summary,
         binaries,
         archives,
         images,
     }))
+}
+
+async fn prepare_download_job_snapshot(
+    store: &Arc<SqliteStore>,
+    cluster_id: &str,
+) -> Result<(Arc<crate::db::SnapshotAssetStore>, Option<Value>), ApiError> {
+    let snapshot = Arc::new(
+        store
+            .snapshot_effective_assets()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+    );
+    let global_sources_ts = store
+        .get_artifact_sources()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(|(_, ts)| ts);
+    let mut audit = serde_json::json!({
+        "artifact_sources_updated_at_ms": global_sources_ts,
+        "asset_overrides": snapshot.active_overrides(),
+    });
+    if let Ok(eff) = crate::inventory::load_effective_cluster_vars(store, cluster_id).await
+        && let Some(obj) = audit.as_object_mut()
+    {
+        obj.insert(
+            "cluster_revision".to_owned(),
+            serde_json::json!(eff.revision.revision),
+        );
+    }
+    Ok((snapshot, Some(serde_json::json!({ "audit": audit }))))
+}
+
+async fn execute_artifacts_download_job(
+    store: Arc<SqliteStore>,
+    snapshot: Arc<crate::db::SnapshotAssetStore>,
+    cluster_id: String,
+    tags: Vec<String>,
+    force: bool,
+) -> Result<(), String> {
+    let overrides = if force {
+        vec![("force_download".to_owned(), "true".to_owned())]
+    } else {
+        Vec::new()
+    };
+    let loaded = load_inventory_from_cluster_store_with_mode(
+        &store,
+        &cluster_id,
+        &overrides,
+        ArtifactPathMode::Write,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let asset_store: Arc<dyn crate::db::AssetStore> = snapshot;
+    let (compiled_pb, tmpl_reg) =
+        compile_playbook_from_store(asset_store.as_ref(), "playbooks/download.yaml").await?;
+    let mut engine = ExecutionEngine::new(loaded.flat, loaded.target_configs, 8, None);
+    engine.template_registry = tmpl_reg;
+    engine.tag_filter = tags;
+    engine.asset_store = Some(asset_store);
+    engine.cluster_id = Some(cluster_id);
+    Arc::new(engine).run_playbook(&compiled_pb).await
 }
 
 /// Starts an async global `download` playbook prefetch job (`POST /api/v1/artifacts/download`).
@@ -481,14 +731,29 @@ pub async fn post_artifacts_download(
             )));
         }
     }
-    if let Some(ref cid) = req.cluster_id {
-        let _ = ensure_cluster_exists(state.store(), cid).await?;
-    }
+    let Some(cluster_id) = req
+        .cluster_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err(ApiError::invalid_argument(
+            "Artifact download requires cluster_id",
+        ));
+    };
+    let _ = ensure_cluster_exists(state.store(), &cluster_id).await?;
+    let precheck = load_inventory_from_cluster_store(state.store(), &cluster_id, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    validate_required_versions_in_flat(&precheck.flat)
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
 
     let store = Arc::clone(state.store());
+    let store_for_prepare = Arc::clone(state.store());
     let tags = req.scopes;
     let force = req.force;
-    let cluster_id = req.cluster_id;
+    let cluster_id_for_prepare = cluster_id.clone();
     let params_json = serde_json::json!({
         "scopes": tags,
         "force": force,
@@ -497,7 +762,7 @@ pub async fn post_artifacts_download(
 
     let summary = state
         .jobs()
-        .spawn_scoped_job(
+        .spawn_scoped_job_prepared(
             SpawnScopedJobSpec {
                 scope: JobScope::Global,
                 cluster_id: None,
@@ -507,45 +772,11 @@ pub async fn post_artifacts_download(
                 lock_plan: JobLockPlan::GlobalArtifactsExclusive,
                 params_json,
             },
-            move |_cancel| async move {
-                let overrides = if force {
-                    vec![("force_download".to_owned(), "true".to_owned())]
-                } else {
-                    Vec::new()
-                };
-                let loaded = if let Some(ref cid) = cluster_id {
-                    load_inventory_from_cluster_store(&store, cid, &overrides)
-                        .await
-                        .map_err(|e| e.to_string())?
-                } else {
-                    let skeleton = store
-                        .get_builtin_asset_by_path("skeletons/inventory.yaml")
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_or_else(|| "vars: {}\nhosts: {}\n".to_owned(), |a| a.content);
-                    let mut ld = load_inventory_from_yaml_str(&skeleton, &overrides, None)
-                        .map_err(|e| e.to_string())?;
-                    let dl_str = store
-                        .layout()
-                        .downloads_dir()
-                        .to_string_lossy()
-                        .into_owned();
-                    for vars in ld.flat.host_vars.values_mut() {
-                        vars.insert("downloads_dir".to_owned(), Value::String(dl_str.clone()));
-                    }
-                    ld
-                };
-
-                let asset_store: Arc<dyn crate::db::AssetStore> = store;
-                let (compiled_pb, tmpl_reg) =
-                    compile_playbook_from_store(asset_store.as_ref(), "playbooks/download.yaml")
-                        .await?;
-                let mut engine = ExecutionEngine::new(loaded.flat, loaded.target_configs, 8, None);
-                engine.template_registry = tmpl_reg;
-                engine.tag_filter = tags;
-                engine.asset_store = Some(asset_store);
-                engine.cluster_id = cluster_id;
-                Arc::new(engine).run_playbook(&compiled_pb).await
+            move || async move {
+                prepare_download_job_snapshot(&store_for_prepare, &cluster_id_for_prepare).await
+            },
+            move |_cancel, snapshot| {
+                execute_artifacts_download_job(store, snapshot, cluster_id, tags, force)
             },
         )
         .await?;
@@ -556,35 +787,6 @@ pub async fn post_artifacts_download(
     }))
 }
 
-fn validate_upload_target(category: &str, filename: &str) -> Result<String, ApiError> {
-    let cat = category.trim();
-    if !matches!(cat, "bin" | "tar" | "images") {
-        return Err(ApiError::invalid_argument(format!(
-            "Unsupported upload category '{cat}' (expected bin, tar, or images)"
-        )));
-    }
-    let name = filename.trim();
-    if name.is_empty() || name.len() > 200 {
-        return Err(ApiError::invalid_argument(
-            "Upload filename must be 1..=200 characters",
-        ));
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.starts_with('.') {
-        return Err(ApiError::invalid_argument(format!(
-            "Unsafe upload filename '{name}'"
-        )));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(ApiError::invalid_argument(format!(
-            "Upload filename contains unsupported characters: '{name}'"
-        )));
-    }
-    Ok(format!("{cat}/{name}"))
-}
-
 fn format_sha256_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
@@ -593,23 +795,55 @@ fn format_sha256_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// Streams an offline binary, archive, or OCI `.tar` directly to `<data_dir>/downloads/.upload-<rand>.part`,
-/// verifies optional `?sha256=`, and atomically renames it into `<data_dir>/downloads/{category}/{filename}`
-/// (`POST /api/v1/artifacts/upload`).
+fn resolve_upload_target(
+    downloads_root: &Path,
+    query: &ArtifactUploadQuery,
+) -> Result<(String, String), ApiError> {
+    let cat = query.category.trim();
+    let arch = query
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::invalid_argument("Upload requires 'arch' query parameter (amd64 or arm64)")
+        })?;
+    let resolved = resolve_upload_v2_path(
+        downloads_root,
+        cat,
+        arch,
+        query.component.as_deref(),
+        query.version.as_deref(),
+        query.tag.as_deref(),
+    )
+    .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    let display_name = resolved
+        .abs_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_owned();
+    Ok((resolved.rel_path, display_name))
+}
+
+/// Streams an offline binary, archive, `.deb` bundle, or OCI `.tar` directly to a staging file,
+/// verifies optional `?sha256=` (and image tar integrity for `category=images`), and atomically
+/// commits it into `<data_dir>/downloads/v2/...` (`POST /api/v1/artifacts/upload`).
 ///
 /// Acquires `GlobalArtifactsRwLock::Write` for the duration of the upload.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError`] (`400`, `409`, or `500`) on unsafe target path, `SHA-256` mismatch,
-/// active artifact lock conflict, or I/O error.
+/// invalid image tar archive, active artifact lock conflict, or I/O error.
 pub async fn post_artifacts_upload(
     _auth: RequireAuth,
     State(state): State<DaemonState>,
     Query(query): Query<ArtifactUploadQuery>,
     body: Body,
 ) -> Result<Json<ArtifactUploadResponse>, ApiError> {
-    let rel_sub = validate_upload_target(&query.category, &query.filename)?;
+    let downloads_root = state.store().layout().downloads_dir();
+    let (rel_sub, display_filename) = resolve_upload_target(&downloads_root, &query)?;
     let _write_guard = state
         .jobs()
         .try_acquire_artifacts_write(&format!("upload:{rel_sub}"))?;
@@ -625,7 +859,7 @@ pub async fn post_artifacts_upload(
     }
 
     let part_name = format!(".upload-{:016x}.part", rand::random::<u64>());
-    let part_path = state.store().layout().downloads_dir().join(&part_name);
+    let part_path = downloads_root.join(&part_name);
 
     let mut file = tokio::fs::File::create(&part_path)
         .await
@@ -678,6 +912,18 @@ pub async fn post_artifacts_upload(
         )));
     }
 
+    if query.category.trim() == "images" {
+        let tar_to_check = part_path.clone();
+        let tar_check_res =
+            tokio::task::spawn_blocking(move || validate_uploaded_image_tar(&tar_to_check))
+                .await
+                .map_err(|e| ApiError::internal(format!("tar validation join error: {e}")))?;
+        if let Err(err) = tar_check_res {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(ApiError::invalid_argument(err));
+        }
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -700,7 +946,7 @@ pub async fn post_artifacts_upload(
     Ok(Json(ArtifactUploadResponse {
         uploaded: true,
         category: query.category.trim().to_owned(),
-        filename: query.filename.trim().to_owned(),
+        filename: display_filename,
         rel_path: format!("downloads/{rel_sub}"),
         size_bytes,
         sha256: actual_sha256,
@@ -767,6 +1013,11 @@ pub async fn post_registry_pull(
             )));
         }
     }
+    let precheck = load_inventory_from_cluster_store(state.store(), &cid, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    validate_required_versions_in_flat(&precheck.flat)
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
     let store = Arc::clone(state.store());
     let cid_clone = cid.clone();
     let names = req.image_names;
@@ -790,7 +1041,7 @@ pub async fn post_registry_pull(
                     .await
                     .map_err(|e| format!("{e:?}"))?;
                 let images_yaml = store
-                    .get_builtin_asset_by_path("specs/images.yaml")
+                    .get_effective_asset_by_path("specs/images.yaml")
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "missing built-in specs/images.yaml".to_owned())?
@@ -800,9 +1051,11 @@ pub async fn post_registry_pull(
                     reg_cfg.ca_cert_pem = ca_pem;
                 }
                 let (vars, mut sync_cfg) = extract_vars_and_sync(&doc)?;
-                sync_cfg.output_dir = store
-                    .layout()
-                    .downloads_images_dir()
+                let arch = validate_arch(&resolve_arch_from_vars(Some(&vars)))
+                    .map_err(|e| e.to_string())?;
+                sync_cfg.output_dir = resolve_images_dir(&store.layout().downloads_dir(), arch)
+                    .map_err(|e| e.to_string())?
+                    .abs_path
                     .to_string_lossy()
                     .into_owned();
                 if insecure {
@@ -849,6 +1102,11 @@ pub async fn post_registry_push(
             )));
         }
     }
+    let precheck = load_inventory_from_cluster_store(state.store(), &cid, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    validate_required_versions_in_flat(&precheck.flat)
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
     let store = Arc::clone(state.store());
     let cid_clone = cid.clone();
     let names = req.image_names;
@@ -871,7 +1129,7 @@ pub async fn post_registry_push(
                     .await
                     .map_err(|e| format!("{e:?}"))?;
                 let images_yaml = store
-                    .get_builtin_asset_by_path("specs/images.yaml")
+                    .get_effective_asset_by_path("specs/images.yaml")
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "missing built-in specs/images.yaml".to_owned())?
@@ -881,9 +1139,11 @@ pub async fn post_registry_push(
                     reg_cfg.ca_cert_pem = ca_pem;
                 }
                 let (vars, mut sync_cfg) = extract_vars_and_sync(&doc)?;
-                sync_cfg.output_dir = store
-                    .layout()
-                    .downloads_images_dir()
+                let arch = validate_arch(&resolve_arch_from_vars(Some(&vars)))
+                    .map_err(|e| e.to_string())?;
+                sync_cfg.output_dir = resolve_images_dir(&store.layout().downloads_dir(), arch)
+                    .map_err(|e| e.to_string())?
+                    .abs_path
                     .to_string_lossy()
                     .into_owned();
                 let _ = execute_push_images_in_memory(

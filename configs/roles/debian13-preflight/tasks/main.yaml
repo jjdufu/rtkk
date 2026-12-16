@@ -67,10 +67,10 @@
 
 - name: Upload offline Debian 13 .deb bundle when present on control host
   copy:
-    src: '{{ default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive }}'
+    src: '{{ default (default "downloads://tar/debian13-deps.tar.gz" (index . "artifact_paths" "debian_deps" "uri")) .debian_deps_archive }}'
     dest: "/tmp/debian13-deps.tar.gz"
     mode: "0644"
-  when: '{{- if .missing_deb_pkgs -}}{{ and (not (empty .missing_deb_pkgs.stdout)) (fileExists (default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive)) }}{{- else -}}false{{- end -}}'
+  when: '{{- if .missing_deb_pkgs -}}{{ and (not (empty .missing_deb_pkgs.stdout)) (fileExists (default (default "./downloads/tar/debian13-deps.tar.gz" (index . "artifact_paths" "debian_deps" "path")) .debian_deps_archive)) }}{{- else -}}false{{- end -}}'
   tags: ["preflight", "deps"]
 
 - name: Install offline Debian 13 .deb bundle via dpkg
@@ -80,7 +80,7 @@
     tar -C /tmp/rtkk-debs -xzf /tmp/debian13-deps.tar.gz
     DEBIAN_FRONTEND=noninteractive dpkg -i -E /tmp/rtkk-debs/*.deb || DEBIAN_FRONTEND=noninteractive dpkg --configure -a
     rm -rf /tmp/rtkk-debs /tmp/debian13-deps.tar.gz
-  when: '{{- if .missing_deb_pkgs -}}{{ and (not (empty .missing_deb_pkgs.stdout)) (fileExists (default "./downloads/tar/debian13-deps.tar.gz" .debian_deps_archive)) }}{{- else -}}false{{- end -}}'
+  when: '{{- if .missing_deb_pkgs -}}{{ and (not (empty .missing_deb_pkgs.stdout)) (fileExists (default (default "./downloads/tar/debian13-deps.tar.gz" (index . "artifact_paths" "debian_deps" "path")) .debian_deps_archive)) }}{{- else -}}false{{- end -}}'
   tags: ["preflight", "deps"]
 
 - name: Re-check remaining missing Debian 13 packages after offline bundle
@@ -141,80 +141,3 @@
     fi
   changed_when: 'eq .stdout "updated"'
   tags: ["preflight", "deps"]
-
-- name: Configure internal NTP time servers via chrony or systemd-timesyncd
-  shell: |
-    set -eu
-    servers="{{- range $i, $s := .ntp_servers }}{{ if $i }} {{ end }}{{ $s }}{{- end }}"
-    if [ -z "$servers" ]; then
-      exit 0
-    fi
-    if command -v chronyd >/dev/null 2>&1 || systemctl list-unit-files chrony.service chronyd.service 2>/dev/null | grep -qE '^chronyd?\.service'; then
-      mkdir -p /etc/chrony/sources.d
-      tmp_file="/tmp/.rtkk-ntp.sources.$$"
-      : > "$tmp_file"
-      for srv in $servers; do
-        printf 'server %s iburst\n' "$srv" >> "$tmp_file"
-      done
-      if [ ! -f /etc/chrony/sources.d/99-rtkk-ntp.sources ] || ! cmp -s "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources; then
-        install -m 0644 "$tmp_file" /etc/chrony/sources.d/99-rtkk-ntp.sources
-        rm -f "$tmp_file"
-        if systemctl list-unit-files chrony.service 2>/dev/null | grep -q '^chrony\.service'; then
-          systemctl enable --now chrony.service >/dev/null 2>&1 || true
-          systemctl restart chrony.service
-        else
-          systemctl enable --now chronyd.service >/dev/null 2>&1 || true
-          systemctl restart chronyd.service
-        fi
-        printf 'updated'
-      else
-        rm -f "$tmp_file"
-      fi
-    elif [ -x /lib/systemd/systemd-timesyncd ] || [ -x /usr/lib/systemd/systemd-timesyncd ]; then
-      mkdir -p /etc/systemd/timesyncd.conf.d
-      tmp_file="/tmp/.rtkk-ntp.conf.$$"
-      printf '[Time]\nNTP=%s\n' "$servers" > "$tmp_file"
-      if [ ! -f /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf ] || ! cmp -s "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf; then
-        install -m 0644 "$tmp_file" /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf
-        rm -f "$tmp_file"
-        timedatectl set-ntp true >/dev/null 2>&1 || true
-        systemctl restart systemd-timesyncd.service
-        printf 'updated'
-      else
-        rm -f "$tmp_file"
-      fi
-    else
-      echo "Neither chrony nor systemd-timesyncd is installed on {{ .inventory_hostname }}" >&2
-      exit 1
-    fi
-  when: "not (empty .ntp_servers)"
-  changed_when: 'eq .stdout "updated"'
-  tags: ["preflight", "ntp"]
-
-- name: Verify node clock NTP synchronization status
-  shell: |
-    set -eu
-    require_sync='{{ eq (printf "%v" (default false .require_time_sync)) "true" }}'
-    synced="no"
-    if [ "$require_sync" = "true" ]; then
-      i=1
-      while [ "$i" -le 5 ]; do
-        synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'no')"
-        if [ "$synced" = "yes" ]; then
-          printf 'synchronized'
-          exit 0
-        fi
-        if [ "$i" -lt 5 ]; then
-          sleep 3
-        fi
-        i=$((i + 1))
-      done
-      echo "Node {{ .inventory_hostname }} clock is not NTP synchronized (NTPSynchronized=$synced)" >&2
-      timedatectl status >&2 || true
-      exit 1
-    else
-      synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || printf 'unknown')"
-      printf 'NTPSynchronized=%s' "$synced"
-    fi
-  changed_when: "false"
-  tags: ["preflight", "check", "ntp"]

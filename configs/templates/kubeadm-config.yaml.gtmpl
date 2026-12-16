@@ -28,9 +28,9 @@ etcd:
     certFile: /etc/ssl/etcd/ssl/apiserver-etcd-client.pem
     keyFile: /etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem
 networking:
-  dnsDomain: {{ .cluster_domain }}
-  podSubnet: {{ .pod_subnet }}
-  serviceSubnet: {{ .service_subnet }}
+  dnsDomain: {{ default "cluster.local" .cluster_domain }}
+  podSubnet: {{ default "10.233.0.0/18" .pod_subnet }}
+  serviceSubnet: {{ default "10.233.64.0/18" .service_subnet }}
 apiServer:
   extraEnvs:
     - name: KUBE_WATCHCACHE_CONSISTENCY_CHECKER
@@ -45,8 +45,8 @@ apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: systemd
 clusterDNS:
-  - {{ .cluster_dns_ip }}
-clusterDomain: {{ .cluster_domain }}
+  - {{ default "10.233.64.10" .cluster_dns_ip }}
+clusterDomain: {{ default "cluster.local" .cluster_domain }}
 resolvConf: "{{ if .kubelet_resolv_conf }}{{ .kubelet_resolv_conf }}{{ else if .detected_resolv_conf }}{{ default "/etc/resolv.conf" .detected_resolv_conf.stdout }}{{ else }}{{ default "/etc/resolv.conf" .kubelet_resolv_conf }}{{ end }}"
 systemReserved:
   cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"

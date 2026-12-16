@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { AuthMeResponse } from "../../lib/api/auth";
 import { safeGetStorageItem, safeSetStorageItem } from "../../lib/storage";
+import { TopBarProvider, useTopBarSlotValue } from "../../lib/topbarContext";
 import type { RouteKey } from "../../modules/registry";
 import { ClusterDialogs } from "../ClusterDialogs";
 import { Drawer } from "../primitives/Drawer";
@@ -13,6 +14,9 @@ const SIDEBAR_COLLAPSED_KEY = "rtkk-sidebar-collapsed";
 export interface AppShellProps {
   activeRouteKey: RouteKey;
   pageTitle: string;
+  showClusterSwitcher?: boolean;
+  selectedClusterId: string | null;
+  onSelectCluster?: (clusterId: string) => void;
   authInfo: AuthMeResponse | null;
   activeJobsCount: number;
   onNavigate: (path: string) => void;
@@ -22,9 +26,20 @@ export interface AppShellProps {
   children: ReactNode;
 }
 
-export function AppShell({
+export function AppShell(props: AppShellProps) {
+  return (
+    <TopBarProvider>
+      <AppShellInner {...props} />
+    </TopBarProvider>
+  );
+}
+
+function AppShellInner({
   activeRouteKey,
   pageTitle,
+  showClusterSwitcher = false,
+  selectedClusterId,
+  onSelectCluster,
   authInfo,
   activeJobsCount,
   onNavigate,
@@ -33,6 +48,7 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
+  const topBarSlot = useTopBarSlotValue();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mainScrolled, setMainScrolled] = useState(false);
@@ -76,6 +92,7 @@ export function AppShell({
     <div className="flex h-screen w-full overflow-hidden rtkk-frame-surface">
       <DesktopSidebar
         activeRouteKey={activeRouteKey}
+        activeClusterId={selectedClusterId}
         authInfo={authInfo}
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed((prev) => !prev)}
@@ -86,16 +103,18 @@ export function AppShell({
       <Drawer
         open={mobileMenuOpen}
         onOpenChange={setMobileMenuOpen}
-        title="导航"
+        title="RTKK"
         side="left"
         widthClass="max-w-[240px]"
       >
-        <div className="-m-4 h-full">
+        <div className="h-full">
           <SidebarNav
             activeRouteKey={activeRouteKey}
+            activeClusterId={selectedClusterId}
             authInfo={authInfo}
             collapsed={false}
             showLogout
+            hideBrand
             onNavigate={handleNavigate}
             onLogout={onLogout}
           />
@@ -105,6 +124,10 @@ export function AppShell({
       <div className="flex-1 min-w-0 flex flex-col rtkk-canvas-surface rtkk-inset-sheet md:my-2 md:mr-2 md:rounded-xl overflow-hidden">
         <TopBar
           pageTitle={pageTitle}
+          showClusterSwitcher={showClusterSwitcher}
+          selectedClusterId={selectedClusterId}
+          onSelectCluster={onSelectCluster}
+          slot={topBarSlot}
           activeJobsCount={activeJobsCount}
           scrolled={mainScrolled}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -119,7 +142,7 @@ export function AppShell({
               setMainScrolled(next);
             }
           }}
-          className="relative z-10 flex flex-col flex-1 overflow-y-auto overflow-x-hidden px-4 pb-5 pt-[56px] md:px-6 md:pb-6 md:pt-[58px] min-w-0"
+          className="relative z-10 flex flex-col flex-1 overflow-y-auto overflow-x-hidden px-4 pb-5 pt-[54px] md:px-6 md:pb-6 md:pt-[56px] min-w-0"
         >
           {children}
         </main>

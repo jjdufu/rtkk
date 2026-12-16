@@ -167,8 +167,6 @@ pub struct ExecutionEngine {
     pub event_sink: Option<Arc<dyn crate::logging::EventSink>>,
     /// Instance-scoped template registry isolating `include` lookups across runs.
     pub template_registry: crate::template::TemplateRegistry,
-    /// Optional explicit workspace directory handle.
-    pub workspace: Option<crate::workspace::Workspace>,
     /// Optional diskless `AssetStore` enabling `downloads://`, `cert://`, `secret://`, `manifest://`, `pki://`, and `backup://` URIs.
     pub asset_store: Option<Arc<dyn crate::db::AssetStore>>,
     /// Optional active cluster identifier bound to this execution run.
@@ -214,7 +212,6 @@ impl ExecutionEngine {
             task_timeout_secs: None,
             event_sink: None,
             template_registry: crate::template::TemplateRegistry::new(),
-            workspace: None,
             asset_store: None,
             cluster_id: None,
         }
@@ -559,28 +556,29 @@ impl ExecutionEngine {
         Box::pin(async move {
             let task_name = task.name.as_deref().unwrap_or("unnamed task");
             let started_at = std::time::Instant::now();
-            let _ = crate::logging::emit_event(crate::logging::ExecutionEvent::TaskStarted {
+            if !crate::logging::emit_event(crate::logging::ExecutionEvent::TaskStarted {
                 play_name: ctx.play_name.clone(),
                 task_name: task_name.to_string(),
                 host: host.to_string(),
-            });
-            crate::logging::start_task(host, task_name);
+            }) {
+                tracing::info!(host, task = task_name, "task started");
+            }
             let result = self.run_task_on_host_inner(task, host, ctx).await;
             let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             match &result {
                 Ok(r) if r.failed => {
-                    crate::logging::finish_task_failed(host, task_name, &r.stderr);
-                    let _ =
-                        crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
-                            task_name: task_name.to_string(),
-                            host: host.to_string(),
-                            changed: r.changed,
-                            failed: true,
-                            skipped: false,
-                            stdout: r.stdout.clone(),
-                            stderr: r.stderr.clone(),
-                            duration_ms,
-                        });
+                    if !crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
+                        task_name: task_name.to_string(),
+                        host: host.to_string(),
+                        changed: r.changed,
+                        failed: true,
+                        skipped: false,
+                        stdout: r.stdout.clone(),
+                        stderr: r.stderr.clone(),
+                        duration_ms,
+                    }) {
+                        tracing::warn!(host, task = task_name, error = %r.stderr, "task failed");
+                    }
                     if host == "localhost" {
                         crate::log_println!(
                             "fatal: FAILED! => stdout: {}, stderr: {}",
@@ -596,19 +594,19 @@ impl ExecutionEngine {
                     }
                 }
                 Ok(r) => {
-                    crate::logging::finish_task_success(host, task_name);
                     let skipped = !r.changed && r.stdout == "skipped" && r.stderr.is_empty();
-                    let _ =
-                        crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
-                            task_name: task_name.to_string(),
-                            host: host.to_string(),
-                            changed: r.changed,
-                            failed: false,
-                            skipped,
-                            stdout: r.stdout.clone(),
-                            stderr: r.stderr.clone(),
-                            duration_ms,
-                        });
+                    if !crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
+                        task_name: task_name.to_string(),
+                        host: host.to_string(),
+                        changed: r.changed,
+                        failed: false,
+                        skipped,
+                        stdout: r.stdout.clone(),
+                        stderr: r.stderr.clone(),
+                        duration_ms,
+                    }) {
+                        tracing::info!(host, task = task_name, "task succeeded");
+                    }
                     let label = match (r.changed, host == "localhost") {
                         (true, true) => "changed".to_string(),
                         (true, false) => format!("changed: [{host}]"),
@@ -618,18 +616,18 @@ impl ExecutionEngine {
                     crate::log_println!("{label}");
                 }
                 Err(e) => {
-                    crate::logging::finish_task_failed(host, task_name, e);
-                    let _ =
-                        crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
-                            task_name: task_name.to_string(),
-                            host: host.to_string(),
-                            changed: false,
-                            failed: true,
-                            skipped: false,
-                            stdout: String::new(),
-                            stderr: e.clone(),
-                            duration_ms,
-                        });
+                    if !crate::logging::emit_event(crate::logging::ExecutionEvent::TaskFinished {
+                        task_name: task_name.to_string(),
+                        host: host.to_string(),
+                        changed: false,
+                        failed: true,
+                        skipped: false,
+                        stdout: String::new(),
+                        stderr: e.clone(),
+                        duration_ms,
+                    }) {
+                        tracing::warn!(host, task = task_name, error = %e, "task failed");
+                    }
                     if host == "localhost" {
                         crate::log_println!("fatal: FAILED! => {e}");
                     } else {

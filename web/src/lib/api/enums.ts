@@ -74,10 +74,62 @@ export type FixKind = "harden_tags" | "global_artifacts" | "manual";
 
 export type BackupCategory = "kubeconfig" | "pki" | "systemd" | "containerd" | "manifest";
 
-export type ArtifactUploadCategory = "bin" | "tar" | "images";
+export type ArtifactUploadCategory = "bin" | "tar" | "debs" | "images";
+
+export type TargetArch = "amd64" | "arm64";
+
+export type ArtifactScope = "empty" | "cluster" | "cluster_unconfigured";
+
+export type AssetKind = "playbook" | "role_tasks" | "role_defaults" | "template" | "images_spec";
+
+export type AssetFormat = "yaml" | "gtmpl";
+
+export interface StackVersionFieldMeta {
+  readonly key:
+    | "kube_version"
+    | "etcd_version"
+    | "containerd_version"
+    | "runc_version"
+    | "cni_version"
+    | "helm_version"
+    | "coredns_version"
+    | "kube_vip_version"
+    | "pause_version"
+    | "nodelocaldns_version"
+    | "cilium_version"
+    | "cilium_envoy_version"
+    | "openebs_version"
+    | "metrics_server_version";
+  readonly label: string;
+  readonly group: "runtime" | "addons";
+  readonly placeholder: string;
+}
+
+export const STACK_VERSION_FIELDS: readonly StackVersionFieldMeta[] = [
+  { key: "kube_version", label: "Kubernetes", group: "runtime", placeholder: "v1.37.2" },
+  { key: "etcd_version", label: "etcd", group: "runtime", placeholder: "v3.7.4" },
+  { key: "containerd_version", label: "containerd", group: "runtime", placeholder: "2.4.2" },
+  { key: "runc_version", label: "runc", group: "runtime", placeholder: "v1.5.3" },
+  { key: "cni_version", label: "CNI Plugins", group: "runtime", placeholder: "v1.10.2" },
+  { key: "helm_version", label: "Helm", group: "runtime", placeholder: "v4.4.1" },
+  { key: "coredns_version", label: "CoreDNS", group: "addons", placeholder: "v1.14.1" },
+  { key: "kube_vip_version", label: "kube-vip", group: "addons", placeholder: "v1.1.2" },
+  { key: "pause_version", label: "Pause", group: "addons", placeholder: "3.10.2" },
+  { key: "nodelocaldns_version", label: "NodeLocalDNS", group: "addons", placeholder: "1.26.7" },
+  { key: "cilium_version", label: "Cilium", group: "addons", placeholder: "v1.20.4" },
+  {
+    key: "cilium_envoy_version",
+    label: "Cilium Envoy",
+    group: "addons",
+    placeholder: "v1.39.0-1774011955-...",
+  },
+  { key: "openebs_version", label: "OpenEBS LocalPV", group: "addons", placeholder: "4.6.0" },
+  { key: "metrics_server_version", label: "Metrics Server", group: "addons", placeholder: "v0.8.1" },
+];
 
 export const HARDEN_TAG_OPTIONS: readonly { readonly value: string; readonly label: string }[] = [
   { value: "ntp", label: "NTP 时钟" },
+  { value: "dns", label: "DNS 解析" },
   { value: "baseline", label: "内核基线" },
   { value: "etcd", label: "etcd 调优" },
   { value: "kube-vip", label: "kube-vip" },

@@ -53,7 +53,7 @@ sequenceDiagram
 
 ### 1.2 上游源仓库凭据与目标私库凭据隔离
 
-在 `configs/inventory.yaml` 中，上游镜像拉取凭据（`image_sync.source_auths`）与内网目标私库凭据（`registry`）完全独立配置，互不混用：
+在集群配置中，上游镜像拉取凭据（`image_sync.source_auths`）与内网目标私库凭据（`registry`）完全独立配置，互不混用：
 
 ```yaml
 vars:
@@ -106,7 +106,7 @@ vars:
 | `true`（默认） | `metadata.public = "true"` | 纯内网隔离验证、快速离线交付 | 集群节点匿名即可拉取基础组件镜像，降低首次部署因节点凭据漏配导致的 `ImagePullBackOff` |
 | `false`（推荐加固） | `metadata.public = "false"` | 多租户共享 Harbor、企业内网生产环境 | 未授权主机无法枚举或拉取仓库镜像；Kubernetes 节点通过 `/etc/containerd/certs.d/<host>/hosts.toml` 凭据认证拉取 |
 
-在 `configs/inventory.yaml` 中开启私有项目模式：
+在集群配置中开启私有项目模式：
 
 ```yaml
 vars:
@@ -147,10 +147,10 @@ curl -fsSL -X PUT -u "${HARBOR_USER}:${HARBOR_PASS}" \
 
   ```bash
   # 批量推送跨环境离线镜像包（自动按当前 inventory 的 registry.url 重映射）
-  rtkk push-images -i configs/inventory.yaml --images-file configs/images.yaml --retag -l logs/push-images.log
+  rtkk push-images -i ./inventory.yaml --images-file configs/images.yaml --retag -l logs/push-images.log
 
   # 单 tar 包跨私库重标推送至当前 inventory 配置的 registry.url
-  rtkk push-images ./downloads/images/kube-apiserver.tar -i configs/inventory.yaml --retag
+  rtkk push-images ./downloads/images/kube-apiserver.tar -i ./inventory.yaml --retag
   ```
 
 ---
@@ -213,7 +213,7 @@ curl -fsSL -X POST -u "${HARBOR_USER}:${HARBOR_PASS}" \
   }' | jq '{name: .name, secret: .secret}'
 ```
 
-### 3.2 在 `configs/inventory.yaml` 中引用 Robot Account 的注意事项
+### 3.2 在集群配置中引用 Robot Account 的注意事项
 
 Harbor 生成的机器人账号名默认带有 `$` 符号（例如 `robot$rtkk+rtkk-pusher`）：
 
@@ -323,7 +323,7 @@ vars:
 
 ### 5.1 透明映射配置示例
 
-在 `configs/inventory.yaml`（或 WebUI `/inventory` -> `镜像私库` 页签）配置：
+在集群配置（WebUI `/clusters/:id` -> `配置` / `私库` 页签或 YAML 导入）中配置：
 
 ```yaml
 vars:
@@ -384,10 +384,10 @@ vars:
 
 ```bash
 # 预览映射结果（不执行拉取推送）
-rtkk mirror-image nginx:1.27 bitnami/redis:7.4 -i configs/inventory.yaml --dry-run
+rtkk mirror-image nginx:1.27 bitnami/redis:7.4 -i ./inventory.yaml --dry-run
 
 # 一键拉取并导入对应 Harbor 透明目录
-rtkk mirror-image nginx:1.27 registry.k8s.io/ingress-nginx/controller:v1.12.1 -i configs/inventory.yaml
+rtkk mirror-image nginx:1.27 registry.k8s.io/ingress-nginx/controller:v1.12.1 -i ./inventory.yaml
 ```
 
 | Helm Chart 原始镜像引用 | 导入 Harbor 的目标地址（示例私库主机 `10.0.0.10`） |
@@ -401,7 +401,7 @@ rtkk mirror-image nginx:1.27 registry.k8s.io/ingress-nginx/controller:v1.12.1 -i
 | `mcr.microsoft.com/oss/kubernetes/pause:3.10`（三段路径） | `10.0.0.10/mcr/oss/kubernetes/pause:3.10` |
 | `custom.vendor.io/team/app:v2`（未列出外部源，走 `_default`） | `10.0.0.10/external/team/app:v2` |
 
-也可在 `configs/inventory.yaml` 的 `vars.extra_images` 中声明业务镜像列表，由 `rtkk sync-images` 一体化拉取并推送至对应源站项目：
+也可在集群配置的 `vars.extra_images` 中声明业务镜像列表，由离线同步任务一体化拉取并推送至对应源站项目：
 
 ```yaml
 vars:

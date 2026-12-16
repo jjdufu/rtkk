@@ -189,16 +189,31 @@ pub fn update_task(host: &str, task_name: &str, percent: u32, text: &str) {
 
 /// Marks a running task on `host` as completed successfully.
 pub fn finish_task_success(host: &str, task_name: &str) {
-    if current_event_sink().is_none() {
+    if !emit_event(ExecutionEvent::TaskFinished {
+        task_name: task_name.to_string(),
+        host: host.to_string(),
+        changed: false,
+        failed: false,
+        skipped: false,
+        stdout: String::new(),
+        stderr: String::new(),
+        duration_ms: 0,
+    }) {
         tracing::info!(host, task = task_name, "task succeeded");
     }
 }
 
 /// Marks a running task on `host` as failed with error summary `err`.
 pub fn finish_task_failed(host: &str, task_name: &str, err: &str) {
-    if !emit_event(ExecutionEvent::LogLine {
-        level: "error".to_string(),
-        message: format!("[{host}] {task_name}: {err}"),
+    if !emit_event(ExecutionEvent::TaskFinished {
+        task_name: task_name.to_string(),
+        host: host.to_string(),
+        changed: false,
+        failed: true,
+        skipped: false,
+        stdout: String::new(),
+        stderr: err.to_string(),
+        duration_ms: 0,
     }) {
         tracing::warn!(host, task = task_name, error = err, "task failed");
     }

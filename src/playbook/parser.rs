@@ -283,10 +283,22 @@ async fn compile_single_role_from_store(
         .get_builtin_asset(&defaults_key)
         .await
         .map_err(|e| format!("failed to load role defaults '{defaults_key}': {e}"))?
-        && let Ok(Value::Object(obj)) = serde_yml::from_str::<Value>(&def_asset.content)
+        && !def_asset.content.trim().is_empty()
     {
-        for (k, v) in obj {
-            defaults.insert(k, v);
+        let parsed: Value = serde_yml::from_str(&def_asset.content)
+            .map_err(|e| format!("failed to parse role defaults '{defaults_key}': {e}"))?;
+        match parsed {
+            Value::Null => {}
+            Value::Object(obj) => {
+                for (k, v) in obj {
+                    defaults.insert(k, v);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "role defaults '{defaults_key}' must be a YAML mapping, got {other}"
+                ));
+            }
         }
     }
 

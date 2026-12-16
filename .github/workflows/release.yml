@@ -91,7 +91,6 @@ jobs:
             --arch amd64 \
             --outdir dist/release \
             --bin target/release/rtkk \
-            --configs configs \
             --compose deploy/compose
           test -f "dist/release/rtkk_${VERSION}_linux_amd64.tar.gz"
           test -f "dist/release/rtkk_${VERSION}_compose.tar.gz"

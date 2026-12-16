@@ -14,11 +14,11 @@
 | [docs/QUALITY_GATES_AND_VERIFICATION.md](./docs/QUALITY_GATES_AND_VERIFICATION.md) | G1 静态守卫、G2 编译/Rustdoc/单测、G3 `step00`～`step09` 端到端门禁标准 |
 | [docs/MULTI_AGENT_TEAM_WORKFLOW.md](./docs/MULTI_AGENT_TEAM_WORKFLOW.md) | 五大角色独占写入路径白名单、`git worktree` 隔离与 `WT_SLOT` 端口槽规范 |
 | [docs/API_CONTRACT.md](./docs/API_CONTRACT.md) | 纯 Daemon HTTP REST（`/api/v1/*`，默认 `:19912`）、令牌鉴权、加密托管、双层锁与 SQLite SSE 契约 |
-| [docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md](./docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md) | 模块词表、纯 Daemon 根级参数、6 大前端路由、公共枚举与 `RTKK_*` 环境变量全集 |
-| [docs/standards/A4-API-CONTRACT-INDEX.md](./docs/standards/A4-API-CONTRACT-INDEX.md) | Daemon 62 条路由契约索引表（由 `scripts/check_routes.py` 双向强校验） |
+| [docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md](./docs/standards/A1-CONVENTIONS-ENUMS-ROUTES.md) | 模块词表、纯 Daemon 根级参数、前端路由、公共枚举与 `RTKK_*` 环境变量全集 |
+| [docs/standards/A4-API-CONTRACT-INDEX.md](./docs/standards/A4-API-CONTRACT-INDEX.md) | Daemon 72 条路由契约索引表（由 `scripts/check_routes.py` 双向强校验） |
 | [docs/standards/A5-TEST-FIXTURES-AND-GATES.md](./docs/standards/A5-TEST-FIXTURES-AND-GATES.md) | 确定性测试夹具生成规范与 `scripts/gate/lib.sh` 断言函数手册 |
 | [docs/standards/A6-DEPENDENCY-BASELINE.md](./docs/standards/A6-DEPENDENCY-BASELINE.md) | Rust 与 Web 锁定依赖基线及许可证准入清单 |
-| [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](./docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | `C01`～`C45` 能力需求追踪矩阵（由 `scripts/check_traceability.py` 核验） |
+| [docs/standards/A7-REQUIREMENTS-TRACEABILITY.md](./docs/standards/A7-REQUIREMENTS-TRACEABILITY.md) | `C01`～`C50` 能力需求追踪矩阵（由 `scripts/check_traceability.py` 核验） |
 | [plans/README.md](./plans/README.md) | 分阶段演进实施方案仓与历史基线归档索引（与 `docs/` 严格动静分离） |
 
 ---
@@ -56,7 +56,7 @@
 
 1. **纯离线与技术栈锁定**：React `19` + TypeScript `5.7`（`strict: true`）+ Vite `6` + `@ark-ui/react` + Tailwind CSS `v4`；使用系统字体栈与本地内联 SVG 图标，零外部在线请求。
 2. **零绕过与零原生阻塞控件**：禁止 `any`、`@ts-ignore`、`@ts-expect-error`、`eslint-disable`；禁止原生 `<select>`、`alert()`、`confirm()`，交互原语统一由 `@ark-ui/react` 封装并保证完整键盘无障碍导航（`Tab` / `Arrow` / `Enter` / `Escape`）。
-3. **双色 Token 与六大工作区四态**：样式统一消费 `tokens.css` 中的 `:root` 与 `[data-theme="dark"]` 语义变量，正文与主按钮对比度 `>= 4.5:1`；所有数值、IP、端口、体积、耗时、倒计时列启用 `tabular-nums`；`/overview`、`/studio`、`/templates`、`/artifacts`、`/operations`、`/pki` 完备覆盖加载、空态、错误重试与正常四态，`<768px` 视口零横向溢出。
+3. **双色 Token 与多工作区四态**：样式统一消费 `tokens.css` 中的 `:root` 与 `[data-theme="dark"]` 语义变量，正文与主按钮对比度 `>= 4.5:1`；所有数值、IP、端口、体积、耗时、倒计时列启用 `tabular-nums`；`/clusters`、`/clusters/:id`、`/artifacts`、`/jobs`、`/jobs/:id`、`/settings` 完备覆盖加载、空态、错误重试与正常四态，`<768px` 视口零横向溢出。
 4. **极简产品微文案**：按钮、菜单与标签仅用 2–4 字简练动词/名词（如 `新建集群`、`导入配置`、`立即巡检`、`优化加固`、`部署集群`、`取消` / `缩容`）；表单占位符仅展示字面格式示例（如 `127.0.0.1:19912`）；文档坚持现态事实陈述。
 
 ---

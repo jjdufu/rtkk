@@ -1,6 +1,6 @@
 # Daemon HTTP REST 与 SSE 实时事件流接口总契约
 
-本文档定义 `rtkk` 纯 Daemon（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、嵌入式 SQLite 加密凭据托管、双层作用域锁、统一错误响应体、SQLite SSE 断点回放及 Agent 纯 `curl` 多集群自动化规范。完整 62 条路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
+本文档定义 `rtkk` 纯 Daemon（默认监听 `127.0.0.1:19912`）的传输约定、高熵令牌会话鉴权、嵌入式 SQLite 加密凭据托管、双层作用域锁、统一错误响应体、SQLite SSE 断点回放及 Agent 纯 `curl` 多集群自动化规范。完整 72 条路由清单以 [A4-API-CONTRACT-INDEX.md](./standards/A4-API-CONTRACT-INDEX.md) 为准。
 
 ---
 
@@ -9,7 +9,7 @@
 | 请求路径前缀 | 响应行为 |
 | :--- | :--- |
 | `/api/v1/*` | 结构化 JSON API、二进制流或 `text/event-stream` SSE 端点；所有响应携带 `X-Request-Id: req_<hex>` 追踪头 |
-| `POST /api/v1/artifacts/upload` | 流式大文件上传端点（请求体上限 `4 GiB`，边写入 `.upload-*.part` 边计算 SHA256 后原子 `rename`） |
+| `POST /api/v1/artifacts/upload` | 流式大文件上传端点（请求体上限 `4 GiB`，支持 `category=bin\|tar\|debs\|images` 与 `arch`/`component`/`version`/`tag` 落盘至 `downloads/v2/<arch>/...`，边写入 `.upload-*.part` 边计算 SHA256 且对 `images` 校验 tar 完整性后原子 `rename`） |
 | 其余 `/api/v1/*` | 请求体上限 `16 MiB` |
 | `/api/*`（未匹配路由） | 强制返回 HTTP `404 Not Found` 结构化 JSON 错误体，严禁回退为 HTML 页面 |
 | `/assets/*`、`/favicon.svg` | 内嵌前端编译静态产物，协商 `Accept-Encoding: gzip` 并返回强校验 `ETag: "<sha256>"` 与 `Cache-Control: public, max-age=31536000, immutable`（命中 `If-None-Match` 返回 `304 Not Modified`） |
@@ -71,8 +71,10 @@
 | 锁层级 | 互斥规则 |
 | :--- | :--- |
 | **`ClusterLock(cid)`** | 单集群变更操作（`deploy`/`harden`/`scale-add`/`scale-remove`/`cleanup`/`prep-hosts`/配置写/凭据写/删集群）互斥，冲突返 `409 CONFLICT_ACTIVE_JOB`；不同集群并发互不阻塞 |
-| **`GlobalArtifactsRwLock`** | `artifacts/download`、`artifacts/upload`、`registry/pull`、`harbor/mirror/import` 持写锁；`deploy`/`harden`/`scale-add`/`registry/push` 持读锁允许跨集群并发 |
+| **`GlobalArtifactsRwLock`** | `artifacts/download`、`artifacts/upload`、`registry/pull`、`harbor/mirror/import`、`stacks` 写操作、`settings/artifact-sources` 写操作、`assets` 覆写/导入/重置持写锁；`deploy`/`harden`/`scale-add`/`registry/push`/巡检持读锁允许跨集群并发 |
 | **`InspectRunning(cid)`** | 12 项巡检自动避让 `ClusterLock(cid)`（定时静默跳过，手动 `inspections/run` 返回 `409`） |
+
+> **单实例部署约束**：并发锁为进程内内存锁，同一 `<data_dir>` 仅允许运行单个 `rtkk` Daemon 实例。
 
 所有异步任务事件经单写微批线程落入 SQLite `job_events`：`GET /api/v1/jobs/{id}/events` 先按 `seq ASC` 回放历史再无缝衔接实时广播；`GET /api/v1/jobs/{id}/logs` 支持 `after_seq`/`limit`/`tail`/`failed_only` 毫秒级检索。
 

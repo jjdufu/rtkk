@@ -94,9 +94,26 @@ async fn build_registry_and_sync(
         .filter(|s| !s.trim().is_empty())
     {
         dir.clone_into(&mut sync.output_dir);
+    } else if let Some(dir) = host_vars
+        .get("artifact_paths")
+        .and_then(|ap| ap.get("images_dir"))
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        dir.clone_into(&mut sync.output_dir);
     } else if let Some(ref store) = task_ctx.asset_store {
+        let arch = host_vars
+            .get("download_arch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("amd64");
+        let valid_arch = crate::db::artifact_paths::validate_arch(arch)
+            .map_err(|e| TaskModuleError::Message(e.to_string()))?;
+        let rel = format!("v2/{valid_arch}/images");
         let resolved = store
-            .resolve_download_path("images")
+            .resolve_download_path(&rel)
             .map_err(|e| TaskModuleError::Message(e.to_string()))?;
         sync.output_dir = resolved.to_string_lossy().into_owned();
     }

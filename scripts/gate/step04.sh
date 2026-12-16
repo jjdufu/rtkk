@@ -169,9 +169,138 @@ test_template_preview_render_ok() {
   assert_contains "$(cat "$GATE_HTTP_BODY")" "cp-1-meta" "custom gtmpl manifest must render host variable"
 }
 
+test_cluster_version_preset_and_copy() {
+  local cid
+  cid="$(cat "$CID_FILE")"
+
+  # Render before filling 14 required versions must fail 400
+  local uncfg_code
+  uncfg_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"host":"cp-1","templates":["all"]}')"
+  assert_eq "$uncfg_code" "400" "templates/render without 14 versions must return 400"
+
+  # Read official recommended_versions from GET /api/v1/settings/artifact-sources
+  local src_code rec_versions
+  src_code="$(http_status GET "${GATE_BASE_URL}/api/v1/settings/artifact-sources" -H "$AUTH_HDR")"
+  assert_eq "$src_code" "200" "GET /api/v1/settings/artifact-sources must return 200"
+  rec_versions="$(jq -c '.recommended_versions' "$GATE_HTTP_BODY")"
+  assert_eq "$(jq -r '.recommended_versions.kube_version' "$GATE_HTTP_BODY")" "v1.37.2" "recommended preset kube_version must be v1.37.2"
+
+  # Create a cluster with one-shot fill_recommended_versions=true, customize kube_version, and copy to another cluster
+  local rec_code rec_cid
+  rec_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"name":"step04-rec-cls","fill_recommended_versions":true}')"
+  assert_eq "$rec_code" "201" "POST /api/v1/clusters with fill_recommended_versions must return 201"
+  rec_cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+
+  local mod_code
+  mod_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${rec_cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"vars":{"kube_version":"v1.37.3"}}')"
+  assert_eq "$mod_code" "200" "PATCH customized kube_version must return 200"
+
+  local copy_code copy_cid
+  copy_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg src "$rec_cid" '{name:"step04-copy-cls", copy_versions_from_cluster_id: $src}')")"
+  assert_eq "$copy_code" "201" "POST /api/v1/clusters with copy_versions_from_cluster_id must return 201"
+  copy_cid="$(json_field "$GATE_HTTP_BODY" '.id')"
+
+  local copy_cfg
+  copy_cfg="$(http_status GET "${GATE_BASE_URL}/api/v1/clusters/${copy_cid}/config" -H "$AUTH_HDR")"
+  assert_eq "$copy_cfg" "200" "GET copied cluster config must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.inventory.vars.kube_version')" "v1.37.3" "copied cluster must inherit source kube_version"
+
+  # Patch step04-cls with the 14 recommended versions so templates/render succeeds cleanly
+  local patch_ver_code
+  patch_ver_code="$(http_status PATCH "${GATE_BASE_URL}/api/v1/clusters/${cid}/config" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d "$(jq -nc --argjson v "$rec_versions" '{vars: $v}')")"
+  assert_eq "$patch_ver_code" "200" "PATCH 14 versions onto step04-cls must return 200"
+}
+
+test_asset_override_validate_and_reset() {
+  local cid
+  cid="$(cat "$CID_FILE")"
+
+  local list_code
+  list_code="$(http_status GET "${GATE_BASE_URL}/api/v1/assets" -H "$AUTH_HDR")"
+  assert_eq "$list_code" "200" "GET /api/v1/assets must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.total')" "32" "official orchestration catalog must contain 32 assets"
+
+  # Fetch kube-vip template, add safe comment marker, save override, verify live preview reflects override
+  local get_code orig_tpl mod_tpl
+  get_code="$(http_status GET "${GATE_BASE_URL}/api/v1/assets/templates/kube-vip.yaml.gtmpl" -H "$AUTH_HDR")"
+  assert_eq "$get_code" "200" "GET single asset must return 200"
+  orig_tpl="$(json_field "$GATE_HTTP_BODY" '.builtin_content')"
+  mod_tpl="# step04-override-marker-ok
+${orig_tpl}"
+
+  local put_ok
+  put_ok="$(http_status PUT "${GATE_BASE_URL}/api/v1/assets/templates/kube-vip.yaml.gtmpl" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg c "$mod_tpl" '{content: $c, note: "step04 test"}')")"
+  assert_eq "$put_ok" "200" "valid template override must return 200"
+  assert_eq "$(json_field "$GATE_HTTP_BODY" '.is_overridden')" "true" "override must set is_overridden=true"
+
+  local prev_code
+  prev_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"host":"cp-1","templates":["kube-vip.yaml"]}')"
+  assert_eq "$prev_code" "200" "preview with override must return 200"
+  assert_contains "$(cat "$GATE_HTTP_BODY")" "step04-override-marker-ok" "live template preview must reflect active override"
+
+  # Reset single override and verify baseline restored
+  local del_ok
+  del_ok="$(http_status DELETE "${GATE_BASE_URL}/api/v1/assets/templates/kube-vip.yaml.gtmpl" -H "$AUTH_HDR")"
+  assert_eq "$del_ok" "200" "DELETE asset override must return 200"
+
+  prev_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/templates/render" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"host":"cp-1","templates":["kube-vip.yaml"]}')"
+  assert_eq "$prev_code" "200" "preview after reset must return 200"
+  assert_not_contains "$(cat "$GATE_HTTP_BODY")" "step04-override-marker-ok" "preview after reset must revert to built-in baseline"
+
+  # Negative 1: malformed Role defaults (non-mapping YAML)
+  local bad_role
+  bad_role="$(http_status PUT "${GATE_BASE_URL}/api/v1/assets/roles/addon-metrics-server/defaults/main.yaml" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"content":"- invalid-sequence-not-a-map\n"}')"
+  assert_eq "$bad_role" "400" "non-mapping role defaults override must return 400"
+
+  # Negative 2: specs/images.yaml sandbox escape attempt via tpl
+  local bad_img
+  bad_img="$(http_status PUT "${GATE_BASE_URL}/api/v1/assets/specs/images.yaml" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"content":"images:\n  - name: bad\n    source: {{ tpl \"{{ fileExists \\\"/etc/passwd\\\" }}\" . }}\n    target: x/y:1\n"}')"
+  assert_eq "$bad_img" "400" "specs/images.yaml tpl sandbox escape must return 400"
+
+  # Negative 3: hosts.toml task with non-0600 mode in playbooks/deploy.yaml
+  local dep_code dep_orig dep_bad bad_mode
+  dep_code="$(http_status GET "${GATE_BASE_URL}/api/v1/assets/playbooks/deploy.yaml" -H "$AUTH_HDR")"
+  assert_eq "$dep_code" "200" "GET playbooks/deploy.yaml must return 200"
+  dep_orig="$(json_field "$GATE_HTTP_BODY" '.builtin_content')"
+  dep_bad="${dep_orig/mode: \"0600\"/mode: \"0644\"}"
+  bad_mode="$(http_status PUT "${GATE_BASE_URL}/api/v1/assets/playbooks/deploy.yaml" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg c "$dep_bad" '{content: $c}')")"
+  assert_eq "$bad_mode" "400" "deploy.yaml hosts.toml with mode 0644 must return 400"
+
+  # Negative 4: inline private key PEM in asset override
+  local bad_pem
+  bad_pem="$(http_status PUT "${GATE_BASE_URL}/api/v1/assets/templates/kube-vip.yaml.gtmpl" \
+    -H "$AUTH_HDR" -H "Content-Type: application/json" \
+    -d '{"content":"# -----BEGIN PRIVATE KEY-----\n"}')"
+  assert_eq "$bad_pem" "400" "inline private key PEM in override must return 400"
+}
+
 run_assertion "inventory-secret-masked" test_inventory_secret_masked
 run_assertion "inventory-preserve-unmodified-secret" test_inventory_preserve_unmodified_secret
 run_assertion "public-registries-hijack-hosts-toml" test_public_registries_hijack_hosts_toml
+run_assertion "cluster-version-preset-and-copy" test_cluster_version_preset_and_copy
 run_assertion "template-preview-render-ok" test_template_preview_render_ok
+run_assertion "asset-override-validate-and-reset" test_asset_override_validate_and_reset
 
 gate_pass "step04"

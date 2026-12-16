@@ -2,7 +2,15 @@
   hosts: kube_control_plane
   tasks:
     - name: Drain each target kube_node with 120s timeout
-      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf drain {{ .item }} --ignore-daemonsets --delete-emptydir-data --force --timeout=120s"
+      shell: |
+        set -eu
+        target_ip='{{ default "" (index .hostvars .item "ip") }}'
+        k8s_node='{{ .item }}'
+        if [ -n "$target_ip" ]; then
+          found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+          if [ -n "$found" ]; then k8s_node="$found"; fi
+        fi
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf drain "$k8s_node" --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
       with_items: "{{ .scale_remove_targets }}"
       run_once: true
       when: 'not (empty .scale_remove_targets)'
@@ -240,7 +248,6 @@
         if [ "$keep_docker" = "false" ]; then
           rm -f /etc/systemd/system/containerd.service /usr/local/bin/containerd* /usr/local/bin/ctr /usr/local/bin/runc 2>/dev/null || true
           rm -rf /var/lib/containerd /run/containerd /etc/containerd 2>/dev/null || true
-          rm -f /etc/modules-load.d/br_netfilter.conf /etc/modules-load.d/overlay.conf /etc/modules-load.d/nf_conntrack.conf 2>/dev/null || true
         else
           rm -rf /etc/containerd/certs.d 2>/dev/null || true
           if [ -f /lib/systemd/system/containerd.service ] || [ -f /usr/lib/systemd/system/containerd.service ]; then
@@ -267,29 +274,6 @@
         done
         rm -f /etc/systemd/system/kubelet.service 2>/dev/null || true
         rm -rf /etc/systemd/system/kubelet.service.d /etc/kubernetes /var/lib/kubelet /etc/cni /opt/cni /var/lib/cni /var/lib/cilium /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /var/log/pods /var/log/containers 2>/dev/null || true
-        rm -f /etc/sysctl.d/99-kubernetes.conf /etc/sysctl.d/99-rtkk-hardening.conf /etc/sysctl.d/*cilium* 2>/dev/null || true
-        sysctl --system >/dev/null 2>&1 || true
-
-        chrony_changed="false"
-        for f in /etc/chrony/sources.d/99-rtkk-ntp.sources /etc/chrony/conf.d/90-rtkk-ntp.conf; do
-          if [ -f "$f" ]; then
-            rm -f "$f"
-            chrony_changed="true"
-          fi
-        done
-        if [ "$chrony_changed" = "true" ]; then
-          systemctl restart chrony.service >/dev/null 2>&1 || systemctl restart chronyd.service >/dev/null 2>&1 || true
-        fi
-        timesyncd_changed="false"
-        for f in /etc/systemd/timesyncd.conf.d/99-rtkk-ntp.conf /etc/systemd/timesyncd.conf.d/90-rtkk-ntp.conf; do
-          if [ -f "$f" ]; then
-            rm -f "$f"
-            timesyncd_changed="true"
-          fi
-        done
-        if [ "$timesyncd_changed" = "true" ]; then
-          systemctl restart systemd-timesyncd.service >/dev/null 2>&1 || true
-        fi
 
         if [ -f /etc/hosts ]; then
           sed -i -e '/^# RTKK HOSTS START$/,/^# RTKK HOSTS END$/d' -e '/^# BEGIN RTKK HOSTS$/,/^# END RTKK HOSTS$/d' /etc/hosts 2>/dev/null || true
@@ -300,11 +284,27 @@
       when: 'has .inventory_hostname .scale_remove_targets'
       tags: ["scale-remove"]
 
+- name: Scale-Remove Stage 2b - Restore Pre-K8s Host Baseline on Removed Workers
+  hosts: kube_node
+  serial: 1
+  roles:
+    - role: debian13-baseline-restore
+      when: 'has .inventory_hostname .scale_remove_targets'
+      tags: ["scale-remove"]
+
 - name: Scale-Remove Stage 3 - Delete Drained Worker Node Objects from Cluster
   hosts: kube_control_plane
   tasks:
     - name: Delete drained Worker nodes via Kubernetes API
-      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf delete node {{ .item }} --ignore-not-found=true"
+      shell: |
+        set -eu
+        target_ip='{{ default "" (index .hostvars .item "ip") }}'
+        k8s_node='{{ .item }}'
+        if [ -n "$target_ip" ]; then
+          found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+          if [ -n "$found" ]; then k8s_node="$found"; fi
+        fi
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf delete node "$k8s_node" --ignore-not-found=true
       with_items: "{{ .scale_remove_targets }}"
       run_once: true
       when: 'not (empty .scale_remove_targets)'

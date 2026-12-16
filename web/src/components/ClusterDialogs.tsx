@@ -1,5 +1,5 @@
 import { FileUp } from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useActiveCluster } from "../hooks/useActiveCluster";
 import { ApiClientError } from "../lib/api/client";
 import {
@@ -32,6 +32,7 @@ export function ClusterDialogs({
   onClusterDeleted,
 }: ClusterDialogsProps = {}) {
   const {
+    clusters,
     refreshClusters,
     createModalOpen,
     setCreateModalOpen,
@@ -47,6 +48,7 @@ export function ClusterDialogs({
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newPreset, setNewPreset] = useState<ClusterPreset>("blank");
+  const [versionSource, setVersionSource] = useState<string>("recommended");
   const [creating, setCreating] = useState(false);
 
   const [importName, setImportName] = useState("");
@@ -60,6 +62,18 @@ export function ClusterDialogs({
   const [cloning, setCloning] = useState(false);
 
   const [deleting, setDeleting] = useState(false);
+
+  const versionSourceOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "recommended", label: "推荐版本预设 (v1.37.2)" },
+      { value: "blank", label: "空白（稍后填写）" },
+      ...clusters.map((c) => ({
+        value: `copy:${c.id}`,
+        label: `复制集群 · ${c.name}`,
+      })),
+    ],
+    [clusters],
+  );
 
   useEffect(() => {
     if (cloneTarget) {
@@ -77,15 +91,19 @@ export function ClusterDialogs({
     }
     setCreating(true);
     try {
+      const copyClusterId = versionSource.startsWith("copy:") ? versionSource.slice(5) : undefined;
       const created = await createCluster({
         name: trimmed,
         description: newDesc.trim() || undefined,
         preset: newPreset,
+        fill_recommended_versions: versionSource === "recommended",
+        copy_versions_from_cluster_id: copyClusterId,
       });
       setCreateModalOpen(false);
       setNewName("");
       setNewDesc("");
       setNewPreset("blank");
+      setVersionSource("recommended");
       await refreshClusters(created.id);
       pushToast("success", `已创建集群 ${created.name}`);
       onClusterCreatedOrImported?.(created.id);
@@ -237,6 +255,12 @@ export function ClusterDialogs({
             options={PRESET_OPTIONS}
             onChange={(val) => setNewPreset(val as ClusterPreset)}
           />
+          <Select
+            label="组件版本"
+            value={versionSource}
+            options={versionSourceOptions}
+            onChange={setVersionSource}
+          />
         </div>
       </Dialog>
 
@@ -281,7 +305,7 @@ export function ClusterDialogs({
               />
               <Button
                 variant="secondary"
-                size="sm"
+                size="md"
                 icon={<FileUp size={13} />}
                 onClick={() => yamlFileInputRef.current?.click()}
               >

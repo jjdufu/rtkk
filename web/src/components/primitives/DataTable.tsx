@@ -109,96 +109,92 @@ export function DataTable<T>({
   }
 
   return (
-    <div className="w-full overflow-x-auto">
-      <table className="w-full border-separate border-spacing-0 text-left text-xs">
-        <thead>
-          <tr style={{ color: "var(--text-muted)" }}>
-            {selection ? (
-              <th
-                className="w-10 h-9 px-3 text-center font-medium border-b rounded-l-lg"
-                style={{
-                  backgroundColor: "var(--table-thead-bg)",
-                  borderColor: "var(--border-subtle)",
-                }}
-              >
-                <Checkbox
-                  checked={headerCheckState}
-                  disabled={selectableVisibleKeys.length === 0}
-                  ariaLabel="全选可见行"
-                  onChange={handleToggleAllVisible}
-                />
-              </th>
-            ) : null}
-            {columns.map((col, idx) => {
-              const isFirst = !selection && idx === 0;
-              const isLast = idx === columns.length - 1;
-              return (
+    <div className="park-card w-full overflow-hidden">
+      <div className="w-full overflow-x-auto">
+        <table className="w-full border-separate border-spacing-0 text-left text-xs">
+          <thead>
+            <tr style={{ color: "var(--text-muted)" }}>
+              {selection ? (
+                <th
+                  className="w-10 h-9 px-3 text-center font-medium border-b"
+                  style={{
+                    backgroundColor: "var(--table-thead-card-bg)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  <Checkbox
+                    checked={headerCheckState}
+                    disabled={selectableVisibleKeys.length === 0}
+                    ariaLabel="全选可见行"
+                    onChange={handleToggleAllVisible}
+                  />
+                </th>
+              ) : null}
+              {columns.map((col) => (
                 <th
                   key={col.key}
                   className={`h-9 px-3 text-xs font-medium whitespace-nowrap select-none border-b ${
                     col.align === "right" ? "text-right pr-4" : "text-left"
-                  } ${isFirst ? "rounded-l-lg" : ""} ${isLast ? "rounded-r-lg" : ""} ${
-                    col.widthClass ?? ""
-                  }`}
+                  } ${col.widthClass ?? ""}`}
                   style={{
-                    backgroundColor: "var(--table-thead-bg)",
+                    backgroundColor: "var(--table-thead-card-bg)",
                     borderColor: "var(--border-subtle)",
                     color: "var(--text-muted)",
                   }}
                 >
                   {col.header}
                 </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIdx) => {
+              const rowKey = getRowKey(row);
+              const rowSelected = selection ? selection.selectedKeys.has(rowKey) : false;
+              const rowSelectable =
+                selection && selection.isRowSelectable ? selection.isRowSelectable(row) : true;
+              const isLastRow = rowIdx === rows.length - 1;
+              const cellBorderStyle = isLastRow
+                ? undefined
+                : { borderBottom: "1px solid var(--border-subtle)" };
+              return (
+                <tr
+                  key={rowKey}
+                  className="rtkk-table-row transition-colors"
+                  style={{
+                    backgroundColor: rowSelected ? "var(--xblue-soft)" : "transparent",
+                  }}
+                >
+                  {selection ? (
+                    <td
+                      className="w-10 px-3 py-2.5 text-center align-middle"
+                      style={cellBorderStyle}
+                    >
+                      <Checkbox
+                        checked={rowSelected}
+                        disabled={!rowSelectable}
+                        ariaLabel={`勾选 ${rowKey}`}
+                        onChange={(checked) => handleToggleRow(rowKey, checked)}
+                      />
+                    </td>
+                  ) : null}
+                  {columns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`px-3 py-2.5 align-middle ${
+                        col.align === "right" ? "text-right pr-4" : "text-left"
+                      } ${col.tabularNums ? "tabular-nums" : ""} ${col.widthClass ?? ""}`}
+                      style={{ color: "var(--text)", ...cellBorderStyle }}
+                    >
+                      {col.render(row)}
+                    </td>
+                  ))}
+                </tr>
               );
             })}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, rowIdx) => {
-            const rowKey = getRowKey(row);
-            const rowSelected = selection ? selection.selectedKeys.has(rowKey) : false;
-            const rowSelectable =
-              selection && selection.isRowSelectable ? selection.isRowSelectable(row) : true;
-            const isLastRow = rowIdx === rows.length - 1;
-            const cellBorderStyle = isLastRow
-              ? undefined
-              : { borderBottom: "1px solid var(--border-subtle)" };
-            return (
-              <tr
-                key={rowKey}
-                className="rtkk-table-row transition-colors"
-                style={{
-                  backgroundColor: rowSelected ? "var(--xblue-soft)" : "transparent",
-                }}
-              >
-                {selection ? (
-                  <td
-                    className="w-10 px-3 py-3 text-center align-middle"
-                    style={cellBorderStyle}
-                  >
-                    <Checkbox
-                      checked={rowSelected}
-                      disabled={!rowSelectable}
-                      ariaLabel={`勾选 ${rowKey}`}
-                      onChange={(checked) => handleToggleRow(rowKey, checked)}
-                    />
-                  </td>
-                ) : null}
-                {columns.map((col) => (
-                  <td
-                    key={col.key}
-                    className={`px-3 py-3 align-middle ${
-                      col.align === "right" ? "text-right pr-4" : "text-left"
-                    } ${col.tabularNums ? "tabular-nums" : ""} ${col.widthClass ?? ""}`}
-                    style={{ color: "var(--text)", ...cellBorderStyle }}
-                  >
-                    {col.render(row)}
-                  </td>
-                ))}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

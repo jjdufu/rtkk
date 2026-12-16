@@ -90,7 +90,7 @@ pub struct SystemOverviewResponse {
     pub recent_jobs: Vec<JobSummary>,
 }
 
-use super::artifacts::{CORE_ARCHIVE_SPECS, CORE_BINARY_SPECS, OPTIONAL_DEBS_ARCHIVE};
+use serde_json::Value;
 
 fn scan_dir_stats(dir: &Path, ext: Option<&str>) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -123,42 +123,37 @@ fn scan_dir_stats(dir: &Path, ext: Option<&str>) -> (usize, u64) {
     (count, bytes)
 }
 
-fn scan_shared_downloads(downloads_dir: &Path) -> SharedDownloadsSummary {
-    let mut summary = SharedDownloadsSummary {
-        binaries_total: CORE_BINARY_SPECS.len(),
-        archives_total: CORE_ARCHIVE_SPECS.len(),
-        ..SharedDownloadsSummary::default()
-    };
-
-    let bin_dir = downloads_dir.join("bin");
-    for (bin, _) in CORE_BINARY_SPECS {
-        if let Ok(meta) = std::fs::metadata(bin_dir.join(bin))
-            && meta.is_file()
-        {
-            summary.binaries_ready = summary.binaries_ready.saturating_add(1);
-            summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
+fn scan_shared_downloads(
+    downloads_dir: &Path,
+    ref_doc: Option<&Value>,
+    images_yaml: Option<&str>,
+) -> SharedDownloadsSummary {
+    let mut summary = SharedDownloadsSummary::default();
+    if let Some(doc) = ref_doc {
+        let mut art_summary = super::artifacts::ArtifactsSummary::default();
+        let _ = super::artifacts::scan_binaries_and_archives(
+            downloads_dir,
+            doc.get("vars"),
+            &mut art_summary,
+        );
+        if let Some(yaml) = images_yaml {
+            let _ = super::artifacts::scan_images_against_doc(
+                downloads_dir,
+                doc,
+                yaml,
+                &mut art_summary,
+            );
         }
+        summary.binaries_ready = art_summary.binaries_ready;
+        summary.binaries_total = art_summary.binaries_total;
+        summary.archives_ready = art_summary.archives_ready;
+        summary.archives_total = art_summary.archives_total;
+        summary.debs_bundle_ready = art_summary.debs_bundle_ready;
+        summary.images_ready = art_summary.images_ready;
     }
 
-    let tar_dir = downloads_dir.join("tar");
-    for (arc, _) in CORE_ARCHIVE_SPECS {
-        if let Ok(meta) = std::fs::metadata(tar_dir.join(arc))
-            && meta.is_file()
-        {
-            summary.archives_ready = summary.archives_ready.saturating_add(1);
-            summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
-        }
-    }
-    if let Ok(meta) = std::fs::metadata(tar_dir.join(OPTIONAL_DEBS_ARCHIVE))
-        && meta.is_file()
-    {
-        summary.debs_bundle_ready = true;
-        summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
-    }
-
-    let (img_count, img_bytes) = scan_dir_stats(&downloads_dir.join("images"), Some("tar"));
-    summary.images_ready = img_count;
-    summary.total_bytes = summary.total_bytes.saturating_add(img_bytes);
+    let (_, total_bytes) = scan_dir_stats(downloads_dir, None);
+    summary.total_bytes = total_bytes;
     summary
 }
 
@@ -202,20 +197,32 @@ pub async fn get_system_overview(
         }
     }
 
-    let downloads_dir = state.store().layout().downloads_dir();
-    let downloads = tokio::task::spawn_blocking(move || scan_shared_downloads(&downloads_dir))
+    let ref_doc = super::artifacts::load_reference_context(state.store(), None)
         .await
-        .unwrap_or_default();
-
-    let (recent_jobs, _) = state.jobs().list_jobs(10, None);
-    let recent_jobs = if recent_jobs.is_empty() {
+        .ok()
+        .and_then(|ctx| ctx.doc);
+    let images_yaml = if ref_doc.is_some() {
         state
-            .jobs()
-            .list_jobs_persisted(None, None, None, 10, None)
-            .await?
+            .store()
+            .get_effective_asset_by_path("specs/images.yaml")
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.content)
     } else {
-        recent_jobs
+        None
     };
+    let downloads_dir = state.store().layout().downloads_dir();
+    let downloads = tokio::task::spawn_blocking(move || {
+        scan_shared_downloads(&downloads_dir, ref_doc.as_ref(), images_yaml.as_deref())
+    })
+    .await
+    .unwrap_or_default();
+
+    let (recent_jobs, _) = state
+        .jobs()
+        .list_jobs_unified(None, None, None, 10, None)
+        .await?;
 
     let data_dir = std::fs::canonicalize(state.data_dir())
         .unwrap_or_else(|_| state.data_dir().to_path_buf())

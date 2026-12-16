@@ -20,6 +20,8 @@ export interface SelectProps {
   ariaLabel?: string;
 }
 
+const EMPTY_OPTION_SENTINEL = "__rtkk_empty__";
+
 export function Select({
   label,
   value,
@@ -30,18 +32,34 @@ export function Select({
   className = "",
   ariaLabel,
 }: SelectProps) {
+  const normalizedOptions = useMemo(
+    () =>
+      options.map((opt) => ({
+        ...opt,
+        value: opt.value === "" ? EMPTY_OPTION_SENTINEL : opt.value,
+      })),
+    [options],
+  );
+
+  const hasEmptyOption = useMemo(() => options.some((opt) => opt.value === ""), [options]);
+
   const collection = useMemo(
     () =>
       createListCollection({
-        items: [...options],
+        items: normalizedOptions,
         itemToString: (item) => item.label,
         itemToValue: (item) => item.value,
         isItemDisabled: (item) => Boolean(item.disabled),
       }),
-    [options],
+    [normalizedOptions],
   );
 
-  const selectedArray = useMemo(() => (value ? [value] : []), [value]);
+  const selectedArray = useMemo(() => {
+    if (value === "") {
+      return hasEmptyOption ? [EMPTY_OPTION_SENTINEL] : [];
+    }
+    return [value];
+  }, [value, hasEmptyOption]);
 
   return (
     <ArkSelect.Root
@@ -52,7 +70,7 @@ export function Select({
       onValueChange={(details) => {
         const next = details.value[0];
         if (next !== undefined) {
-          onChange(next);
+          onChange(next === EMPTY_OPTION_SENTINEL ? "" : next);
         }
       }}
       className={`w-full ${className}`}

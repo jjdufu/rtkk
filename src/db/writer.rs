@@ -2,11 +2,11 @@
 
 use crate::db::cipher::{ENC_ALG_AES_256_GCM, SecretCipher, sha256_hex};
 use crate::db::models::{
-    BackupCategory, BackupRecord, CertificateRecord, ClusterManifestRecord, ClusterRecord,
-    ClusterRevisionRecord, ClusterSecretMeta, ClusterStatus, CreateClusterInput,
+    AssetOverrideRecord, BackupCategory, BackupRecord, CertificateRecord, ClusterManifestRecord,
+    ClusterRecord, ClusterRevisionRecord, ClusterSecretMeta, ClusterStatus, CreateClusterInput,
     CreateInspectionInput, CreateJobInput, CreateRevisionInput, FinishJobInput, InspectionRecord,
     InspectionStatus, JobEventRecord, JobRecord, JobScope, JobStatus, RevisionSource,
-    UpdateClusterInput, UpsertCertificateInput, UpsertManifestInput,
+    UpdateClusterInput, UpsertAssetOverrideInput, UpsertCertificateInput, UpsertManifestInput,
 };
 use crate::error::RtkkError;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
@@ -36,6 +36,25 @@ pub(crate) enum WriteCmd {
         key: String,
         value_json: String,
         reply: oneshot::Sender<Result<(), RtkkError>>,
+    },
+    DeleteSystemSetting {
+        key: String,
+        reply: oneshot::Sender<Result<bool, RtkkError>>,
+    },
+    UpsertAssetOverride {
+        input: UpsertAssetOverrideInput,
+        reply: oneshot::Sender<Result<AssetOverrideRecord, RtkkError>>,
+    },
+    UpsertAssetOverridesBatch {
+        inputs: Vec<UpsertAssetOverrideInput>,
+        reply: oneshot::Sender<Result<Vec<AssetOverrideRecord>, RtkkError>>,
+    },
+    DeleteAssetOverride {
+        asset_path: String,
+        reply: oneshot::Sender<Result<bool, RtkkError>>,
+    },
+    ResetAllAssetOverrides {
+        reply: oneshot::Sender<Result<usize, RtkkError>>,
     },
     CreateCluster {
         input: CreateClusterInput,
@@ -322,6 +341,21 @@ fn handle_control_cmd(conn: &mut Connection, cipher: &SecretCipher, cmd: WriteCm
         } => {
             let _ = reply.send(exec_set_system_setting(conn, &key, &value_json));
         }
+        WriteCmd::DeleteSystemSetting { key, reply } => {
+            let _ = reply.send(exec_delete_system_setting(conn, &key));
+        }
+        WriteCmd::UpsertAssetOverride { input, reply } => {
+            let _ = reply.send(exec_upsert_asset_override(conn, &input));
+        }
+        WriteCmd::UpsertAssetOverridesBatch { inputs, reply } => {
+            let _ = reply.send(exec_upsert_asset_overrides_batch(conn, &inputs));
+        }
+        WriteCmd::DeleteAssetOverride { asset_path, reply } => {
+            let _ = reply.send(exec_delete_asset_override(conn, &asset_path));
+        }
+        WriteCmd::ResetAllAssetOverrides { reply } => {
+            let _ = reply.send(exec_reset_all_asset_overrides(conn));
+        }
         WriteCmd::CreateCluster { input, reply } => {
             let _ = reply.send(exec_create_cluster(conn, &input));
         }
@@ -446,6 +480,11 @@ fn handle_runtime_cmd(conn: &mut Connection, cipher: &SecretCipher, cmd: WriteCm
             let _ = reply.send(res);
         }
         WriteCmd::SetSystemSetting { .. }
+        | WriteCmd::DeleteSystemSetting { .. }
+        | WriteCmd::UpsertAssetOverride { .. }
+        | WriteCmd::UpsertAssetOverridesBatch { .. }
+        | WriteCmd::DeleteAssetOverride { .. }
+        | WriteCmd::ResetAllAssetOverrides { .. }
         | WriteCmd::CreateCluster { .. }
         | WriteCmd::UpdateCluster { .. }
         | WriteCmd::DeleteCluster { .. }
@@ -477,6 +516,140 @@ fn exec_set_system_setting(
         .map_err(|e| RtkkError::Storage(format!("failed to commit setting tx: {e}")))
 }
 
+fn exec_delete_system_setting(conn: &mut Connection, key: &str) -> Result<bool, RtkkError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| RtkkError::Storage(format!("failed to begin delete setting tx: {e}")))?;
+    let affected = tx
+        .execute("DELETE FROM system_settings WHERE key = ?1", params![key])
+        .map_err(|e| RtkkError::Storage(format!("failed to delete system_settings {key}: {e}")))?;
+    tx.commit()
+        .map_err(|e| RtkkError::Storage(format!("failed to commit delete setting tx: {e}")))?;
+    Ok(affected > 0)
+}
+
+fn upsert_asset_override_in_tx(
+    tx: &Transaction<'_>,
+    input: &UpsertAssetOverrideInput,
+    now: i64,
+) -> Result<AssetOverrideRecord, RtkkError> {
+    let digest = sha256_hex(input.content.as_bytes());
+    tx.execute(
+        "INSERT INTO asset_overrides \
+            (asset_path, kind, logical_name, format, content, content_sha256, \
+             base_builtin_sha256, source, note, updated_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(asset_path) DO UPDATE SET \
+            kind = excluded.kind, \
+            logical_name = excluded.logical_name, \
+            format = excluded.format, \
+            content = excluded.content, \
+            content_sha256 = excluded.content_sha256, \
+            base_builtin_sha256 = excluded.base_builtin_sha256, \
+            source = excluded.source, \
+            note = excluded.note, \
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            input.asset_path,
+            input.kind.as_str(),
+            input.logical_name,
+            input.format.as_str(),
+            input.content,
+            digest,
+            input.base_builtin_sha256,
+            input.source.as_str(),
+            input.note,
+            now,
+        ],
+    )
+    .map_err(|e| {
+        RtkkError::Storage(format!(
+            "failed to upsert asset_override {}: {e}",
+            input.asset_path
+        ))
+    })?;
+
+    Ok(AssetOverrideRecord {
+        asset_path: input.asset_path.clone(),
+        kind: input.kind,
+        logical_name: input.logical_name.clone(),
+        format: input.format,
+        content: input.content.clone(),
+        content_sha256: digest,
+        base_builtin_sha256: input.base_builtin_sha256.clone(),
+        source: input.source,
+        note: input.note.clone(),
+        updated_at_ms: now,
+    })
+}
+
+fn exec_upsert_asset_override(
+    conn: &mut Connection,
+    input: &UpsertAssetOverrideInput,
+) -> Result<AssetOverrideRecord, RtkkError> {
+    let now = now_unix_ms()?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| RtkkError::Storage(format!("failed to begin asset override tx: {e}")))?;
+    let record = upsert_asset_override_in_tx(&tx, input, now)?;
+    tx.commit()
+        .map_err(|e| RtkkError::Storage(format!("failed to commit asset override tx: {e}")))?;
+    Ok(record)
+}
+
+fn exec_upsert_asset_overrides_batch(
+    conn: &mut Connection,
+    inputs: &[UpsertAssetOverrideInput],
+) -> Result<Vec<AssetOverrideRecord>, RtkkError> {
+    let now = now_unix_ms()?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| RtkkError::Storage(format!("failed to begin batch asset override tx: {e}")))?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        out.push(upsert_asset_override_in_tx(&tx, input, now)?);
+    }
+    tx.commit().map_err(|e| {
+        RtkkError::Storage(format!("failed to commit batch asset override tx: {e}"))
+    })?;
+    Ok(out)
+}
+
+fn exec_delete_asset_override(conn: &mut Connection, asset_path: &str) -> Result<bool, RtkkError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| {
+            RtkkError::Storage(format!("failed to begin delete asset override tx: {e}"))
+        })?;
+    let affected = tx
+        .execute(
+            "DELETE FROM asset_overrides WHERE asset_path = ?1",
+            params![asset_path],
+        )
+        .map_err(|e| {
+            RtkkError::Storage(format!("failed to delete asset_override {asset_path}: {e}"))
+        })?;
+    tx.commit().map_err(|e| {
+        RtkkError::Storage(format!("failed to commit delete asset override tx: {e}"))
+    })?;
+    Ok(affected > 0)
+}
+
+fn exec_reset_all_asset_overrides(conn: &mut Connection) -> Result<usize, RtkkError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| {
+            RtkkError::Storage(format!("failed to begin reset asset overrides tx: {e}"))
+        })?;
+    let affected = tx
+        .execute("DELETE FROM asset_overrides", [])
+        .map_err(|e| RtkkError::Storage(format!("failed to reset asset_overrides: {e}")))?;
+    tx.commit().map_err(|e| {
+        RtkkError::Storage(format!("failed to commit reset asset overrides tx: {e}"))
+    })?;
+    Ok(affected)
+}
+
 fn exec_create_cluster(
     conn: &mut Connection,
     input: &CreateClusterInput,
@@ -494,7 +667,8 @@ fn exec_create_cluster(
     tx.execute(
         "INSERT INTO clusters \
             (id, name, description, status, configured, current_revision, health_score, \
-             last_inspected_ms, monitor_enabled, monitor_interval_s, created_at_ms, updated_at_ms) \
+             last_inspected_ms, monitor_enabled, monitor_interval_s, \
+             created_at_ms, updated_at_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, NULL, ?6, ?7, ?8, ?8)",
         params![
             input.id,
@@ -1408,7 +1582,8 @@ fn prune_inspections_in_tx(tx: &Transaction<'_>, cluster_id: &str) -> Result<usi
 fn load_cluster_in_tx(tx: &Transaction<'_>, cluster_id: &str) -> Result<ClusterRecord, RtkkError> {
     tx.query_row(
         "SELECT id, name, description, status, configured, current_revision, health_score, \
-                last_inspected_ms, monitor_enabled, monitor_interval_s, created_at_ms, updated_at_ms \
+                last_inspected_ms, monitor_enabled, monitor_interval_s, \
+                created_at_ms, updated_at_ms \
          FROM clusters WHERE id = ?1",
         params![cluster_id],
         |row| {

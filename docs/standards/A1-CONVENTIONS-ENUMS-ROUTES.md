@@ -47,16 +47,23 @@
 
 ## 3. Park UI 前端页面路由注册表（`web/src/modules/registry.ts`）
 
-所有导航标签严格遵守 2–4 字简练领域名词规范：
+所有导航标签严格遵守 2–5 字简练领域名词规范，侧栏按 3 组 11 项平铺，集群上下文页面联动顶栏集群切换器：
 
-| 路由 Key | URL 路径 | 侧栏导航名 | 鉴权要求 |
-| :--- | :--- | :--- | :--- |
-| `clusters` | `/clusters`（`/`、`/overview` 别名） | `集群管理` | 已登录 |
-| `artifacts` | `/artifacts`（`/harbor` 别名） | `离线制品` | 已登录 |
-| `jobs` | `/jobs` | `任务记录` | 已登录 |
-| `cluster_detail` | `/clusters/:id[/:tab]` | —（单集群工作台：`overview` / `config` / `deploy` / `certs`） | 已登录 |
-| `job_detail` | `/jobs/:id` | —（统一任务进度、阶段流程与实时 SSE 日志详情页） | 已登录 |
-| `login` | `/login` | —（独立登录页） | 公开 |
+| 分组 | 路由 Key | URL 路径 | 侧栏导航名 | 鉴权要求 |
+| :--- | :--- | :--- | :--- | :--- |
+| 集群运维 | `clusters` | `/clusters`（`/` 别名） | `集群管理` | 已登录 |
+| 集群运维 | `cluster_overview` | `/clusters/:id`（`/overview` 别名） | `概览巡检` | 已登录 |
+| 集群运维 | `cluster_nodes` | `/clusters/:id/nodes`（`/nodes` 别名） | `节点拓扑` | 已登录 |
+| 集群运维 | `cluster_config` | `/clusters/:id/config`（`/config` 别名） | `集群参数` | 已登录 |
+| 集群运维 | `cluster_deploy` | `/clusters/:id/deploy`（`/deploy` 别名） | `部署运维` | 已登录 |
+| 集群运维 | `cluster_certs` | `/clusters/:id/certs`（`/certs` 别名） | `证书与备份` | 已登录 |
+| 离线资产 | `packages` | `/packages`（`/artifacts` 别名） | `安装包缓存` | 已登录 |
+| 离线资产 | `images` | `/images`（`/harbor` 别名） | `容器镜像` | 已登录 |
+| 平台中心 | `jobs` | `/jobs` | `任务记录` | 已登录 |
+| 平台中心 | `sources` | `/sources`（`/settings`、`/stacks` 别名） | `下载源` | 已登录 |
+| 平台中心 | `assets` | `/assets`（`/settings?tab=assets` 别名） | `编排脚本` | 已登录 |
+| — | `job_detail` | `/jobs/:id` | —（统一任务进度、分组步骤流与实时 SSE 日志详情页） | 已登录 |
+| — | `login` | `/login` | —（独立登录页） | 公开 |
 
 ---
 

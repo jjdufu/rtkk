@@ -1,10 +1,32 @@
 import { Dialog as ArkDialog, Portal } from "@ark-ui/react";
-import { ArrowRight, FileUp, Plus, Search, Server, SunMoon, X } from "lucide-react";
+import {
+  Activity,
+  ArrowRight,
+  Download,
+  FileCode2,
+  FileUp,
+  History,
+  Layers,
+  Network,
+  Package,
+  Play,
+  Plus,
+  Search,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  SunMoon,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useActiveCluster } from "../../hooks/useActiveCluster";
-import { clusterStatusLabel } from "../../lib/api/enums";
+import { clusterStatusLabel, type ClusterStatus } from "../../lib/api/enums";
 import { formatThemeLabel, useTheme } from "../../lib/theme";
-import { buildClusterPath, SIDEBAR_ROUTES } from "../../modules/registry";
+import {
+  buildClusterPath,
+  resolveSidebarTargetPath,
+  SIDEBAR_ROUTES,
+} from "../../modules/registry";
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -17,12 +39,33 @@ interface PaletteAction {
   readonly group: "cluster" | "nav" | "action";
   readonly label: string;
   readonly hint: string;
+  readonly clusterStatus?: ClusterStatus;
   readonly run: () => void;
+}
+
+function statusHintColor(status?: ClusterStatus): string {
+  switch (status) {
+    case "healthy":
+      return "var(--status-ok-fg)";
+    case "degraded":
+    case "running":
+      return "var(--status-warn-fg)";
+    case "error":
+      return "var(--status-err-fg)";
+    default:
+      return "var(--text-muted)";
+  }
 }
 
 export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPaletteProps) {
   const { mode, toggleTheme } = useTheme();
-  const { clusters, setCreateModalOpen, setImportModalOpen } = useActiveCluster();
+  const {
+    clusters,
+    activeClusterId,
+    setActiveClusterId,
+    setCreateModalOpen,
+    setImportModalOpen,
+  } = useActiveCluster();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -61,22 +104,25 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
         group: "cluster",
         label: c.name,
         hint: `${clusterStatusLabel(c.status)} · r${c.current_revision}`,
+        clusterStatus: c.status,
         run: () => {
           onOpenChange(false);
+          setActiveClusterId(c.id);
           onNavigate(buildClusterPath(c.id));
         },
       });
     }
 
     for (const route of SIDEBAR_ROUTES) {
+      const targetPath = resolveSidebarTargetPath(route, activeClusterId);
       list.push({
         id: `nav:${route.key}`,
         group: "nav",
         label: route.label,
-        hint: route.path,
+        hint: targetPath,
         run: () => {
           onOpenChange(false);
-          onNavigate(route.path);
+          onNavigate(targetPath);
         },
       });
     }
@@ -123,6 +169,8 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
     );
   }, [
     clusters,
+    activeClusterId,
+    setActiveClusterId,
     query,
     mode,
     toggleTheme,
@@ -178,19 +226,39 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
               }
             >
               <span className="inline-flex items-center gap-2 min-w-0 truncate">
-                {action.group === "cluster" ? (
+                {action.group === "cluster" || action.id === "nav:clusters" ? (
                   <Server size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:cluster_overview" ? (
+                  <Activity size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:cluster_nodes" ? (
+                  <Network size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:cluster_config" ? (
+                  <SlidersHorizontal size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:cluster_deploy" ? (
+                  <Play size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:cluster_certs" ? (
+                  <ShieldCheck size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:packages" ? (
+                  <Package size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:images" ? (
+                  <Layers size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:jobs" ? (
+                  <History size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:sources" ? (
+                  <Download size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
+                ) : action.id === "nav:assets" ? (
+                  <FileCode2 size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
                 ) : action.id === "action:create" ? (
                   <Plus size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
                 ) : action.id === "action:import" ? (
                   <FileUp size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
-                ) : action.group === "action" ? (
+                ) : (
                   <SunMoon size={14} style={{ color: "var(--xblue)" }} className="shrink-0" />
-                ) : null}
+                )}
                 <span className="truncate">{action.label}</span>
                 <span
                   className="font-mono-code text-[11px] truncate"
-                  style={{ color: "var(--text-muted)" }}
+                  style={{ color: statusHintColor(action.clusterStatus) }}
                 >
                   {action.hint}
                 </span>
@@ -249,11 +317,13 @@ export function CommandPalette({ open, onOpenChange, onNavigate }: CommandPalett
               <Search size={15} style={{ color: "var(--xblue)" }} className="shrink-0" />
               <input
                 ref={inputRef}
+                id="rtkk-cmdk-input"
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                aria-label="快捷导航搜索"
                 placeholder="搜索集群、页面或操作…"
-                className="flex-1 bg-transparent text-[13px] focus:outline-none"
+                className="flex-1 bg-transparent text-[13px] focus:outline-none focus-visible:outline-none"
                 style={{ color: "var(--text)" }}
               />
               <ArkDialog.CloseTrigger

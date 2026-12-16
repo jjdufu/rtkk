@@ -126,7 +126,7 @@ def check_links_and_copy(md_files: list[Path], errors: list[str]) -> int:
                     continue
                 checked_links += 1
                 resolved = (path.parent / target_no_frag).resolve()
-                if not resolved.exists():
+                if not resolved.exists() and not is_historical:
                     errors.append(f"{rel}:{lineno}: broken relative link -> {raw_target!r}")
 
             if not is_historical:

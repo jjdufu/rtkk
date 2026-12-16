@@ -61,7 +61,7 @@
     mode: "0600"
 - name: Upload offline Cilium Helm chart archive
   copy:
-    src: "./downloads/tar/cilium-chart.tgz"
+    src: '{{ default "downloads://tar/cilium-chart.tgz" (index . "artifact_paths" "cilium_chart" "uri") }}'
     dest: "/tmp/cilium-chart.tgz"
     mode: "0644"
 - name: Render Cilium manifest from offline Helm chart

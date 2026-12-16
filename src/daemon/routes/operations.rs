@@ -6,7 +6,6 @@ use crate::daemon::jobs::{JobConcurrencyClass, JobLockPlan, JobStatus, SpawnScop
 use crate::daemon::routes::artifacts::SpawnedJobResponse;
 use crate::daemon::routes::clusters::ensure_cluster_exists;
 use crate::daemon::state::{ApiError, DaemonState};
-use crate::db::AssetStore as _;
 use crate::db::models::{InspectionTrigger, JobScope};
 use crate::inventory::{load_inventory_from_cluster_store, validate_scale_remove_targets};
 use crate::playbook::{
@@ -77,8 +76,12 @@ pub struct PlaybookCatalogItem {
     pub scope: String,
     /// Short factual summary.
     pub description: String,
-    /// `SHA-256` digest of the reconciled built-in asset.
+    /// `SHA-256` digest of the reconciled official built-in asset.
     pub sha256: String,
+    /// `SHA-256` digest of the active effective asset (override if present, else built-in).
+    pub effective_sha256: String,
+    /// Whether an active user override exists for this playbook.
+    pub is_overridden: bool,
 }
 
 /// Response returned by `GET /api/v1/playbooks`.
@@ -209,18 +212,23 @@ pub async fn list_playbooks(
 ) -> Result<Json<ListPlaybooksResponse>, ApiError> {
     let mut items = Vec::with_capacity(OFFICIAL_PLAYBOOKS.len());
     for &(name, asset_path, scope, description) in OFFICIAL_PLAYBOOKS {
-        let sha256 = state
+        let detail = state
             .store()
-            .get_builtin_asset(asset_path)
+            .get_effective_asset_detail(asset_path)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_or_default(|a| a.content_sha256);
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let (sha256, effective_sha256, is_overridden) = detail.map_or_else(
+            || (String::new(), String::new(), false),
+            |d| (d.builtin_sha256, d.effective_sha256, d.is_overridden),
+        );
         items.push(PlaybookCatalogItem {
             name: name.to_owned(),
             asset_path: asset_path.to_owned(),
             scope: scope.to_owned(),
             description: description.to_owned(),
             sha256,
+            effective_sha256,
+            is_overridden,
         });
     }
     Ok(Json(ListPlaybooksResponse { items }))
@@ -239,7 +247,12 @@ pub async fn get_playbook_outline(
 ) -> Result<Json<PlaybookOutline>, ApiError> {
     let _asset_path = resolve_official_asset_path(&name)?;
     let logical = name.trim().to_owned();
-    let outline = extract_playbook_outline_from_store(state.store().as_ref(), &logical)
+    let snapshot = state
+        .store()
+        .snapshot_effective_assets()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let outline = extract_playbook_outline_from_store(&snapshot, &logical)
         .await
         .map_err(ApiError::invalid_argument)?;
     Ok(Json(outline))
@@ -531,7 +544,10 @@ fn resolve_playbook_lock_plan(
     }
 }
 
-async fn execute_cluster_playbook_job(spec: ClusterPlaybookJobSpec) -> Result<(), String> {
+async fn execute_cluster_playbook_job(
+    spec: ClusterPlaybookJobSpec,
+    snapshot: Arc<crate::db::SnapshotAssetStore>,
+) -> Result<(), String> {
     let mut loaded = load_inventory_from_cluster_store(&spec.store, &spec.cid, &spec.overrides)
         .await
         .map_err(|e| e.to_string())?;
@@ -547,7 +563,7 @@ async fn execute_cluster_playbook_job(spec: ClusterPlaybookJobSpec) -> Result<()
 
     let store_for_finalize = Arc::clone(&spec.store);
     let cid_for_finalize = spec.cid.clone();
-    let asset_store: Arc<dyn crate::db::AssetStore> = spec.store;
+    let asset_store: Arc<dyn crate::db::AssetStore> = snapshot;
     let (compiled_pb, tmpl_reg) =
         compile_playbook_from_store(asset_store.as_ref(), spec.asset_path).await?;
     let mut engine = ExecutionEngine::new(loaded.flat, loaded.target_configs, spec.forks_val, None);
@@ -589,6 +605,60 @@ fn build_run_params_json(
     params
 }
 
+async fn prepare_cluster_playbook_snapshot(
+    store: &Arc<crate::db::SqliteStore>,
+    cid: &str,
+) -> Result<(Arc<crate::db::SnapshotAssetStore>, Option<Value>), ApiError> {
+    let snapshot = Arc::new(
+        store
+            .snapshot_effective_assets()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+    );
+    let eff = crate::inventory::load_effective_cluster_vars(store, cid)
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    let audit = serde_json::json!({
+        "audit": {
+            "cluster_revision": eff.revision.revision,
+            "artifact_sources_updated_at_ms": eff.artifact_sources_updated_at_ms,
+            "asset_overrides": snapshot.active_overrides(),
+        }
+    });
+    Ok((snapshot, Some(audit)))
+}
+
+async fn precheck_playbook_inputs(
+    store: &crate::db::SqliteStore,
+    cid: &str,
+    pb_name: &str,
+    clean_tags: &[String],
+    target_hosts: &[String],
+    extra_vars: &HashMap<String, Value>,
+) -> Result<(Option<Vec<String>>, ValidatedPlaybookVars), ApiError> {
+    let precheck_loaded = load_inventory_from_cluster_store(store, cid, &[])
+        .await
+        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    if matches!(pb_name, "deploy" | "scale-add" | "harden" | "renew-certs") {
+        crate::inventory::validate_required_versions_in_flat(&precheck_loaded.flat)
+            .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+    }
+    let validated_remove_targets = if pb_name == "scale-remove" {
+        Some(
+            validate_scale_remove_targets(&precheck_loaded.flat, target_hosts)
+                .map_err(|e| ApiError::invalid_argument(e.to_string()))?,
+        )
+    } else {
+        if pb_name == "scale-add" {
+            validate_scale_add_targets(&precheck_loaded.flat, target_hosts)?;
+        }
+        None
+    };
+    let validated =
+        validate_playbook_extra_vars(pb_name, clean_tags, extra_vars, &precheck_loaded.flat)?;
+    Ok((validated_remove_targets, validated))
+}
+
 /// Starts an async built-in cluster playbook execution job (`POST /api/v1/clusters/{cid}/operations/run`).
 ///
 /// # Errors
@@ -627,34 +697,21 @@ pub async fn post_run_playbook(
         .filter(|t| !t.is_empty())
         .collect();
     let target_hosts = extract_target_hosts(&req);
-
-    let precheck_loaded = load_inventory_from_cluster_store(state.store(), &cid, &[])
-        .await
-        .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
-    let validated_remove_targets = if pb_name == "scale-remove" {
-        Some(
-            validate_scale_remove_targets(&precheck_loaded.flat, &target_hosts)
-                .map_err(|e| ApiError::invalid_argument(e.to_string()))?,
-        )
-    } else {
-        if pb_name == "scale-add" {
-            validate_scale_add_targets(&precheck_loaded.flat, &target_hosts)?;
-        }
-        None
-    };
+    let (validated_remove_targets, validated) = precheck_playbook_inputs(
+        state.store(),
+        &cid,
+        &pb_name,
+        &clean_tags,
+        &target_hosts,
+        &req.extra_vars,
+    )
+    .await?;
 
     let is_readonly_check = pb_name == "deploy"
         && clean_tags.len() == 1
         && clean_tags.first().map(String::as_str) == Some("check");
     let (concurrency_class, lock_plan) =
         resolve_playbook_lock_plan(&cid, &pb_name, is_readonly_check);
-
-    let validated = validate_playbook_extra_vars(
-        &pb_name,
-        &clean_tags,
-        &req.extra_vars,
-        &precheck_loaded.flat,
-    )?;
     let forks_val = req.forks.unwrap_or(20).max(1);
     let title = if clean_tags.is_empty() {
         format!("Run {pb_name}.yaml")
@@ -679,9 +736,11 @@ pub async fn post_run_playbook(
         finalize_cleanup_wipe_backups: validated.finalize_cleanup_wipe_backups,
     };
 
+    let store_for_prepare = Arc::clone(state.store());
+    let cid_for_prepare = cid.clone();
     let summary = state
         .jobs()
-        .spawn_scoped_job(
+        .spawn_scoped_job_prepared(
             SpawnScopedJobSpec {
                 scope: JobScope::Cluster,
                 cluster_id: Some(cid.clone()),
@@ -691,7 +750,10 @@ pub async fn post_run_playbook(
                 lock_plan,
                 params_json,
             },
-            move |_cancel| execute_cluster_playbook_job(job_spec),
+            move || async move {
+                prepare_cluster_playbook_snapshot(&store_for_prepare, &cid_for_prepare).await
+            },
+            move |_cancel, snapshot| execute_cluster_playbook_job(job_spec, snapshot),
         )
         .await?;
 

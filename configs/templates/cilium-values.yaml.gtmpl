@@ -21,7 +21,7 @@ ipam:
   mode: "cluster-pool"
   operator:
     clusterPoolIPv4PodCIDRList:
-      - "{{ .pod_subnet }}"
+      - "{{ default "10.233.0.0/18" .pod_subnet }}"
     clusterPoolIPv4MaskSize: {{ int (default "24" .cluster_pool_mask_size) }}
 
 {{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") }}
@@ -33,7 +33,7 @@ ipam:
 {{- $mode := default "tunnel" .cilium_routing_mode }}
 routingMode: "{{ $mode }}"
 {{- if eq $mode "native" }}
-ipv4NativeRoutingCIDR: "{{ if .cilium_ipv4_native_routing_cidr }}{{ .cilium_ipv4_native_routing_cidr }}{{ else }}{{ .pod_subnet }}{{ end }}"
+ipv4NativeRoutingCIDR: "{{ if .cilium_ipv4_native_routing_cidr }}{{ .cilium_ipv4_native_routing_cidr }}{{ else }}{{ default "10.233.0.0/18" .pod_subnet }}{{ end }}"
 autoDirectNodeRoutes: {{ ne (printf "%v" (default false .cilium_auto_direct_node_routes)) "false" }}
 {{- else }}
 tunnelProtocol: "{{ default "vxlan" .cilium_tunnel_protocol }}"

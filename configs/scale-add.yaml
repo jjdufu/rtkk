@@ -70,6 +70,8 @@
   roles:
     - role: debian13-preflight
       tags: ["scale-add", "preflight"]
+    - role: debian13-baseline
+      tags: ["scale-add"]
   tasks:
     - name: Check whether Worker node is already joined
       shell: "if [ -f /etc/kubernetes/kubelet.conf ]; then printf 'joined'; else printf 'fresh'; fi"
@@ -78,7 +80,7 @@
       tags: ["scale-add"]
     - name: Upload containerd archive to fresh Worker
       copy:
-        src: "downloads://tar/containerd.tar.gz"
+        src: '{{ default "downloads://tar/containerd.tar.gz" (index . "artifact_paths" "containerd" "uri") }}'
         dest: "/tmp/containerd.tar.gz"
         mode: "0644"
       when: 'eq .worker_join_state.stdout "fresh"'
@@ -108,14 +110,14 @@
       tags: ["scale-add"]
     - name: Upload runc binary to fresh Worker
       copy:
-        src: "downloads://bin/runc"
+        src: '{{ default "downloads://bin/runc" (index . "artifact_paths" "runc" "uri") }}'
         dest: "/usr/local/bin/runc"
         mode: "0755"
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
     - name: Upload Kubernetes Worker binaries
       copy:
-        src: "downloads://bin/{{ .item }}"
+        src: '{{ default (printf "downloads://bin/%s" .item) (index . "artifact_paths" .item "uri") }}'
         dest: "/usr/bin/{{ .item }}"
         mode: "0755"
       with_items: ["kubeadm", "kubelet", "kubectl"]
@@ -123,7 +125,7 @@
       tags: ["scale-add"]
     - name: Upload CNI plugins archive to fresh Worker
       copy:
-        src: "downloads://tar/cni-plugins.tgz"
+        src: '{{ default "downloads://tar/cni-plugins.tgz" (index . "artifact_paths" "cni_plugins" "uri") }}'
         dest: "/tmp/cni-plugins.tgz"
         mode: "0644"
       when: 'eq .worker_join_state.stdout "fresh"'
@@ -458,7 +460,15 @@
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
     - name: Wait for newly joined Worker node to report Ready
-      shell: 'test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node {{ .inventory_hostname }} -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}")" = "True"'
+      shell: |
+        set -eu
+        target_ip='{{ default "" .ip }}'
+        k8s_node='{{ .inventory_hostname }}'
+        if [ -n "$target_ip" ]; then
+          found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+          if [ -n "$found" ]; then k8s_node="$found"; fi
+        fi
+        test "$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get node "$k8s_node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
       delegate_to: "{{ .first_control_plane }}"
       retries: 30
       delay: 3

@@ -33,6 +33,8 @@ export interface CreateClusterPayload {
   description?: string;
   preset?: ClusterPreset;
   raw_yaml?: string;
+  fill_recommended_versions?: boolean;
+  copy_versions_from_cluster_id?: string;
 }
 
 export interface PatchClusterPayload {

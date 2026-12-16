@@ -21,6 +21,7 @@ pub use harbor_api::{
 };
 pub use image_list::{ImageSpec, ImageSyncConfig, SourceAuth};
 pub(crate) use image_list::{extract_vars_and_sync, registry_from_doc};
+pub use legacy_write::validate_uploaded_image_tar;
 pub use mirror::{
     DEFAULT_FALLBACK_MIRROR_PROJECT, HarborMirrorSyncOutcome, PublicRegistryMirror,
     TransparentMirrorTarget, collect_mirror_project_names, default_public_registry_mirrors,
@@ -283,53 +284,95 @@ pub async fn execute_push_images_with_retag(
     Ok(())
 }
 
+/// Storage tier indicating where a local container image `.tar` was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageTarTier {
+    /// Archive does not exist (or failed version verification on legacy fallback).
+    Missing,
+    /// Archive found in versioned `v2/<arch>/images/<name>/<tag_dir>/<name>.tar`.
+    Versioned,
+    /// Archive found via version-verified legacy flat `images/<name>.tar` fallback.
+    Legacy,
+}
+
 /// Local on-disk inspection result for an expected image `.tar` archive.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LocalImageTarStatus {
-    /// Full path to `<output_dir>/<name>.tar`.
+    /// Full path to the resolved `.tar` archive.
     pub path: std::path::PathBuf,
-    /// Whether the `.tar` file exists on disk.
-    pub exists: bool,
+    /// Storage tier (`Missing`, `Versioned`, or `Legacy`).
+    pub tier: ImageTarTier,
     /// File size in bytes (`0` when absent).
     pub size_bytes: u64,
     /// Whether `manifest.json` contains `spec.target`.
     pub repo_tags_matched: bool,
     /// Whether `rtkk-media.json` matches `spec.source`.
     pub has_media_manifest: bool,
+    /// Whether the archive satisfies cross-cluster shared cache readiness for `spec`.
+    pub cache_ready: bool,
 }
 
-/// Inspects `<output_dir>/<spec.name>.tar` against `spec.target` and `spec.source`.
+impl LocalImageTarStatus {
+    /// Returns `true` if a readable archive exists on disk.
+    #[must_use]
+    pub const fn exists(&self) -> bool {
+        !matches!(self.tier, ImageTarTier::Missing)
+    }
+
+    /// Returns `true` if the archive was resolved from the legacy flat directory.
+    #[must_use]
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self.tier, ImageTarTier::Legacy)
+    }
+}
+
+/// Inspects versioned `<output_dir>/<name>/<tag_dir>/<name>.tar` with version-verified
+/// fallback to legacy flat `downloads/images/<name>.tar`.
 #[must_use]
 pub fn inspect_local_image_tar(output_dir: &str, spec: &ImageSpec) -> LocalImageTarStatus {
-    let path = legacy_write::image_tar_path(output_dir, &spec.name);
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let v2_path = legacy_write::image_tar_path(output_dir, spec);
+    if let Ok(meta) = std::fs::metadata(&v2_path)
+        && meta.is_file()
+    {
+        let insp = legacy_write::inspect_tar_for_spec(&v2_path, spec)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         return LocalImageTarStatus {
-            path,
-            exists: false,
-            size_bytes: 0,
-            repo_tags_matched: false,
-            has_media_manifest: false,
-        };
-    };
-    if !meta.is_file() {
-        return LocalImageTarStatus {
-            path,
-            exists: false,
-            size_bytes: 0,
-            repo_tags_matched: false,
-            has_media_manifest: false,
+            path: v2_path,
+            tier: ImageTarTier::Versioned,
+            size_bytes: meta.len(),
+            repo_tags_matched: insp.repo_tags_matched,
+            has_media_manifest: insp.has_media_manifest,
+            cache_ready: insp.cache_ready,
         };
     }
-    let repo_tags_matched =
-        legacy_write::existing_tar_matches(&path, &spec.target, None).unwrap_or(false);
-    let has_media_manifest =
-        legacy_write::has_valid_media_source(&path, &spec.source).unwrap_or(false);
+
+    let legacy_path = legacy_write::legacy_flat_image_tar_path(output_dir, &spec.name);
+    if legacy_path != v2_path
+        && let Ok(meta) = std::fs::metadata(&legacy_path)
+        && meta.is_file()
+        && let Ok(Some(insp)) = legacy_write::inspect_tar_for_spec(&legacy_path, spec)
+        && insp.cache_ready
+    {
+        return LocalImageTarStatus {
+            path: legacy_path,
+            tier: ImageTarTier::Legacy,
+            size_bytes: meta.len(),
+            repo_tags_matched: insp.repo_tags_matched,
+            has_media_manifest: insp.has_media_manifest,
+            cache_ready: true,
+        };
+    }
+
     LocalImageTarStatus {
-        path,
-        exists: true,
-        size_bytes: meta.len(),
-        repo_tags_matched,
-        has_media_manifest,
+        path: v2_path,
+        tier: ImageTarTier::Missing,
+        size_bytes: 0,
+        repo_tags_matched: false,
+        has_media_manifest: false,
+        cache_ready: false,
     }
 }
 
@@ -738,7 +781,21 @@ async fn push_specs_from_output_dir(
     force_retag: bool,
 ) -> Result<(), String> {
     for spec in specs {
-        let tar_path = legacy_write::image_tar_path(output_dir, &spec.name);
+        let v2_path = legacy_write::image_tar_path(output_dir, spec);
+        let tar_path = if v2_path.is_file() {
+            v2_path
+        } else {
+            let legacy = legacy_write::legacy_flat_image_tar_path(output_dir, &spec.name);
+            if legacy != v2_path
+                && legacy.is_file()
+                && let Ok(Some(insp)) = legacy_write::inspect_tar_for_spec(&legacy, spec)
+                && (insp.cache_ready || force_retag)
+            {
+                legacy
+            } else {
+                v2_path
+            }
+        };
         let tar_str = tar_path.to_string_lossy();
         let images_to_push =
             tar::extract_spec_image_to_push(tar_str.as_ref(), spec, &registry.url, force_retag)?;
@@ -758,7 +815,7 @@ async fn push_specs_from_output_dir(
             item: spec.name.clone(),
             bytes_done: tar_size,
             bytes_total: Some(tar_size),
-            phase: "push_blob".to_string(),
+            phase: "push_image".to_string(),
         });
     }
     Ok(())
@@ -1255,11 +1312,11 @@ async fn pull_all_images(
     )?;
     let mut tar_paths = Vec::with_capacity(specs.len());
     for spec in specs {
-        let out = legacy_write::image_tar_path(&sync.output_dir, &spec.name);
+        let out = legacy_write::image_tar_path(&sync.output_dir, spec);
         let out_str = out.to_string_lossy().into_owned();
         if !force {
-            match legacy_write::existing_tar_matches(&out, &spec.target, Some(&spec.source)) {
-                Ok(true) => {
+            match legacy_write::inspect_tar_for_spec(&out, spec) {
+                Ok(Some(insp)) if insp.cache_ready => {
                     crate::log_println!(
                         "Skip existing tar for {} -> {out_str} (use --force to rewrite)",
                         spec.name
@@ -1270,13 +1327,13 @@ async fn pull_all_images(
                             item: spec.name.clone(),
                             bytes_done: existing_len,
                             bytes_total: Some(existing_len),
-                            phase: "pull_blob".to_string(),
+                            phase: "pull_image".to_string(),
                         },
                     );
                     tar_paths.push(out_str);
                     continue;
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(e) => {
                     crate::log_println!(
                         "Existing tar check for {} failed ({e}); will re-pull",
@@ -1298,7 +1355,7 @@ async fn pull_all_images(
             item: spec.name.clone(),
             bytes_done: written_len,
             bytes_total: Some(written_len),
-            phase: "pull_blob".to_string(),
+            phase: "pull_image".to_string(),
         });
         crate::log_println!("Wrote {out_str}");
         tar_paths.push(out_str);

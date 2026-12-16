@@ -61,9 +61,9 @@ fn collect_shell_commands(tasks: &[Task], out: &mut Vec<String>) {
 
 #[tokio::test]
 async fn harden_and_scale_playbooks_compile_and_enforce_safety_invariants() -> Result<(), String> {
-    if BUILTIN_ASSETS.len() != 29 {
+    if BUILTIN_ASSETS.len() != 32 {
         return Err(format!(
-            "expected 29 built-in assets, got {}",
+            "expected 32 built-in assets, got {}",
             BUILTIN_ASSETS.len()
         ));
     }
@@ -428,10 +428,19 @@ async fn cross_playbook_idempotency_and_consistency_invariants() -> Result<(), S
     }
 
     let harden_raw = include_str!("../configs/harden.yaml");
+    let mut harden_cmds = Vec::new();
+    for p in &harden_pb.0 {
+        if let Some(ref tasks) = p.tasks {
+            collect_shell_commands(tasks, &mut harden_cmds);
+        }
+    }
+    let harden_has_require_time_sync = harden_cmds
+        .iter()
+        .any(|cmd| cmd.contains("require_time_sync"));
     if harden_raw.contains("sysctl_net_core_somaxconn")
         || harden_raw.contains("\"openebs\")")
         || harden_raw.contains("ntp.aliyun.com")
-        || !harden_raw.contains("require_time_sync")
+        || !harden_has_require_time_sync
         || !harden_raw.contains("detected_vip_interface")
     {
         return Err(

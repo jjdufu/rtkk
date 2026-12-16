@@ -580,7 +580,7 @@ async fn pull_images_creates_legacy_tar_skips_when_unchanged_and_repulls_on_tag_
     };
     execute_pull_images(&opts).await?;
 
-    let tar_file = out_dir.join("pause.tar");
+    let tar_file = out_dir.join("pause/3.10.1/pause.tar");
     let (manifest_json, media_json) = inspect_tar_json_members(&tar_file)?;
     verify_pulled_tar_metadata(&manifest_json, &media_json, port, "3.10.1")?;
 
@@ -602,13 +602,18 @@ async fn pull_images_creates_legacy_tar_skips_when_unchanged_and_repulls_on_tag_
     let hits_after_tag_change = state.lock().await.pull_manifest_hits;
     ensure(
         hits_after_tag_change == 2,
-        "changing source tag must invalidate cached tar and re-pull",
+        "changing source tag must write a distinct versioned tar and pull",
     )?;
-    let (_, updated_media) = inspect_tar_json_members(&tar_file)?;
+    let tar_file_v2 = out_dir.join("pause/3.10.2/pause.tar");
+    let (_, updated_media) = inspect_tar_json_members(&tar_file_v2)?;
     ensure(
         updated_media.get("source_ref").and_then(Value::as_str)
             == Some(&format!("127.0.0.1:{port}/upstream/pause:3.10.2")),
         "re-pulled tar must update rtkk-media.json source_ref",
+    )?;
+    ensure(
+        tar_file.is_file(),
+        "versioned cache must preserve prior 3.10.1 archive alongside 3.10.2",
     )?;
     Ok(())
 }
@@ -759,7 +764,7 @@ async fn push_single_and_batch_handle_bearer_comma_scope_and_harbor_project_crea
     .await?;
 
     execute_push_images(
-        &out_priv.join("pause.tar").to_string_lossy(),
+        &out_priv.join("pause/3.10.1/pause.tar").to_string_lossy(),
         &inv_priv.to_string_lossy(),
     )
     .await?;
@@ -913,7 +918,7 @@ async fn cross_registry_offline_tar_batch_and_single_retag_push_succeed() -> Res
         },
     );
     ensure(
-        status_on_b.exists && !status_on_b.repo_tags_matched && status_on_b.has_media_manifest,
+        status_on_b.exists() && !status_on_b.repo_tags_matched && status_on_b.has_media_manifest,
         &format!(
             "cross-registry tar must report exists=true, repo_tags_matched=false, has_media_manifest=true; got {status_on_b:?}"
         ),
@@ -932,7 +937,9 @@ async fn cross_registry_offline_tar_batch_and_single_retag_push_succeed() -> Res
     let inv_env_c = dir.path.join("inv_env_c.yaml");
     write_registry_inventory(&inv_env_c, port, "harbor-c", true, &out_offline)?;
     execute_push_images_with_retag(
-        &out_offline.join("kube-apiserver.tar").to_string_lossy(),
+        &out_offline
+            .join("kube-apiserver/v1.37.2/kube-apiserver.tar")
+            .to_string_lossy(),
         &inv_env_c.to_string_lossy(),
         true,
     )
@@ -1101,4 +1108,78 @@ fn transparent_mirror_resolution_and_harbor_repo_encoding() -> Result<(), String
         extracted == vec!["nginx:1.27".to_string(), "bitnami/redis:7.4".to_string()],
         &format!("unexpected extracted image refs: {extracted:?}"),
     )
+}
+
+#[tokio::test]
+async fn shared_v2_image_cache_ready_and_legacy_fallback_version_guard() -> Result<(), String> {
+    use rtkk::registry::{ImageSpec, inspect_local_image_tar};
+
+    let state = Arc::new(Mutex::new(MockRegistryState::default()));
+    {
+        let mut st = state.lock().await;
+        seed_upstream_image(&mut st, "upstream/pause:3.10.2", true, false);
+    }
+    let port = spawn_mock_registry(Arc::clone(&state)).await?;
+    let dir = TestDir::new("v2-shared-cache")?;
+    let downloads_root = dir.path.join("downloads");
+    let v2_img_dir = downloads_root.join("v2/amd64/images");
+    let legacy_img_dir = downloads_root.join("images");
+    std::fs::create_dir_all(&v2_img_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&legacy_img_dir).map_err(|e| e.to_string())?;
+
+    let inv_path = dir.path.join("inv.yaml");
+    write_registry_inventory(&inv_path, port, "cluster-a", true, &v2_img_dir)?;
+    let images_yaml = dir.path.join("images.yaml");
+    std::fs::write(
+        &images_yaml,
+        format!(
+            "images:\n  - name: pause\n    source: \"127.0.0.1:{port}/upstream/pause:3.10.2\"\n    target: \"{{{{ .registry.url }}}}/pause:3.10.2\"\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    execute_pull_images(&PullImagesOptions {
+        inventory_path: inv_path.to_string_lossy().into_owned(),
+        images_file: images_yaml.to_string_lossy().into_owned(),
+        output_dir: None,
+        platform: None,
+        force: true,
+        insecure: Some(true),
+    })
+    .await?;
+
+    let v2_tar = v2_img_dir.join("pause/3.10.2/pause.tar");
+    ensure(v2_tar.is_file(), "expected v2 versioned tar file")?;
+
+    let spec_b = ImageSpec {
+        name: "pause".to_owned(),
+        source: format!("127.0.0.1:{port}/upstream/pause:3.10.2"),
+        target: "harbor-b.internal/k8s/pause:3.10.2".to_owned(),
+    };
+    let st_b = inspect_local_image_tar(&v2_img_dir.to_string_lossy(), &spec_b);
+    ensure(
+        st_b.exists() && st_b.cache_ready && !st_b.repo_tags_matched && !st_b.is_legacy(),
+        &format!("unexpected cross-cluster v2 status: {st_b:?}"),
+    )?;
+
+    let legacy_tar = legacy_img_dir.join("pause.tar");
+    std::fs::rename(&v2_tar, &legacy_tar).map_err(|e| e.to_string())?;
+    let st_legacy_match = inspect_local_image_tar(&v2_img_dir.to_string_lossy(), &spec_b);
+    ensure(
+        st_legacy_match.exists() && st_legacy_match.cache_ready && st_legacy_match.is_legacy(),
+        &format!("expected matching legacy fallback, got {st_legacy_match:?}"),
+    )?;
+
+    let spec_mismatch = ImageSpec {
+        name: "pause".to_owned(),
+        source: format!("127.0.0.1:{port}/upstream/pause:3.99.0"),
+        target: "harbor-b.internal/k8s/pause:3.99.0".to_owned(),
+    };
+    let st_legacy_mismatch = inspect_local_image_tar(&v2_img_dir.to_string_lossy(), &spec_mismatch);
+    ensure(
+        !st_legacy_mismatch.exists() && !st_legacy_mismatch.cache_ready,
+        &format!("mismatched legacy tar must not be reused: {st_legacy_mismatch:?}"),
+    )?;
+
+    Ok(())
 }

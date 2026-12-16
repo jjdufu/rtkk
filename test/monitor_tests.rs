@@ -143,10 +143,10 @@ fn mock_host_snapshot_output(scenario: MockScenario, host: &str) -> ProbeCommand
     let vip = if host == "cp-1" { "VIP=held" } else { "VIP=no" };
     let stdout = match scenario {
         MockScenario::Drifted => format!(
-            "NTP_SYNC=no\nNTP_OFF=900ms\nSYSCTL=20,0,128,128,65536,\nKUBELET=missing\nKUBE_SVC=present\n{vip}\nVIP_LEASE=15\n"
+            "NTP_SYNC=no\nNTP_OFF=900ms\nSYSCTL=20,0,128,128,65536,65530,0\nRPF_STRICT=ens18\nIPV6_DISABLED=0,0,0\nSYSCTL_CONFLICT=99-tuning.conf,sysctl.conf\nBG_CONFLICT=clamav-freshclam.service\nSD_NOFILE=1024\nDNS_NS=10.0.0.99,\nDNS_REACH=fail:10.0.0.99\nKUBELET=missing\nKUBE_SVC=present\n{vip}\nVIP_LEASE=15\n"
         ),
         MockScenario::Healthy | MockScenario::BlackholeHost => format!(
-            "NTP_SYNC=yes\nNTP_OFF=5ms\nSYSCTL=0,268435456,32768,16384,524288,\nKUBELET=present\nKUBE_SVC=clean\n{vip}\nVIP_LEASE=15\n"
+            "NTP_SYNC=yes\nNTP_OFF=5ms\nSYSCTL=0,268435456,32768,32768,524288,262144,1\nRPF_STRICT=\nIPV6_DISABLED=1,1,1\nSYSCTL_CONFLICT=\nBG_CONFLICT=\nSD_NOFILE=655350\nDNS_NS=10.0.0.1,\nDNS_REACH=ok\nKUBELET=present\nKUBE_SVC=clean\n{vip}\nVIP_LEASE=15\n"
         ),
     };
     ProbeCommandOutput {
@@ -184,6 +184,7 @@ async fn setup_monitored_cluster(
             vars_json: json!({
                 "ansible_user": "debian",
                 "control_plane_endpoint": "10.0.0.10:6443",
+                "dns_servers": ["10.0.0.1"],
                 "cilium_kube_proxy_replacement": true,
                 "addons": {"metrics_server": true},
                 "registry": {"url": ""}
@@ -226,8 +227,8 @@ async fn twelve_probes_score_drift_and_deduplicate_harden_tags() -> Result<(), S
         .findings_json
         .as_array()
         .ok_or("findings_json must be array")?;
-    if findings_arr.len() != 12 {
-        return Err(format!("expected 12 findings, got {}", findings_arr.len()));
+    if findings_arr.len() != 13 {
+        return Err(format!("expected 13 findings, got {}", findings_arr.len()));
     }
     // Only ARTIFACTS_AND_REGISTRY warns because downloads/ is empty in test sandbox
     if report_ok.score < 90 || report_ok.status != InspectionStatus::Warn {
@@ -256,7 +257,9 @@ async fn twelve_probes_score_drift_and_deduplicate_harden_tags() -> Result<(), S
     }
     let summary: InspectionSummary = serde_json::from_value(report_drift.summary_json)
         .map_err(|e| format!("parse summary: {e}"))?;
-    for expected_tag in ["baseline", "cni", "etcd", "kubelet", "ntp", "openebs"] {
+    for expected_tag in [
+        "baseline", "cni", "dns", "etcd", "kubelet", "ntp", "openebs",
+    ] {
         if !summary
             .recommended_harden_tags
             .iter()
@@ -348,6 +351,173 @@ async fn blackhole_node_converges_within_10s_probe_timeout() -> Result<(), Strin
             "expected wk-1 marked unreachable, got {:?}",
             summary.unreachable_hosts
         ));
+    }
+    Ok(())
+}
+
+struct SingleFieldDriftRunner {
+    rpf_strict: &'static str,
+    ipv6_disabled: &'static str,
+    sysctl_conflict: &'static str,
+    bg_conflict: &'static str,
+    sd_nofile: &'static str,
+}
+
+impl ProbeRunner for SingleFieldDriftRunner {
+    fn run_shell<'a>(
+        &'a self,
+        host: &'a str,
+        _target: &'a TargetConfig,
+        script: &'a str,
+    ) -> BoxFuture<'a, Result<ProbeCommandOutput, String>> {
+        let rpf = self.rpf_strict;
+        let ipv6 = self.ipv6_disabled;
+        let sc = self.sysctl_conflict;
+        let bg = self.bg_conflict;
+        let nofile = self.sd_nofile;
+        Box::pin(async move {
+            if script.contains("NTP_SYNC=") {
+                let vip = if host == "cp-1" { "VIP=held" } else { "VIP=no" };
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "NTP_SYNC=yes\nNTP_OFF=5ms\nSYSCTL=0,268435456,32768,32768,524288,262144,1\nRPF_STRICT={rpf}\nIPV6_DISABLED={ipv6}\nSYSCTL_CONFLICT={sc}\nBG_CONFLICT={bg}\nSD_NOFILE={nofile}\nDNS_NS=10.0.0.1,\nDNS_REACH=ok\nKUBELET=present\nKUBE_SVC=clean\n{vip}\nVIP_LEASE=15\n"
+                    ),
+                    stderr: String::new(),
+                });
+            }
+            if script.contains("get nodes -o json") {
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: json!({
+                        "items": [
+                            {"metadata": {"name": "cp-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+                            {"metadata": {"name": "wk-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+                        ]
+                    })
+                    .to_string(),
+                    stderr: String::new(),
+                });
+            }
+            if script.contains("endpoint health") {
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: "HEALTH=ok\nTIMER=active\nSTATUS=[]\n".to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            if script.contains("get ds kube-proxy") {
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if script.contains("NDNS_HOSTNET=") {
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: "PDB=poddisruptionbudget.policy/coredns\nNDNS_HOSTNET=false\n"
+                        .to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            if script.contains("openebs-maya-operator") {
+                return Ok(ProbeCommandOutput {
+                    exit_code: 0,
+                    stdout: "SC=storageclass.storage.k8s.io/local-retain\n{\"rules\":[]}\n"
+                        .to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(ProbeCommandOutput {
+                exit_code: 0,
+                stdout: "True\n".to_owned(),
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn baseline_probe_flags_rpf_sysctl_conf_ipv6_and_clamav_drifts() -> Result<(), String> {
+    let cases = [
+        (
+            "rpf_strict",
+            SingleFieldDriftRunner {
+                rpf_strict: "ens18",
+                ipv6_disabled: "1,1,1",
+                sysctl_conflict: "",
+                bg_conflict: "",
+                sd_nofile: "655350",
+            },
+            "rp_filter=1(ens18)",
+        ),
+        (
+            "sysctl_conf",
+            SingleFieldDriftRunner {
+                rpf_strict: "",
+                ipv6_disabled: "1,1,1",
+                sysctl_conflict: "sysctl.conf",
+                bg_conflict: "",
+                sd_nofile: "655350",
+            },
+            "sysctl_conflict(sysctl.conf)",
+        ),
+        (
+            "ipv6_drift",
+            SingleFieldDriftRunner {
+                rpf_strict: "",
+                ipv6_disabled: "0,0,0",
+                sysctl_conflict: "",
+                bg_conflict: "",
+                sd_nofile: "655350",
+            },
+            "disable_ipv6=0,0,0",
+        ),
+        (
+            "clamav_active",
+            SingleFieldDriftRunner {
+                rpf_strict: "",
+                ipv6_disabled: "1,1,1",
+                sysctl_conflict: "",
+                bg_conflict: "clamav-freshclam.service",
+                sd_nofile: "655350",
+            },
+            "bg_conflict(clamav-freshclam.service)",
+        ),
+    ];
+
+    for (tag, runner, expected_detail) in cases {
+        let dir = TempDir::new(tag)?;
+        let (store, jobs) = setup_monitored_cluster(dir.path(), "cls_drift", false).await?;
+        let engine = MonitorEngine::with_runner(store, jobs, Arc::new(runner));
+        let report = engine
+            .inspect_cluster("cls_drift", InspectionTrigger::Manual)
+            .await
+            .map_err(|_| format!("inspect failed for {tag}"))?;
+        let finding = report
+            .findings_json
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|f| f.get("code").and_then(|v| v.as_str()) == Some("KERNEL_SYSCTL_DRIFT"))
+            })
+            .ok_or_else(|| format!("{tag}: missing KERNEL_SYSCTL_DRIFT finding"))?;
+        let severity = finding
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let detail = finding.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+        let fix_target: Vec<&str> = finding
+            .get("fix_target")
+            .and_then(|v| v.as_array())
+            .map_or_default(|a| a.iter().filter_map(|v| v.as_str()).collect());
+        if severity != "warn" || !detail.contains(expected_detail) || fix_target != vec!["baseline"]
+        {
+            return Err(format!(
+                "{tag}: unexpected KERNEL_SYSCTL_DRIFT finding: severity={severity}, fix_target={fix_target:?}, detail={detail}"
+            ));
+        }
     }
     Ok(())
 }

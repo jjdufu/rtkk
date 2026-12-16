@@ -1,5 +1,5 @@
 auto_install_apt_deps: true
-debian_deps_archive: "./downloads/tar/debian13-deps.tar.gz"
+debian_deps_archive: ""
 required_apt_packages:
   - conntrack
   - iptables
@@ -11,5 +11,3 @@ required_apt_packages:
   - procps
   - iproute2
 extra_apt_packages: []
-ntp_servers: []
-require_time_sync: false

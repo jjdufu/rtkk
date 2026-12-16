@@ -9,6 +9,43 @@ mod string;
 
 /// Registers all built-in helper functions onto the given `Go` template instance.
 pub fn register_functions(t: &mut gtmpl::Template) {
+    register_common_functions(t);
+    t.add_func("fileExists", misc::file_exists_fn);
+    t.add_func("tpl", misc::tpl_fn);
+    t.add_func("include", misc::include_fn);
+}
+
+/// Registers sandboxed helper functions for untrusted `specs/images.yaml` dry-run validation.
+///
+/// `fileExists` is stubbed to always return `false`; `tpl` and `include` are explicitly disabled
+/// to prevent sandbox escape or recursive template expansion.
+pub fn register_sandbox_functions(t: &mut gtmpl::Template) {
+    register_common_functions(t);
+    t.add_func("fileExists", sandbox_file_exists_fn);
+    t.add_func("tpl", sandbox_disabled_tpl_fn);
+    t.add_func("include", sandbox_disabled_include_fn);
+}
+
+fn sandbox_file_exists_fn(args: &[gtmpl::Value]) -> Result<gtmpl::Value, gtmpl::FuncError> {
+    if args.is_empty() {
+        return Err(gtmpl::FuncError::AtLeastXArgs("fileExists".to_owned(), 1));
+    }
+    Ok(gtmpl::Value::Bool(false))
+}
+
+fn sandbox_disabled_tpl_fn(_args: &[gtmpl::Value]) -> Result<gtmpl::Value, gtmpl::FuncError> {
+    Err(gtmpl::FuncError::Generic(
+        "sandbox: helper 'tpl' is disabled during asset validation".to_owned(),
+    ))
+}
+
+fn sandbox_disabled_include_fn(_args: &[gtmpl::Value]) -> Result<gtmpl::Value, gtmpl::FuncError> {
+    Err(gtmpl::FuncError::Generic(
+        "sandbox: helper 'include' is disabled during asset validation".to_owned(),
+    ))
+}
+
+fn register_common_functions(t: &mut gtmpl::Template) {
     t.add_func("toJson", serde::to_json_fn);
     t.add_func("toYaml", serde::to_yaml_fn);
     t.add_func("fromYaml", serde::from_yaml_fn);
@@ -47,11 +84,8 @@ pub fn register_functions(t: &mut gtmpl::Template) {
     );
     t.add_func("pow", math::pow_fn);
     t.add_func("subtractList", collections::subtract_list_fn);
-    t.add_func("fileExists", misc::file_exists_fn);
     t.add_func("unquote", string::unquote_fn);
     t.add_func("getStringSlice", collections::get_string_slice_fn);
     t.add_func("semverCompare", misc::semver_compare_fn);
-    t.add_func("tpl", misc::tpl_fn);
-    t.add_func("include", misc::include_fn);
     t.add_func("durationHours", misc::duration_hours_fn);
 }

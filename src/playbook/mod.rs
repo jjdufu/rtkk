@@ -5,6 +5,7 @@ pub(crate) mod etcd;
 pub(crate) mod helpers;
 pub(crate) mod model;
 pub(crate) mod parser;
+pub mod validate;
 
 pub use engine::ExecutionEngine;
 pub use etcd::{inject_dynamic_inventory_vars, inject_runtime_vars};

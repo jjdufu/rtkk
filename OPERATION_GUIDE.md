@@ -24,7 +24,7 @@
 
 | 序号 | 检查项 | 风险等级 | 默认体验行为 | 运维准备动作 |
 |------|--------|----------|--------------|--------------|
-| **1** | **替换示例口令与配置 SSH 密钥** | **必做** | 示例 `configs/inventory.yaml` 含占位口令 `change-me` 以便快速验证 | 生成高熵随机密码与 Ed25519 密钥对，替换所有 `change-me` 占位值 |
+| **1** | **替换示例口令与配置 SSH 密钥** | **必做** | 导入示例配置时可能含占位口令 `change-me` | 生成高熵随机密码与 Ed25519 密钥对，替换所有 `change-me` 占位值 |
 | **2** | **确认集群 X.509 证书有效期策略** | 建议核对 | 默认签发 `867240h`（99 年）长效免维护证书 | 内网长期免维护集群保持默认即可；若有年度轮转合规要求，调整 `cert_validity` |
 | **3** | **确认镜像仓库账号权限与项目可见性** | 建议核对 | 支持 Basic/Bearer 认证，Harbor 默认自动创建公开项目（`harbor_project_public: true`） | 多租户或敏感环境建议设为私有项目（`false`）并改用 Harbor Robot Account |
 | **4** | **评估内网镜像仓库传输层 TLS 策略** | 建议核对 | 支持 `scheme: "auto"`（HTTPS 探测后回退 HTTP）与 SHA256 强校验 | 跨网段或共享内网环境建议用 `rtkk cert gen` 签发私库证书并启用严格 HTTPS |
@@ -34,7 +34,7 @@
 
 ## 1. [准备阶段必做] 更换仓库示例密码与生成 SSH 密钥（适配 Debian 13 Trixie）
 
-仓库内 `configs/inventory.yaml` 提供的示例凭据（如 `change-me`）仅用于本地功能验证与配置结构演示。**在任何正式或联网可触达环境执行部署前，请务必替换所有示例密码并配置专用 SSH 密钥。**
+示例配置中的凭据（如 `change-me`）仅用于本地功能验证与配置结构演示。**在任何正式或联网可触达环境执行部署前，请务必替换所有示例密码并配置专用 SSH 密钥。**
 
 以下操作命令均针对 **Debian 13 (`Trixie`)** 环境验证，可直接复制执行。
 
@@ -77,7 +77,7 @@ ssh -i ~/.ssh/rtkk_ed25519 root@10.0.0.61 "cat /etc/debian_version && uname -r"
 
 ### 1.4 批量轮换目标节点 `root` 口令与更新 Inventory SSH 配置
 
-完成公钥分发并确认免密登录可用后，可批量轮换各目标节点的 `root` 系统密码，并在 `configs/inventory.yaml` 中切换为密钥认证：
+完成公钥分发并确认免密登录可用后，可批量轮换各目标节点的 `root` 系统密码，并在集群配置中切换为密钥认证：
 
 ```bash
 # 通过已分发的密钥通道批量更新各节点 root 密码（请妥善保存生成的密码至密码库）
@@ -89,7 +89,7 @@ for ip in 10.0.0.61 10.0.0.62 10.0.0.63 10.0.0.64 10.0.0.65 10.0.0.66; do
 done
 ```
 
-随后编辑 `configs/inventory.yaml`，配置显式私钥路径（运行时自动将前导 `~/` 展开为 `$HOME/`）并移除明文 `ansible_ssh_pass`：
+随后在集群配置中上传或指定私钥（运行时自动将前导 `~/` 展开为 `$HOME/`）并移除明文 `ansible_ssh_pass`：
 
 ```yaml
 vars:
@@ -101,7 +101,7 @@ vars:
 
 ### 1.5 轮换 Harbor / 镜像仓库密码与 `auth_basic` 自动派生说明
 
-将私有镜像仓库（Harbor 或 CNCF Distribution）管理员口令修改为强密码（或创建专用 Robot 账号），并同步更新 `configs/inventory.yaml` 中的 `registry.username` 与 `registry.password`：
+将私有镜像仓库（Harbor 或 CNCF Distribution）管理员口令修改为强密码（或创建专用 Robot 账号），并同步更新集群配置中的 `registry.username` 与 `registry.password`：
 
 ```yaml
 vars:
@@ -140,7 +140,7 @@ printf '%s:%s' 'admin' '<STRONG_PASSWORD>' | base64 -w0 && echo
 
 若所在组织的安全合规制度要求执行 **1 年期（`8760h` / `1y`）** 或 **多年期（如 `3y`、`5y`、`10y`）** 定期证书轮转，无需修改任何代码或模板，可通过以下任意方式指定：
 
-1. **在 `configs/inventory.yaml` 中全局配置**：
+1. **在集群配置 `vars` 中全局配置**：
 
    ```yaml
    vars:
@@ -151,7 +151,7 @@ printf '%s:%s' 'admin' '<STRONG_PASSWORD>' | base64 -w0 && echo
 2. **通过命令行 `-s` 临时覆盖**：
 
    ```bash
-   rtkk run configs/deploy.yaml -i configs/inventory.yaml -s cert_validity=1y
+   rtkk run configs/deploy.yaml -i ./inventory.yaml -s cert_validity=1y
    ```
 
 3. **使用 `rtkk cert gen` 与 `rtkk cert verify` 独立签发和巡检证书**：
@@ -199,7 +199,7 @@ printf '%s:%s' 'admin' '<STRONG_PASSWORD>' | base64 -w0 && echo
 
 ## 6. Cilium KPR / L2 LoadBalancer VIP 与自定义 CRD 清单编排
 
-在无硬件负载均衡器的裸机或虚拟化多节点集群中，可通过 `configs/inventory.yaml` 启用 Cilium eBPF `kube-proxy` 替代（KPR）与二层 ARP/NDP LoadBalancer VIP 宣告，并在 `custom_manifests` 中下发地址池策略：
+在无硬件负载均衡器的裸机或虚拟化多节点集群中，可通过集群配置启用 Cilium eBPF `kube-proxy` 替代（KPR）与二层 ARP/NDP LoadBalancer VIP 宣告，并在 `custom_manifests` 中下发地址池策略：
 
 ```yaml
 vars:

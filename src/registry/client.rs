@@ -459,8 +459,10 @@ impl<'a> PushSession<'a> {
             .map_err(|e| format!("failed to open blob {}: {e}", path.display()))?;
         let task_name_owned = task_name.to_string();
         let total = size;
-        let stream =
-            futures_util::stream::try_unfold((file, 0usize), move |(mut file, mut uploaded)| {
+        let min_interval = std::time::Duration::from_millis(500);
+        let stream = futures_util::stream::try_unfold(
+            (file, 0usize, Option::<std::time::Instant>::None),
+            move |(mut file, mut uploaded, mut last_report_at)| {
                 let task_label = task_name_owned.clone();
                 async move {
                     let mut buf = vec![0u8; 65_536];
@@ -470,29 +472,28 @@ impl<'a> PushSession<'a> {
                     }
                     buf.truncate(n);
                     uploaded = uploaded.saturating_add(n);
-                    let _ = crate::logging::emit_event(
-                        crate::logging::ExecutionEvent::ArtifactProgress {
-                            item: task_label.clone(),
-                            bytes_done: u64::try_from(uploaded).unwrap_or(u64::MAX),
-                            bytes_total: u64::try_from(total).ok(),
-                            phase: "push_blob".to_string(),
-                        },
-                    );
-                    if let Some(pct) = uploaded.checked_mul(100).and_then(|p| p.checked_div(total))
-                    {
-                        let uploaded_mb = crate::utils::usize_to_f64(uploaded) / (1024.0 * 1024.0);
-                        let total_mb = crate::utils::usize_to_f64(total) / (1024.0 * 1024.0);
-                        let pct_u32 = u32::try_from(pct).unwrap_or(0);
-                        crate::logging::update_task(
-                            "localhost",
-                            &task_label,
-                            pct_u32,
-                            &format!("{uploaded_mb:.1}MB/{total_mb:.1}MB"),
+                    let now = std::time::Instant::now();
+                    let should_report = uploaded >= total
+                        || last_report_at
+                            .is_none_or(|prev| now.duration_since(prev) >= min_interval);
+                    if should_report {
+                        let _ = crate::logging::emit_event(
+                            crate::logging::ExecutionEvent::ArtifactProgress {
+                                item: task_label.clone(),
+                                bytes_done: u64::try_from(uploaded).unwrap_or(u64::MAX),
+                                bytes_total: u64::try_from(total).ok(),
+                                phase: "push_blob".to_string(),
+                            },
                         );
+                        last_report_at = Some(now);
                     }
-                    Ok(Some((bytes::Bytes::from(buf), (file, uploaded))))
+                    Ok(Some((
+                        bytes::Bytes::from(buf),
+                        (file, uploaded, last_report_at),
+                    )))
                 }
-            });
+            },
+        );
         let body = reqwest::Body::wrap_stream(stream);
         let req = self
             .client
@@ -521,8 +522,6 @@ impl<'a> PushSession<'a> {
             .map_err(|e| format!("HEAD request to check blob {digest} failed: {e}"))?;
         let task_name = format!("Push Blob {}", short_digest(digest));
         if head_response.status() == reqwest::StatusCode::OK {
-            crate::logging::start_task("localhost", &task_name);
-            crate::logging::finish_task_success("localhost", &task_name);
             return Ok(());
         }
         let upload_url = self.initiate_blob_upload(repo_name).await?;
@@ -531,44 +530,23 @@ impl<'a> PushSession<'a> {
         } else {
             format!("{upload_url}?digest={digest}")
         };
-        crate::logging::start_task("localhost", &task_name);
-        let mut put_response = match self
+        let mut put_response = self
             .put_blob_once(repo_name, &upload_url_with_digest, path, size, &task_name)
-            .await
-        {
-            Ok(res) => res,
-            Err(e) => {
-                crate::logging::finish_task_failed("localhost", &task_name, &e);
-                return Err(e);
-            }
-        };
+            .await?;
         if let Some(www) = response_www_bearer(&put_response)
             && self.refresh_bearer_token(repo_name, &www).await.is_ok()
         {
-            put_response = match self
+            put_response = self
                 .put_blob_once(repo_name, &upload_url_with_digest, path, size, &task_name)
-                .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    crate::logging::finish_task_failed("localhost", &task_name, &e);
-                    return Err(e);
-                }
-            };
+                .await?;
         }
         if !put_response.status().is_success() {
             let status = put_response.status();
             let body_text = put_response.text().await.unwrap_or_default();
-            crate::logging::finish_task_failed(
-                "localhost",
-                &task_name,
-                &format!("status {status}"),
-            );
             return Err(format!(
                 "failed to upload blob data, status: {status}, body: {body_text}"
             ));
         }
-        crate::logging::finish_task_success("localhost", &task_name);
         Ok(())
     }
 
@@ -625,12 +603,8 @@ impl<'a> PushSession<'a> {
         };
         let repo_name = &img.repo_name;
         let tag_name = &img.tag_name;
-        let manifest_task = format!("Push Manifest {repo_name}:{tag_name}");
-        crate::logging::start_task("localhost", &manifest_task);
-        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
-            crate::logging::finish_task_failed("localhost", &manifest_task, &e.to_string());
-            format!("failed to serialize manifest: {e}")
-        })?;
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("failed to serialize manifest: {e}"))?;
         let manifest_url = format!("{}/v2/{repo_name}/manifests/{tag_name}", self.base_url);
         let put_response = self
             .send_with_bearer_retry(repo_name, |c| {
@@ -640,23 +614,14 @@ impl<'a> PushSession<'a> {
                     .body(manifest_bytes.clone())
             })
             .await
-            .map_err(|e| {
-                crate::logging::finish_task_failed("localhost", &manifest_task, &e.to_string());
-                format!("failed to upload manifest for {repo_name}: {e}")
-            })?;
+            .map_err(|e| format!("failed to upload manifest for {repo_name}: {e}"))?;
         if !put_response.status().is_success() {
             let status = put_response.status();
             let body = put_response.text().await.unwrap_or_default();
-            crate::logging::finish_task_failed(
-                "localhost",
-                &manifest_task,
-                &format!("status {status}"),
-            );
             return Err(format!(
                 "failed to upload manifest, status: {status}, body: {body}"
             ));
         }
-        crate::logging::finish_task_success("localhost", &manifest_task);
         Ok(())
     }
 }

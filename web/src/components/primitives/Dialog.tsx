@@ -1,6 +1,6 @@
 import { Dialog as ArkDialog, Portal } from "@ark-ui/react";
 import { X } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 export interface DialogProps {
   open: boolean;
@@ -21,6 +21,27 @@ export function Dialog({
   footer,
   maxWidthClass = "max-w-lg",
 }: DialogProps) {
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      return undefined;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const root = contentRef.current;
+      if (!root) {
+        return;
+      }
+      const target = root.querySelector<HTMLElement>(
+        "input[autofocus], textarea[autofocus], [data-autofocus]",
+      );
+      if (target) {
+        target.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open]);
+
   return (
     <ArkDialog.Root
       open={open}
@@ -38,10 +59,14 @@ export function Dialog({
           style={{ zIndex: 81 }}
         >
           <ArkDialog.Content
+            ref={contentRef}
             className={`w-full ${maxWidthClass} max-h-[88vh] rounded-xl border flex flex-col overflow-hidden rtkk-glass-dialog rtkk-modal-enter`}
             style={{ color: "var(--text)" }}
           >
-            <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-2.5 shrink-0">
+            <div
+              className="flex items-start justify-between gap-3 px-5 pt-4 pb-3 border-b shrink-0"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
               <div className="min-w-0 space-y-0.5">
                 <ArkDialog.Title
                   className="text-sm font-semibold leading-snug"
@@ -66,10 +91,13 @@ export function Dialog({
               </ArkDialog.CloseTrigger>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 py-3 text-xs">{children}</div>
+            <div className="flex-1 overflow-y-auto px-5 py-3.5 text-xs">{children}</div>
 
             {footer ? (
-              <div className="px-5 pt-2.5 pb-4 flex items-center justify-end gap-2 shrink-0">
+              <div
+                className="px-5 py-3 border-t flex items-center justify-end gap-2 shrink-0"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
                 {footer}
               </div>
             ) : null}

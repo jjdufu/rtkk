@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 已挂载路由表（Mounted Routes · 共 62 条 · `check_routes.py` 双向强校验）
+## 1. 已挂载路由表（Mounted Routes · 共 72 条 · `check_routes.py` 双向强校验）
 
 <!-- MOUNTED_ROUTES_START -->
 | 方法 | 路由路径 | 鉴权级别 | 并发锁策略 | 处理模块 | 接口摘要 |
@@ -14,11 +14,21 @@
 | `POST` | `/api/v1/auth/logout` | `authenticated` | 无锁 | `routes/auth.rs` | 销毁当前内存会话并清除客户端 Cookie |
 | `GET` | `/api/v1/auth/me` | `authenticated` | 无锁 | `routes/auth.rs` | 返回认证状态、`<data_dir>` 绝对路径、监听地址与服务端版本 |
 | `GET` | `/api/v1/system/overview` | `authenticated` | 无锁 | `routes/health.rs` | 返回多集群总数、各健康态计数、活跃集群/全局任务数与共享 `downloads/` 缓存摘要 |
-| `GET` | `/api/v1/playbooks` | `authenticated` | 无锁 | `routes/operations.rs` | 列出 `builtin_assets` 中 6 份官方只读剧本及适用作用域与 SHA256 |
-| `GET` | `/api/v1/playbooks/{name}/outline` | `authenticated` | 无锁 | `routes/operations.rs` | 从 `builtin_assets` 静态编译指定剧本，返回 Play 列表、Task 树与可用 `tags` |
-| `GET` | `/api/v1/artifacts/status` | `authenticated` | 无锁 | `routes/artifacts.rs` | 盘点 `<data_dir>/downloads/{bin,tar,images}` 缓存文件、体积与镜像归档完整性 |
-| `POST` | `/api/v1/artifacts/download` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 异步执行全局 `download` 剧本预拉取离线二进制/Chart/镜像，返回 `{job_id}` |
-| `POST` | `/api/v1/artifacts/upload` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 流式接收二进制/归档/镜像 `.tar`（上限 `4 GiB`），实时计算 SHA256 并原子 `rename` 就位 |
+| `GET` | `/api/v1/playbooks` | `authenticated` | 无锁 | `routes/operations.rs` | 列出 7 份官方剧本及适用作用域、官方基线 `sha256`、生效 `effective_sha256` 与 `is_overridden` |
+| `GET` | `/api/v1/playbooks/{name}/outline` | `authenticated` | 无锁 | `routes/operations.rs` | 基于单事务生效资产快照静态编译指定剧本，返回 Play 列表、Task 树与可用 `tags` |
+| `GET` | `/api/v1/artifacts/status` | `authenticated` | 无锁 | `routes/artifacts.rs` | 按目标集群盘点 `<data_dir>/downloads/v2/<arch>/` 缓存文件、体积、共享镜像就绪态与旧路径回读状态 |
+| `POST` | `/api/v1/artifacts/download` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 按 `cluster_id` 异步执行 `download` 剧本预拉取离线二进制/Chart/镜像，返回 `{job_id}` |
+| `POST` | `/api/v1/artifacts/upload` | `authenticated` | `GlobalArtifacts::Write` | `routes/artifacts.rs` | 流式接收二进制/归档/离线 `.deb`/镜像 `.tar`（上限 `4 GiB`），实时计算 SHA256 与镜像 tar 校验后原子落盘 `downloads/v2/` |
+| `GET` | `/api/v1/settings/artifact-sources` | `authenticated` | 无锁 | `routes/settings.rs` | 读取全局下载源、架构、`source_mirrors`、`configured` 状态与只读 `official_defaults` / `recommended_versions` 预设 |
+| `PUT` | `/api/v1/settings/artifact-sources` | `authenticated` | `GlobalArtifacts::Write` | `routes/settings.rs` | 校验并保存全局下载源与拉取加速覆写配置 |
+| `DELETE` | `/api/v1/settings/artifact-sources` | `authenticated` | `GlobalArtifacts::Write` | `routes/settings.rs` | 清除全局下载源覆写并恢复官方上游默认地址 |
+| `GET` | `/api/v1/assets` | `authenticated` | 无锁 | `routes/assets.rs` | 列出 32 份官方编排资产及 `is_overridden`、`base_drifted`、基线与生效 SHA256 元数据 |
+| `POST` | `/api/v1/assets/import` | `authenticated` | `GlobalArtifacts::Write` | `routes/assets.rs` | 批量导入定制编排资产包（JSON/YAML），全量 Overlay 校验通过后单事务提交 |
+| `GET` | `/api/v1/assets/export` | `authenticated` | 无锁 | `routes/assets.rs` | 导出当前生效的全部 32 份编排资产或仅已覆写资产（`?only_overridden=true`） |
+| `POST` | `/api/v1/assets/reset-all` | `authenticated` | `GlobalArtifacts::Write` | `routes/assets.rs` | 清空全部 `asset_overrides`，一键恢复官方默认编排 |
+| `GET` | `/api/v1/assets/{*asset_path}` | `authenticated` | 无锁 | `routes/assets.rs` | 读取单份官方编排资产的生效内容与内置官方基线原文 |
+| `PUT` | `/api/v1/assets/{*asset_path}` | `authenticated` | `GlobalArtifacts::Write` | `routes/assets.rs` | 经白名单、7-Playbook Overlay 编译/AST、沙盒渲染与零凭据四道静态校验后保存单条用户覆写 |
+| `DELETE` | `/api/v1/assets/{*asset_path}` | `authenticated` | `GlobalArtifacts::Write` | `routes/assets.rs` | 删除单条用户覆写，恢复该编排资产为官方内置基线 |
 | `GET` | `/api/v1/jobs` | `authenticated` | 无锁 | `routes/jobs.rs` | 支持 `?scope=&cluster_id=&status=&cursor=` 分页检索 SQLite `jobs` |
 | `GET` | `/api/v1/jobs/{id}` | `authenticated` | 无锁 | `routes/jobs.rs` | 返回单个任务元数据与 `host_stats` |
 | `GET` | `/api/v1/jobs/{id}/events` | `authenticated` | 无锁 | `routes/jobs.rs` | SSE 事件流：先按 `seq ASC` 回放 SQLite `job_events`，再无缝衔接实时广播 |

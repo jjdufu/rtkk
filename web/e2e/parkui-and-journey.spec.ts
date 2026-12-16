@@ -77,25 +77,38 @@ async function loginToConsole(page: Page, token: string): Promise<void> {
   await expect(page.locator("header h1", { hasText: "集群管理" })).toBeVisible();
 }
 
-async function createClusterViaList(page: Page, name: string, preset?: string): Promise<void> {
+async function createClusterViaList(
+  page: Page,
+  name: string,
+  options?: { preset?: string; blankVersions?: boolean },
+): Promise<void> {
   await page.locator('aside button[data-nav-item="clusters"]').click();
   await waitPageSettled(page);
   await page.getByTestId("overview-create-cluster-btn").click();
   const dlg = page.locator('[data-scope="dialog"][data-part="content"]');
   await expect(dlg).toBeVisible();
   await dlg.locator('input[placeholder="prod-k8s-01"]').fill(name);
-  if (preset) {
+  if (options?.preset) {
     const presetTrigger = dlg.locator('[data-scope="select"][data-part="trigger"]').first();
     await presetTrigger.click();
     await page
       .locator(
-        `[data-scope="select"][data-part="content"]:not([hidden]) [data-scope="select"][data-part="item"][data-value="${preset}"]`,
+        `[data-scope="select"][data-part="content"]:not([hidden]) [data-scope="select"][data-part="item"][data-value="${options.preset}"]`,
+      )
+      .click();
+  }
+  if (options?.blankVersions) {
+    const verTrigger = dlg.locator('[data-scope="select"][data-part="trigger"]').nth(1);
+    await verTrigger.click();
+    await page
+      .locator(
+        '[data-scope="select"][data-part="content"]:not([hidden]) [data-scope="select"][data-part="item"][data-value="blank"]',
       )
       .click();
   }
   await dlg.locator("button", { hasText: "新建集群" }).click();
   await expect(dlg).toBeHidden();
-  await expect(page).toHaveURL(/\/clusters\/[^/]+\/config$/);
+  await expect(page).toHaveURL(/\/clusters\/[^/]+\/nodes$/);
   await waitPageSettled(page);
 }
 
@@ -108,12 +121,20 @@ interface ContrastSample {
 
 const SIDEBAR_ITEMS: ReadonlyArray<{
   key: string;
-  path: string;
+  urlPattern: RegExp;
   title: string;
 }> = [
-  { key: "clusters", path: "/clusters", title: "集群管理" },
-  { key: "artifacts", path: "/artifacts", title: "离线制品" },
-  { key: "jobs", path: "/jobs", title: "任务记录" },
+  { key: "clusters", urlPattern: /\/clusters$/, title: "集群管理" },
+  { key: "cluster_overview", urlPattern: /\/clusters\/[^/]+$/, title: "概览巡检" },
+  { key: "cluster_nodes", urlPattern: /\/clusters\/[^/]+\/nodes$/, title: "节点拓扑" },
+  { key: "cluster_config", urlPattern: /\/clusters\/[^/]+\/config$/, title: "集群参数" },
+  { key: "cluster_deploy", urlPattern: /\/clusters\/[^/]+\/deploy$/, title: "部署运维" },
+  { key: "cluster_certs", urlPattern: /\/clusters\/[^/]+\/certs$/, title: "证书与备份" },
+  { key: "packages", urlPattern: /\/packages$/, title: "安装包缓存" },
+  { key: "images", urlPattern: /\/images$/, title: "容器镜像" },
+  { key: "jobs", urlPattern: /\/jobs$/, title: "任务记录" },
+  { key: "sources", urlPattern: /\/sources$/, title: "下载源" },
+  { key: "assets", urlPattern: /\/assets$/, title: "编排脚本" },
 ];
 
 test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journey", () => {
@@ -128,7 +149,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     expect(externalRequests, "WebUI must emit zero external network requests").toEqual([]);
   });
 
-  test("Gates 1, 3, 4: offline isolation, 3-menu navigation, Cmd+K cluster search, zero native <select>, keyboard nav, and 375x812 responsive layout", async ({
+  test("Gates 1, 3, 4: offline isolation, 3-group 11-item flat sidebar, empty /packages, /sources & /assets, Cmd+K + TopBar cluster switcher, zero native <select>, keyboard nav, and 375x812 responsive layout", async ({
     page,
   }) => {
     const token = getAdminToken();
@@ -147,15 +168,33 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await page.setViewportSize({ width: 1280, height: 800 });
     await loginToConsole(page, token);
 
-    // Clean topbar (no cluster CRUD clutter), single primary CTA on /clusters
+    // Clean topbar (no cluster CRUD clutter), single primary CTA on /clusters, 11 grouped flat nav routes
     await expect(page.locator("header button", { hasText: "新建集群" })).toHaveCount(0);
     await expect(page.locator('main [data-park-button="primary"]')).toHaveCount(1);
-    await expect(page.locator("aside nav button")).toHaveCount(3);
+    await expect(page.locator("aside nav button")).toHaveCount(11);
+
+    // Cold-start /packages shows clean empty state before any cluster exists
+    await page.locator('aside button[data-nav-item="packages"]').click();
+    await waitPageSettled(page);
+    await expect(page.getByTestId("artifacts-empty-state")).toBeVisible();
+
+    // /sources & /assets are direct 0-tab flat sidebar pages
+    await page.locator('aside button[data-nav-item="sources"]').click();
+    await waitPageSettled(page);
+    await expect(page.getByTestId("sources-page")).toBeVisible();
+    await page.getByTestId("fill-official-sources-btn").click();
+    await page.getByTestId("save-sources-btn").click();
+    await waitPageSettled(page);
+
+    await page.locator('aside button[data-nav-item="assets"]').click();
+    await waitPageSettled(page);
+    await expect(page.getByTestId("assets-page")).toBeVisible();
+    await expect(page.getByTestId("asset-item-playbooks/deploy.yaml")).toBeVisible();
 
     await createClusterViaList(page, "e2e-alpha");
-    await createClusterViaList(page, "e2e-beta");
+    await createClusterViaList(page, "e2e-beta", { blankVersions: true });
 
-    // Verify Cmd+K searches managed clusters and navigates directly to cluster workspace
+    // Verify Cmd+K searches managed clusters and navigates directly to cluster overview
     const cmdPaletteBtn = page.locator('header button[aria-label="快捷导航"]');
     await cmdPaletteBtn.focus();
     await expect(cmdPaletteBtn).toBeFocused();
@@ -167,21 +206,27 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await expect(paletteDialog).toBeHidden();
     await expect(page).toHaveURL(/\/clusters\/[^/]+$/);
     await waitPageSettled(page);
-    await expect(page.locator("main")).toContainText("e2e-alpha");
+    await expect(page.getByTestId("topbar-cluster-switcher")).toContainText("e2e-alpha");
 
-    // Visit all 3 primary sidebar routes and assert zero native <select>
+    // Visit all 11 flat sidebar routes and assert zero native <select> and zero page-level tablist
     for (const route of SIDEBAR_ITEMS) {
       await page.locator(`aside button[data-nav-item="${route.key}"]`).click();
-      await expect(page).toHaveURL(new RegExp(`${route.path}$`));
+      await expect(page).toHaveURL(route.urlPattern);
       await expect(page.locator("header h1", { hasText: route.title })).toBeVisible();
       await waitPageSettled(page);
       expect(
         await page.locator("select").count(),
-        `native <select> forbidden on ${route.path}`,
+        `native <select> forbidden on ${route.key}`,
+      ).toBe(0);
+      expect(
+        await page.locator('main [role="tablist"]').count(),
+        `0-tab flat architecture violated on ${route.key}`,
       ).toBe(0);
     }
 
     // Pure keyboard navigation on Ark UI Select in /jobs
+    await page.locator('aside button[data-nav-item="jobs"]').click();
+    await waitPageSettled(page);
     const jobSelect = page.locator('main [data-scope="select"][data-part="trigger"]').first();
     await jobSelect.focus();
     await expect(jobSelect).toBeFocused();
@@ -205,7 +250,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     expect(toggledThemeAttr).not.toBe(initialThemeAttr);
     await expect(page.locator("header button", { hasText: "主题" })).toHaveCount(0);
 
-    // <768px (375x812) responsive zero horizontal overflow across all 3 sidebar routes
+    // <768px (375x812) responsive zero horizontal overflow across all 11 sidebar routes
     await page.setViewportSize({ width: 375, height: 812 });
     const mobileMenuBtn = page.locator('header button[aria-label="导航菜单"]');
     await expect(mobileMenuBtn).toBeVisible();
@@ -224,7 +269,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
       }));
       expect(
         dims.scrollWidth,
-        `375px viewport horizontal overflow detected on ${route.path} (${dims.scrollWidth} > ${dims.innerWidth})`,
+        `375px viewport horizontal overflow detected on ${route.key} (${dims.scrollWidth} > ${dims.innerWidth})`,
       ).toBeLessThanOrEqual(dims.innerWidth);
     }
 
@@ -392,16 +437,15 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     const token = getAdminToken();
     await loginToConsole(page, token);
 
-    // Open e2e-alpha cluster workspace from list
+    // Open e2e-alpha cluster overview from list
     await page.locator("main tr", { hasText: "e2e-alpha" }).locator("button", { hasText: "管理" }).click();
     await waitPageSettled(page);
     await expect(page).toHaveURL(/\/clusters\/[^/]+$/);
 
-    // Switch to 集群配置 tab
-    await page.getByRole("tab", { name: "集群配置" }).click();
+    // 1. Go to 节点拓扑 via grouped sidebar & add node via batch dialog
+    await page.locator('aside button[data-nav-item="cluster_nodes"]').click();
     await waitPageSettled(page);
-
-    // 1. Add node via batch dialog
+    await expect(page).toHaveURL(/\/clusters\/[^/]+\/nodes$/);
     await page.locator("main button", { hasText: "批量生成" }).click();
     const batchDialog = page.locator('[data-scope="dialog"][data-part="content"]');
     await expect(batchDialog).toBeVisible();
@@ -420,14 +464,18 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await batchDialog.locator("button", { hasText: "批量添加" }).click();
     await expect(batchDialog).toBeHidden();
     await expect(page.locator("main", { hasText: "cp-61" })).toBeVisible();
+    await page.locator("main button", { hasText: "保存配置" }).first().click();
+    await waitPageSettled(page);
 
-    // 2. Unified 连接与参数 (SSH key & Registry CA live right inside SSH & Registry cards)
-    await page.locator("main button", { hasText: "连接与参数" }).click();
+    // 2. Go to 集群参数 via grouped sidebar (0 sub-tabs) & save parameters + SSH/CA secrets
+    await page.locator('aside button[data-nav-item="cluster_config"]').click();
+    await waitPageSettled(page);
+    await expect(page).toHaveURL(/\/clusters\/[^/]+\/config$/);
     await page.locator('input[placeholder="192.168.10.10:6443"]').fill("10.0.0.68:6443");
     await page.locator('input[placeholder="auto"]').fill("ens18");
     await page.locator('input[placeholder="192.168.10.50:5000/rtkk"]').fill("10.0.0.10/rtkk");
 
-    await page.locator("main button", { hasText: "保存配置" }).click();
+    await page.locator("main button", { hasText: "保存配置" }).first().click();
     await waitPageSettled(page);
 
     await page.getByTestId("manage-ssh-key-btn").click();
@@ -451,7 +499,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await expect(caDialog).toBeHidden();
     await expect(page.getByTestId("manage-registry-ca-btn")).toContainText("已托管");
 
-    // 3. Preview rendered templates via drawer (no standalone top-level Templates menu)
+    // 3. Preview rendered templates via drawer
     await page.locator("main button", { hasText: "预览渲染" }).click();
     const previewDrawer = page.locator('[data-scope="dialog"][data-part="content"]');
     await expect(previewDrawer).toBeVisible();
@@ -461,14 +509,15 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await page.keyboard.press("Escape");
     await expect(previewDrawer).toBeHidden();
 
-    // 4. Certificates & Backups tab defaults to live cluster cert management
-    await page.getByRole("tab", { name: "证书与备份" }).click();
+    // 4. Certificates & Backups flat page (0 sub-tabs, online certs + backups stacked, PKI drawer)
+    await page.locator('aside button[data-nav-item="cluster_certs"]').click();
     await waitPageSettled(page);
     await expect(page.getByTestId("live-cluster-certs-section")).toBeVisible();
+    await expect(page.getByTestId("cluster-backups-section")).toBeVisible();
     await expect(page.locator("main button", { hasText: "滚动续期" })).toBeVisible();
 
-    // 5. Deploy & Ops tab clean toolbar + parametric Cleanup Dialog keyboard/mode/phrase/375px verification
-    await page.getByRole("tab", { name: "部署运维" }).click();
+    // 5. Deploy & Ops flat page clean toolbar + parametric Cleanup Dialog
+    await page.locator('aside button[data-nav-item="cluster_deploy"]').click();
     await waitPageSettled(page);
     await expect(page.locator("main button", { hasText: "部署集群" })).toBeVisible();
     await expect(page.locator("main button", { hasText: "优化加固" })).toBeVisible();

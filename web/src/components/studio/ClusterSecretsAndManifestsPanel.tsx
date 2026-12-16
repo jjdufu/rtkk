@@ -220,8 +220,8 @@ export function ClusterManifestsPanel({ clusterId }: ClusterManifestsPanelProps)
         </div>
 
         <div className="flex flex-wrap items-center gap-6">
-          <Switch checked={enabled} onChange={setEnabled} label="启用" />
-          <Switch checked={isTemplate} onChange={setIsTemplate} label="gtmpl 模板渲染" />
+          <Switch inline checked={enabled} onChange={setEnabled} label="启用" />
+          <Switch inline checked={isTemplate} onChange={setIsTemplate} label="gtmpl 模板渲染" />
         </div>
 
         <div>

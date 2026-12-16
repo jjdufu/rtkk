@@ -12,16 +12,13 @@
 
 ---
 
-## 2. 多集群六大工作区信息架构
+## 2. 多集群工作区信息架构
 
-1. **全局集群上下文与切换器**：`src/hooks/useActiveCluster.tsx` 持久化当前活跃 `cluster_id`；顶栏 `src/components/ClusterSwitcher.tsx` 基于 `@ark-ui/react` 提供多集群切换、`新建集群`、`导入配置`（`inventory.yaml`）、`克隆集群` 与 `删除集群`。
-2. **六大托管工作区路由**：
-   - `/overview`（`集群总览`）：多集群态势卡片、当前集群 12 项基础设施健康探针网格、定时巡检策略及 `优化加固` 标签联动；
-   - `/studio`（`集群配置`）：节点拓扑、基础参数、Master/Worker/etcd 角色分档（`role_vars`）、SSH 私钥与私库 CA 密文托管、自定义清单编辑器及双栏修订对比回滚；
-   - `/templates`（`模板预览`）：目标节点切换、内置 `.gtmpl` / `images.yaml` / 自定义清单实时渲染与 SHA256 摘要；
-   - `/artifacts`（`制品与私库`）：全局共享 `<data_dir>/downloads/` 读写锁状态、流式 `上传制品`、`拉取制品`、私库探测/同步与 Harbor 透明镜像治理；
-   - `/operations`（`部署与运维`）：`部署集群` / `优化加固` / `扩容节点` / `缩容节点` / `清理集群` 五大动作卡片、SSE 实时事件流、节点任务矩阵与失败任务 `stderr` 定位器；
-   - `/pki`（`证书与备份`）：SQLite 证书有效期倒计时、`签发证书` / `校验链`、加密快照清单与 `下载归档` / `导出凭据`。
+1. **分组扁平导航**：`src/modules/registry.ts` 按三大业务分组声明 11 项侧栏直达入口，全站主业务页面零二级嵌套 Tab：
+   - **集群运维**：`集群管理`（`/clusters`）、`概览巡检`（`/clusters/:id`）、`节点拓扑`（`/clusters/:id/nodes`）、`集群参数`（`/clusters/:id/config`）、`部署运维`（`/clusters/:id/deploy`）、`证书与备份`（`/clusters/:id/certs`）；
+   - **离线资产**：`安装包缓存`（`/packages`）、`容器镜像`（`/images`）；
+   - **平台中心**：`任务记录`（`/jobs` 与 `/jobs/:id`）、`下载源`（`/sources`）、`编排脚本`（`/assets`）。
+2. **顶栏集群切换器与抽屉收纳**：7 个集群上下文页面在顶栏标题右侧展示 Ark UI 集群下拉切换器（URL 与 `activeClusterId` 同步）；`YAML 源码`、`自定义清单`、`预览渲染` 与 `托管 PKI` 统一以右侧抽屉按需展开。
 
 ---
 
