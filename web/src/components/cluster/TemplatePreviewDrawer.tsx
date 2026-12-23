@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, RefreshCw, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, XCircle } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiClientError } from "../../lib/api/client";
 import { renderHostTemplates, type RenderedTemplateFile } from "../../lib/api/templates";
@@ -86,6 +86,7 @@ export function TemplatePreviewDrawer({
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="w-full sm:w-72">
             <Select
+              size="sm"
               ariaLabel="目标节点"
               value={selectedHost}
               options={hostOptions}
@@ -111,15 +112,6 @@ export function TemplatePreviewDrawer({
               }
             >
               复制
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<RefreshCw size={13} />}
-              disabled={!selectedHost || rendering}
-              onClick={() => void runRender(selectedHost)}
-            >
-              重新渲染
             </Button>
           </div>
         </div>

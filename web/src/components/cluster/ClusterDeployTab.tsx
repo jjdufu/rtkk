@@ -4,10 +4,8 @@ import {
   Clock,
   Download,
   Loader2,
-  MoreHorizontal,
   Play,
   Plus,
-  RefreshCw,
   Server,
   ShieldAlert,
   Trash2,
@@ -39,12 +37,12 @@ import {
   jobStatusLabel,
 } from "../../lib/jobLabels";
 import { buildJobPath } from "../../modules/registry";
-import { Button, IconButton } from "../primitives/Button";
+import { Button } from "../primitives/Button";
 import { Checkbox } from "../primitives/Checkbox";
+import { ClusterSelector } from "../primitives/ClusterSelector";
 import { ConfirmModal } from "../primitives/ConfirmModal";
 import { DataTable, type DataTableColumn } from "../primitives/DataTable";
 import { Dialog } from "../primitives/Dialog";
-import { DropdownMenu } from "../primitives/DropdownMenu";
 import { StateView } from "../primitives/StateView";
 import { Switch } from "../primitives/Switch";
 import { useToast } from "../primitives/Toast";
@@ -52,6 +50,7 @@ import { useToast } from "../primitives/Toast";
 export interface ClusterDeployTabProps {
   clusterId: string;
   clusterName: string;
+  onSelectCluster: (clusterId: string) => void;
   onNavigate: (path: string) => void;
   initialHardenTags: string[];
   onConsumeInitialHardenTags: () => void;
@@ -79,6 +78,7 @@ function StatusIcon({ status }: { status: JobStatus }) {
 export function ClusterDeployTab({
   clusterId,
   clusterName,
+  onSelectCluster,
   onNavigate,
   initialHardenTags,
   onConsumeInitialHardenTags,
@@ -404,6 +404,21 @@ export function ClusterDeployTab({
   const actionButtons = (
     <>
       <Button
+        variant="danger"
+        size="sm"
+        data-testid="deploy-cleanup-btn"
+        icon={<ShieldAlert size={13} />}
+        disabled={submitting}
+        onClick={openCleanupDialog}
+      >
+        清理集群
+      </Button>
+      <span
+        aria-hidden="true"
+        className="hidden sm:block h-4 w-px mx-0.5 shrink-0"
+        style={{ backgroundColor: "var(--border)" }}
+      />
+      <Button
         variant="secondary"
         size="sm"
         icon={<Wrench size={13} />}
@@ -434,36 +449,19 @@ export function ClusterDeployTab({
       >
         部署集群
       </Button>
-      <DropdownMenu
-        trigger={
-          <IconButton size="sm" aria-label="更多运维操作" title="更多运维操作">
-            <MoreHorizontal size={14} />
-          </IconButton>
-        }
-        items={[
-          {
-            key: "cleanup",
-            label: "清理集群",
-            icon: <ShieldAlert size={13} />,
-            danger: true,
-            disabled: submitting,
-            onSelect: openCleanupDialog,
-          },
-        ]}
-      />
-      <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadContext()}>
-        <RefreshCw size={13} />
-      </IconButton>
     </>
   );
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
-          集群运维记录 · 共 {jobs.length} 条
-        </span>
-        <div className="flex flex-wrap items-center gap-1.5">{actionButtons}</div>
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <ClusterSelector clusterId={clusterId} onSelect={onSelectCluster} />
+          <span className="text-xs font-mono-code tabular-nums shrink-0" style={{ color: "var(--text-muted)" }}>
+            共 {jobs.length} 条记录
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">{actionButtons}</div>
       </div>
 
       {runningJob ? (

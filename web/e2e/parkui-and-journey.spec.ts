@@ -194,19 +194,22 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await createClusterViaList(page, "e2e-alpha");
     await createClusterViaList(page, "e2e-beta", { blankVersions: true });
 
-    // Verify Cmd+K searches managed clusters and navigates directly to cluster overview
-    const cmdPaletteBtn = page.locator('header button[aria-label="快捷导航"]');
-    await cmdPaletteBtn.focus();
-    await expect(cmdPaletteBtn).toBeFocused();
-    await page.keyboard.press("Enter");
-    const paletteDialog = page.locator('[data-scope="dialog"][data-part="content"]');
-    await expect(paletteDialog).toBeVisible();
-    await paletteDialog.locator("input").fill("e2e-alpha");
-    await paletteDialog.locator("button", { hasText: "e2e-alpha" }).click();
-    await expect(paletteDialog).toBeHidden();
+    // Verify toolbar ClusterSelector switches between managed clusters cleanly
+    await page.locator('aside button[data-nav-item="cluster_overview"]').click();
     await expect(page).toHaveURL(/\/clusters\/[^/]+$/);
     await waitPageSettled(page);
-    await expect(page.getByTestId("topbar-cluster-switcher")).toContainText("e2e-alpha");
+    const switcherTrigger = page
+      .getByTestId("cluster-page-switcher")
+      .locator('[data-scope="select"][data-part="trigger"]');
+    await expect(switcherTrigger).toContainText("e2e-beta");
+    await switcherTrigger.click();
+    await page
+      .locator('[data-scope="select"][data-part="content"]:not([hidden]) [data-scope="select"][data-part="item"]', {
+        hasText: "e2e-alpha",
+      })
+      .click();
+    await waitPageSettled(page);
+    await expect(switcherTrigger).toContainText("e2e-alpha");
 
     // Visit all 11 flat sidebar routes and assert zero native <select> and zero page-level tablist
     for (const route of SIDEBAR_ITEMS) {
@@ -392,7 +395,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
 
         const targets: ReadonlyArray<{ name: string; selector: string }> = [
           { name: "primary-button", selector: 'main [data-park-button="primary"]' },
-          { name: "text-input", selector: "main input.park-input" },
+          { name: "text-input", selector: '[data-scope="dialog"][data-part="content"] input.park-input' },
           { name: "sidebar-active-item", selector: 'aside button[aria-current="page"]' },
           { name: "dialog-title", selector: '[data-scope="dialog"][data-part="title"]' },
         ];
@@ -522,10 +525,8 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await expect(page.locator("main button", { hasText: "部署集群" })).toBeVisible();
     await expect(page.locator("main button", { hasText: "优化加固" })).toBeVisible();
 
-    await page.locator('main button[aria-label="更多运维操作"]').click();
-    const opsMenu = page.locator('[data-scope="menu"][data-part="content"]:not([hidden])');
-    await expect(opsMenu).toBeVisible();
-    await opsMenu.locator('[data-scope="menu"][data-part="item"]', { hasText: "清理集群" }).click();
+    await expect(page.getByTestId("deploy-cleanup-btn")).toBeVisible();
+    await page.getByTestId("deploy-cleanup-btn").click();
     const cleanupDialog = page.locator('[data-scope="dialog"][data-part="content"]');
     await expect(cleanupDialog).toBeVisible();
     await expect(cleanupDialog.locator("button", { hasText: "标准模式" })).toHaveAttribute("data-active", "true");

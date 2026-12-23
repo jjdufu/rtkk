@@ -64,9 +64,7 @@ function AuthenticatedConsole({
     <AppShell
       activeRouteKey={resolved.entry.key}
       pageTitle={resolved.entry.label}
-      showClusterSwitcher={Boolean(resolved.entry.clusterAware)}
       selectedClusterId={effectiveClusterId}
-      onSelectCluster={handleSelectCluster}
       authInfo={authInfo}
       activeJobsCount={activeJobsCount}
       onNavigate={(p) => onNavigate(p)}
@@ -87,12 +85,23 @@ function AuthenticatedConsole({
         <ClusterWorkspacePage
           clusterId={effectiveClusterId}
           activeTab={resolved.clusterTab}
+          onSelectCluster={handleSelectCluster}
           onNavigate={(p) => onNavigate(p)}
         />
       ) : resolved.entry.key === "packages" ? (
-        <ArtifactsPage mode="packages" dataDir={authInfo.data_dir} onNavigate={(p) => onNavigate(p)} />
+        <ArtifactsPage
+          mode="packages"
+          dataDir={authInfo.data_dir}
+          onSelectCluster={handleSelectCluster}
+          onNavigate={(p) => onNavigate(p)}
+        />
       ) : resolved.entry.key === "images" ? (
-        <ArtifactsPage mode="images" dataDir={authInfo.data_dir} onNavigate={(p) => onNavigate(p)} />
+        <ArtifactsPage
+          mode="images"
+          dataDir={authInfo.data_dir}
+          onSelectCluster={handleSelectCluster}
+          onNavigate={(p) => onNavigate(p)}
+        />
       ) : resolved.entry.key === "sources" ? (
         <SettingsPage mode="sources" />
       ) : resolved.entry.key === "assets" ? (

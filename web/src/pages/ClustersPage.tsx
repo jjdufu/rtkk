@@ -1,27 +1,26 @@
 import {
-  Activity,
-  Clock,
   Copy,
   Download,
   FileUp,
   MoreHorizontal,
-  Package,
   Plus,
-  RefreshCw,
-  Search,
-  Server,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Button, IconButton } from "../components/primitives/Button";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Button } from "../components/primitives/Button";
+import { ConfirmModal } from "../components/primitives/ConfirmModal";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
 import { DropdownMenu } from "../components/primitives/DropdownMenu";
-import { PageToolbar } from "../components/primitives/PageToolbar";
 import { StateView } from "../components/primitives/StateView";
+import { useToast } from "../components/primitives/Toast";
 import { useActiveCluster } from "../hooks/useActiveCluster";
 import { fetchSystemOverview, type SystemOverviewResponse } from "../lib/api/auth";
 import { ApiClientError } from "../lib/api/client";
-import { triggerClusterConfigExport, type ClusterRecord } from "../lib/api/clusters";
+import {
+  deleteCluster,
+  triggerClusterConfigExport,
+  type ClusterRecord,
+} from "../lib/api/clusters";
 import { clusterStatusLabel } from "../lib/api/enums";
 import { formatBytes, formatTimestampMs } from "../lib/format";
 import { buildClusterPath } from "../modules/registry";
@@ -45,65 +44,8 @@ function clusterStatusBadgeClass(status: ClusterRecord["status"]): string {
   }
 }
 
-function KpiCard({
-  label,
-  value,
-  unit,
-  hint,
-  icon,
-  tone = "neutral",
-}: {
-  label: string;
-  value: string;
-  unit?: string;
-  hint: string;
-  icon: ReactNode;
-  tone?: "primary" | "success" | "warning" | "neutral";
-}) {
-  const toneStyle =
-    tone === "primary"
-      ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
-      : tone === "success"
-        ? { backgroundColor: "var(--status-ok-bg)", color: "var(--status-ok-fg)" }
-        : tone === "warning"
-          ? { backgroundColor: "var(--status-warn-bg)", color: "var(--status-warn-fg)" }
-          : { backgroundColor: "var(--muted)", color: "var(--text-muted)" };
-
-  return (
-    <div className="park-card p-3.5 flex flex-col justify-between gap-1.5 min-h-[92px] min-w-0">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
-          {label}
-        </span>
-        <span
-          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
-          style={toneStyle}
-        >
-          {icon}
-        </span>
-      </div>
-      <div className="flex items-baseline gap-1 min-w-0">
-        <span className="text-xl font-semibold font-mono-code tabular-nums tracking-tight truncate">
-          {value}
-        </span>
-        {unit ? (
-          <span className="text-[11px] shrink-0" style={{ color: "var(--text-muted)" }}>
-            {unit}
-          </span>
-        ) : null}
-      </div>
-      <div
-        className="text-[11px] font-mono-code tabular-nums truncate"
-        style={{ color: "var(--text-muted)" }}
-        title={hint}
-      >
-        {hint}
-      </div>
-    </div>
-  );
-}
-
 export function ClustersPage({ onNavigate }: ClustersPageProps) {
+  const { pushToast } = useToast();
   const {
     clusters,
     setActiveClusterId,
@@ -114,15 +56,17 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
     setDeleteTarget,
   } = useActiveCluster();
 
-  const openCluster = (clusterId: string, tab: "overview" | "nodes" | "config" | "deploy" | "certs" = "overview") => {
+  const openCluster = (clusterId: string) => {
     setActiveClusterId(clusterId);
-    onNavigate(buildClusterPath(clusterId, tab));
+    onNavigate(buildClusterPath(clusterId));
   };
 
   const [data, setData] = useState<SystemOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchDeleting, setBatchDeleting] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -141,13 +85,100 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
     void loadOverview();
   }, [loadOverview, clusters.length]);
 
-  const rows = (data?.clusters ?? clusters).filter((c) => {
-    const q = query.trim().toLowerCase();
-    if (!q) {
-      return true;
+  const allClusters = useMemo(() => data?.clusters ?? clusters, [data, clusters]);
+
+  useEffect(() => {
+    const validIds = new Set(allClusters.map((c) => c.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) {
+        return prev;
+      }
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [allClusters]);
+
+  const rows = allClusters;
+
+  const selectedClusters = useMemo(
+    () => allClusters.filter((c) => selectedIds.has(c.id)),
+    [allClusters, selectedIds],
+  );
+
+  const handleBatchExport = () => {
+    if (selectedClusters.length === 0) {
+      return;
     }
-    return c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q);
-  });
+    selectedClusters.forEach((cluster, idx) => {
+      if (idx === 0) {
+        triggerClusterConfigExport(cluster.id, "yaml");
+      } else {
+        window.setTimeout(() => triggerClusterConfigExport(cluster.id, "yaml"), idx * 180);
+      }
+    });
+    if (selectedClusters.length > 1) {
+      pushToast("info", `已触发导出 ${selectedClusters.length} 份集群配置`);
+    }
+  };
+
+  const handleBatchClone = () => {
+    const target = selectedClusters[0];
+    if (selectedClusters.length !== 1 || !target) {
+      return;
+    }
+    setCloneTarget(target);
+  };
+
+  const handleHeaderDelete = () => {
+    if (selectedClusters.length === 0) {
+      return;
+    }
+    if (selectedClusters.length === 1 && selectedClusters[0]) {
+      setDeleteTarget(selectedClusters[0]);
+      return;
+    }
+    setBatchDeleteOpen(true);
+  };
+
+  const handleConfirmBatchDelete = async () => {
+    if (selectedClusters.length === 0) {
+      return;
+    }
+    setBatchDeleting(true);
+    let deletedCount = 0;
+    const failedNames: string[] = [];
+    try {
+      for (const cluster of selectedClusters) {
+        try {
+          await deleteCluster(cluster.id);
+          deletedCount += 1;
+        } catch {
+          failedNames.push(cluster.name);
+        }
+      }
+      setBatchDeleteOpen(false);
+      setSelectedIds(new Set());
+      await Promise.all([refreshClusters(), loadOverview()]);
+      if (failedNames.length > 0) {
+        pushToast(
+          "error",
+          `已删除 ${deletedCount} 个，失败 ${failedNames.length} 个（${failedNames.join(", ")}）`,
+        );
+      } else {
+        pushToast("success", `已删除 ${deletedCount} 个集群`);
+      }
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
 
   const columns: DataTableColumn<ClusterRecord>[] = [
     {
@@ -240,30 +271,9 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
             }
             items={[
               {
-                key: "nodes",
-                label: "节点拓扑",
-                onSelect: () => openCluster(cluster.id, "nodes"),
-              },
-              {
-                key: "config",
-                label: "集群参数",
-                onSelect: () => openCluster(cluster.id, "config"),
-              },
-              {
-                key: "deploy",
-                label: "部署运维",
-                onSelect: () => openCluster(cluster.id, "deploy"),
-              },
-              {
-                key: "certs",
-                label: "证书与备份",
-                onSelect: () => openCluster(cluster.id, "certs"),
-              },
-              {
                 key: "export",
                 label: "导出配置",
                 icon: <Download size={13} />,
-                dividerBefore: true,
                 onSelect: () => triggerClusterConfigExport(cluster.id, "yaml"),
               },
               {
@@ -300,107 +310,227 @@ export function ClustersPage({ onNavigate }: ClustersPageProps) {
 
   return (
     <div className="space-y-4 w-full min-w-0 flex-1 flex flex-col">
-      <PageToolbar
-        left={
-          <div className="relative w-full sm:w-64">
-            <Search
-              size={13}
-              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              id="clusters-search-input"
-              name="clusters_search"
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="prod-k8s-01"
-              aria-label="搜索集群"
-              className="park-input w-full pl-8"
-            />
-          </div>
-        }
-        right={
-          <>
-            <Button
-              variant="secondary"
-              size="md"
-              icon={<FileUp size={13} />}
-              onClick={() => setImportModalOpen(true)}
-            >
-              导入配置
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              icon={<Plus size={14} />}
-              onClick={() => setCreateModalOpen(true)}
-              data-testid="overview-create-cluster-btn"
-            >
-              新建集群
-            </Button>
-            <IconButton
-              size="md"
-              aria-label="刷新"
-              title="刷新"
-              onClick={() => {
-                void loadOverview();
-                void refreshClusters();
-              }}
-            >
-              <RefreshCw size={14} />
-            </IconButton>
-          </>
-        }
-      />
-
       <StateView loading={loading} error={error} onRetry={() => void loadOverview()}>
         {data ? (
-          <div className="space-y-5">
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-              <KpiCard
-                label="纳管集群"
-                value={String(data.clusters_total)}
-                unit="个"
-                hint={`已就绪 ${configuredClustersCount} · 草稿 ${data.status_counts.draft}`}
-                icon={<Server size={14} />}
-                tone="primary"
-              />
-              <KpiCard
-                label="健康集群"
-                value={String(data.status_counts.healthy)}
-                unit="个"
-                hint={`降级 ${data.status_counts.degraded} · 异常 ${data.status_counts.error}`}
-                icon={<Activity size={14} />}
-                tone={data.status_counts.error > 0 ? "warning" : "success"}
-              />
-              <KpiCard
-                label="共享制品缓存"
-                value={`${artifactsReady} / ${artifactsTotal}`}
-                unit="项"
-                hint={`镜像 ${data.downloads.images_ready} · ${formatBytes(data.downloads.total_bytes)}`}
-                icon={<Package size={14} />}
-                tone={data.artifacts_lock.writing ? "warning" : "primary"}
-              />
-              <KpiCard
-                label="运行中任务"
-                value={String(activeJobs)}
-                unit="项"
-                hint={`最近任务 ${data.recent_jobs.length} 条`}
-                icon={<Clock size={14} />}
-                tone={activeJobs > 0 ? "warning" : "primary"}
-              />
-            </div>
+          <div className="space-y-4">
+            <section
+              aria-label="平台概览指标"
+              className="park-card grid grid-cols-2 lg:grid-cols-4 overflow-hidden"
+            >
+              <div
+                className="px-4 py-3.5 flex flex-col justify-between gap-1.5 min-w-0 border-b border-r lg:border-b-0"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  纳管集群
+                </div>
+                <div className="min-h-[26px] flex items-baseline gap-1 font-mono-code tabular-nums">
+                  <span className="text-[20px] leading-none font-semibold tracking-tight">
+                    {data.clusters_total}
+                  </span>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    个
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums truncate"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  已就绪 {configuredClustersCount} · 草稿 {data.status_counts.draft}
+                </div>
+              </div>
 
-            <DataTable
-              rows={rows}
-              getRowKey={(c) => c.id}
-              columns={columns}
-              emptyText="暂无纳管集群"
-            />
+              <div
+                className="px-4 py-3.5 flex flex-col justify-between gap-1.5 min-w-0 border-b lg:border-b-0 lg:border-r"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  健康集群
+                </div>
+                <div className="min-h-[26px] flex items-baseline gap-1 font-mono-code tabular-nums">
+                  <span
+                    className="text-[20px] leading-none font-semibold tracking-tight"
+                    style={{
+                      color:
+                        data.status_counts.error > 0
+                          ? "var(--status-err-fg)"
+                          : data.status_counts.healthy > 0
+                            ? "var(--status-ok-fg)"
+                            : "var(--text)",
+                    }}
+                  >
+                    {data.status_counts.healthy}
+                  </span>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    个
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums truncate"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  降级 {data.status_counts.degraded} · 异常 {data.status_counts.error}
+                </div>
+              </div>
+
+              <div
+                className="px-4 py-3.5 flex flex-col justify-between gap-1.5 min-w-0 border-r"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  共享制品缓存
+                </div>
+                <div className="min-h-[26px] flex items-baseline gap-1 font-mono-code tabular-nums">
+                  <span className="text-[20px] leading-none font-semibold tracking-tight">
+                    {artifactsReady} / {artifactsTotal}
+                  </span>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    项
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums truncate"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  镜像 {data.downloads.images_ready} · {formatBytes(data.downloads.total_bytes)}
+                </div>
+              </div>
+
+              <div className="px-4 py-3.5 flex flex-col justify-between gap-1.5 min-w-0">
+                <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  运行中任务
+                </div>
+                <div className="min-h-[26px] flex items-baseline gap-1 font-mono-code tabular-nums">
+                  <span
+                    className="text-[20px] leading-none font-semibold tracking-tight"
+                    style={{ color: activeJobs > 0 ? "var(--status-warn-fg)" : "var(--text)" }}
+                  >
+                    {activeJobs}
+                  </span>
+                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    项
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] font-mono-code tabular-nums truncate"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  最近任务 {data.recent_jobs.length} 条
+                </div>
+              </div>
+            </section>
+
+            <section aria-label="集群列表" className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className="text-xs font-mono-code tabular-nums shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  共 {rows.length} 个集群
+                  {selectedClusters.length > 0 ? (
+                    <span style={{ color: "var(--xblue)" }}>
+                      {" "}
+                      · 已选 {selectedClusters.length}
+                    </span>
+                  ) : null}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download size={13} />}
+                    disabled={selectedClusters.length === 0}
+                    onClick={handleBatchExport}
+                    data-testid="clusters-batch-export-btn"
+                  >
+                    {selectedClusters.length > 1
+                      ? `导出配置 (${selectedClusters.length})`
+                      : "导出配置"}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Copy size={13} />}
+                    disabled={selectedClusters.length !== 1}
+                    onClick={handleBatchClone}
+                    data-testid="clusters-batch-clone-btn"
+                  >
+                    克隆集群
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon={<Trash2 size={13} />}
+                    disabled={selectedClusters.length === 0}
+                    onClick={handleHeaderDelete}
+                    data-testid="clusters-batch-delete-btn"
+                  >
+                    {selectedClusters.length > 1
+                      ? `删除集群 (${selectedClusters.length})`
+                      : "删除集群"}
+                  </Button>
+                  <span
+                    aria-hidden="true"
+                    className="hidden sm:block h-4 w-px mx-0.5 shrink-0"
+                    style={{ backgroundColor: "var(--border)" }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<FileUp size={13} />}
+                    onClick={() => setImportModalOpen(true)}
+                  >
+                    导入配置
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<Plus size={13} />}
+                    onClick={() => setCreateModalOpen(true)}
+                    data-testid="overview-create-cluster-btn"
+                  >
+                    新建集群
+                  </Button>
+                </div>
+              </div>
+
+              <DataTable
+                rows={rows}
+                getRowKey={(c) => c.id}
+                columns={columns}
+                selection={{
+                  selectedKeys: selectedIds,
+                  onChangeSelectedKeys: setSelectedIds,
+                }}
+                emptyText="暂无纳管集群"
+              />
+            </section>
           </div>
         ) : null}
       </StateView>
+
+      <ConfirmModal
+        open={batchDeleteOpen}
+        onOpenChange={setBatchDeleteOpen}
+        title={`批量删除集群 (${selectedClusters.length})`}
+        consequence={
+          <div className="space-y-2">
+            <div>将从数据库永久移除以下集群的配置修订、加密凭据、证书与备份记录，操作不可恢复：</div>
+            <div className="flex flex-wrap gap-1.5">
+              {selectedClusters.map((c) => (
+                <span key={c.id} className="park-badge font-mono-code">
+                  {c.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        }
+        confirmLabel="删除"
+        cancelLabel="取消"
+        danger
+        busy={batchDeleting}
+        onConfirm={() => void handleConfirmBatchDelete()}
+      />
     </div>
   );
 }

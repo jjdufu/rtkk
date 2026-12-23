@@ -4,9 +4,7 @@ import {
   CheckCircle2,
   Download,
   KeyRound,
-  RefreshCw,
   RotateCw,
-  Search,
   ShieldCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -28,8 +26,9 @@ import {
   type VerifyCertificateResponse,
 } from "../../lib/api/pki";
 import { formatBytes, formatTimestampMs } from "../../lib/format";
-import { Button, IconButton } from "../primitives/Button";
+import { Button } from "../primitives/Button";
 import { Checkbox } from "../primitives/Checkbox";
+import { ClusterSelector } from "../primitives/ClusterSelector";
 import { DataTable, type DataTableColumn } from "../primitives/DataTable";
 import { Dialog } from "../primitives/Dialog";
 import { Drawer } from "../primitives/Drawer";
@@ -39,6 +38,7 @@ import { useToast } from "../primitives/Toast";
 
 export interface ClusterCertsTabProps {
   cluster: ClusterRecord;
+  onSelectCluster: (clusterId: string) => void;
   onRenewStarted: (jobId: string) => void;
 }
 
@@ -82,7 +82,11 @@ function liveStatusBadgeClass(status: LiveCertStatus): string {
   }
 }
 
-export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProps) {
+export function ClusterCertsTab({
+  cluster,
+  onSelectCluster,
+  onRenewStarted,
+}: ClusterCertsTabProps) {
   const { pushToast } = useToast();
   const [pkiDrawerOpen, setPkiDrawerOpen] = useState(false);
   const [certs, setCerts] = useState<CertificateItem[]>([]);
@@ -92,7 +96,6 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
 
   const [liveData, setLiveData] = useState<LiveClusterCertsResponse | null>(null);
   const [scanningLive, setScanningLive] = useState(false);
-  const [backupQuery, setBackupQuery] = useState("");
   const [backupCategory, setBackupCategory] = useState("__all__");
 
   const [renewOpen, setRenewOpen] = useState(false);
@@ -382,22 +385,13 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
     return [{ value: "__all__", label: "全部分类" }, ...cats.map((c) => ({ value: c, label: c }))];
   }, [backups]);
 
-  const filteredBackups = useMemo(() => {
-    const q = backupQuery.trim().toLowerCase();
-    return backups.filter((b) => {
-      if (backupCategory !== "__all__" && b.category !== backupCategory) {
-        return false;
-      }
-      if (!q) {
-        return true;
-      }
-      return (
-        b.node_ip.toLowerCase().includes(q) ||
-        b.rel_path.toLowerCase().includes(q) ||
-        b.category.toLowerCase().includes(q)
-      );
-    });
-  }, [backups, backupCategory, backupQuery]);
+  const filteredBackups = useMemo(
+    () =>
+      backupCategory === "__all__"
+        ? backups
+        : backups.filter((b) => b.category === backupCategory),
+    [backups, backupCategory],
+  );
 
   const hasKubeconfig = backups.some((b) => b.category === "kubeconfig");
 
@@ -405,10 +399,11 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
-          className="flex flex-wrap items-center gap-2.5 text-xs font-mono-code tabular-nums"
+          className="flex flex-wrap items-center gap-2.5 text-xs font-mono-code tabular-nums min-w-0"
           style={{ color: "var(--text-muted)" }}
         >
-          <span className="font-sans text-sm font-semibold" style={{ color: "var(--text)" }}>
+          <ClusterSelector clusterId={cluster.id} onSelect={onSelectCluster} />
+          <span className="font-sans text-sm font-semibold shrink-0" style={{ color: "var(--text)" }}>
             在线节点证书
           </span>
           {liveData ? (
@@ -439,16 +434,7 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
             托管 PKI ({certs.length})
           </Button>
           <Button
-            variant={liveData ? "secondary" : "primary"}
-            size="sm"
-            icon={<Activity size={13} />}
-            disabled={scanningLive || !cluster.configured}
-            onClick={() => void handleScanLive()}
-          >
-            {scanningLive ? "扫描中…" : "扫描节点证书"}
-          </Button>
-          <Button
-            variant={liveData ? "primary" : "secondary"}
+            variant="secondary"
             size="sm"
             icon={<RotateCw size={13} />}
             disabled={!cluster.configured}
@@ -456,9 +442,15 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
           >
             滚动续期
           </Button>
-          <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadAll()}>
-            <RefreshCw size={13} />
-          </IconButton>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Activity size={13} />}
+            disabled={scanningLive || !cluster.configured}
+            onClick={() => void handleScanLive()}
+          >
+            {scanningLive ? "扫描中…" : "扫描节点证书"}
+          </Button>
         </div>
       </div>
 
@@ -513,35 +505,19 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
 
           <section className="space-y-3" data-testid="cluster-backups-section">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold">节点备份与凭据</span>
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-sm font-semibold shrink-0">节点备份与凭据</span>
                 <span
-                  className="text-xs tabular-nums font-mono-code"
+                  className="text-xs tabular-nums font-mono-code shrink-0"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {filteredBackups.length} / {backups.length}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <div className="relative w-44 sm:w-52">
-                  <Search
-                    size={13}
-                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-                    style={{ color: "var(--text-muted)" }}
-                  />
-                  <input
-                    id="certs-backup-search"
-                    name="certs_backup_search"
-                    type="search"
-                    value={backupQuery}
-                    onChange={(e) => setBackupQuery(e.target.value)}
-                    placeholder="192.168.26.31 / ca.crt"
-                    aria-label="筛选备份"
-                    className="park-input w-full h-7 text-xs pl-8"
-                  />
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <div className="w-28">
                   <Select
+                    size="sm"
                     ariaLabel="分类筛选"
                     value={backupCategory}
                     options={backupCategoryOptions}
@@ -654,7 +630,7 @@ export function ClusterCertsTab({ cluster, onRenewStarted }: ClusterCertsTabProp
                   type="button"
                   data-active={renewValidity === p.value ? "true" : "false"}
                   onClick={() => setRenewValidity(p.value)}
-                  className="rtkk-chip"
+                  className="rtkk-chip h-6 px-2 text-[11px]"
                 >
                   {p.label}
                 </button>

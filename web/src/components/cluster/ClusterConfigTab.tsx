@@ -1,6 +1,5 @@
 import {
   Activity,
-  CheckCircle2,
   Code2,
   Copy,
   FileCode2,
@@ -9,10 +8,8 @@ import {
   KeyRound,
   Layers,
   Plus,
-  RefreshCw,
   RotateCcw,
   Save,
-  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -28,9 +25,7 @@ import {
   putClusterRegistryCa,
   putClusterSshKey,
   saveClusterConfig,
-  validateClusterConfig,
   type ClusterConfigWritePayload,
-  type DerivedClusterVars,
   type HostProbeResult,
 } from "../../lib/api/clusters";
 import {
@@ -43,8 +38,9 @@ import {
 import { fetchArtifactSources, type RecommendedVersions } from "../../lib/api/settings";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { expandIpv4Range } from "../../lib/format";
-import { Button, IconButton } from "../primitives/Button";
+import { Button } from "../primitives/Button";
 import { Checkbox } from "../primitives/Checkbox";
+import { ClusterSelector } from "../primitives/ClusterSelector";
 import { ConfirmModal } from "../primitives/ConfirmModal";
 import { DataTable, type DataTableColumn } from "../primitives/DataTable";
 import { Dialog } from "../primitives/Dialog";
@@ -59,6 +55,7 @@ import { TemplatePreviewDrawer } from "./TemplatePreviewDrawer";
 export interface ClusterConfigTabProps {
   clusterId: string;
   view: "nodes" | "config";
+  onSelectCluster: (clusterId: string) => void;
   onClusterMutated: () => Promise<void>;
 }
 
@@ -185,6 +182,7 @@ function cloneDeepRecord(obj: Record<string, unknown>): Record<string, unknown> 
 export function ClusterConfigTab({
   clusterId,
   view,
+  onSelectCluster,
   onClusterMutated,
 }: ClusterConfigTabProps) {
   const { pushToast } = useToast();
@@ -198,12 +196,10 @@ export function ClusterConfigTab({
   const [editMode, setEditMode] = useState<"structured" | "yaml">("structured");
   const [yamlDrawerOpen, setYamlDrawerOpen] = useState(false);
   const [manifestsDrawerOpen, setManifestsDrawerOpen] = useState(false);
-  const [derived, setDerived] = useState<DerivedClusterVars | null>(null);
   const [secretFingerprints, setSecretFingerprints] = useState<Record<string, string>>({});
   const [recommendedVersions, setRecommendedVersions] = useState<RecommendedVersions | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
 
-  const [hostSearch, setHostSearch] = useState("");
   const [selectedHosts, setSelectedHosts] = useState<Set<string>>(new Set());
   const [singleAddOpen, setSingleAddOpen] = useState(false);
   const [batchAddOpen, setBatchAddOpen] = useState(false);
@@ -218,7 +214,6 @@ export function ClusterConfigTab({
   const [dirty, setDirty] = useState(false);
 
   const [saving, setSaving] = useState(false);
-  const [validating, setValidating] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeOpen, setProbeOpen] = useState(false);
   const [probeResults, setProbeResults] = useState<HostProbeResult[]>([]);
@@ -249,7 +244,6 @@ export function ClusterConfigTab({
         setConfigured(res.configured);
         setInventoryDoc(res.inventory);
         setRawYaml(res.masked_yaml);
-        setDerived(res.derived);
         setSecretFingerprints(res.secret_fingerprints);
         setWarnings(res.warnings);
         const loadedVars = asRecord(res.inventory["vars"]);
@@ -375,16 +369,6 @@ export function ClusterConfigTab({
       })),
     [hostRows],
   );
-
-  const visibleHostRows = useMemo(() => {
-    const q = hostSearch.trim().toLowerCase();
-    if (!q) {
-      return hostRows;
-    }
-    return hostRows.filter(
-      (r) => r.hostname.toLowerCase().includes(q) || r.ip.toLowerCase().includes(q),
-    );
-  }, [hostRows, hostSearch]);
 
   const readinessMissing = useMemo<string[]>(() => {
     const missing: string[] = [];
@@ -518,31 +502,11 @@ export function ClusterConfigTab({
     return { mode: "structured", inventory: inventoryDoc };
   };
 
-  const handleValidate = async (explicitMode?: "structured" | "yaml") => {
-    setValidating(true);
-    try {
-      const res = await validateClusterConfig(clusterId, buildPayload(explicitMode));
-      setDerived(res.derived);
-      setWarnings(res.warnings);
-      pushToast(
-        "success",
-        res.configured
-          ? `校验通过 (${res.hosts_count} 台节点，已就绪)`
-          : `校验通过 (${res.hosts_count} 台节点，尚有缺项)`,
-      );
-    } catch (err) {
-      pushToast("error", err instanceof ApiClientError ? err.message : "配置校验失败");
-    } finally {
-      setValidating(false);
-    }
-  };
-
   const handleSave = async (explicitMode?: "structured" | "yaml") => {
     setSaving(true);
     try {
       const res = await saveClusterConfig(clusterId, buildPayload(explicitMode));
       setConfigured(res.configured);
-      setDerived(res.derived);
       setSecretFingerprints(res.secret_fingerprints);
       setWarnings(res.warnings);
       await Promise.all([loadConfig(true), onClusterMutated()]);
@@ -789,28 +753,12 @@ export function ClusterConfigTab({
   ];
 
   return (
-    <div className="space-y-3 pb-14">
+    <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         {view === "nodes" ? (
           <>
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <div className="relative w-44 sm:w-56">
-                <Search
-                  size={13}
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-                  style={{ color: "var(--text-muted)" }}
-                />
-                <input
-                  id="cluster-host-search"
-                  name="cluster_host_search"
-                  type="search"
-                  value={hostSearch}
-                  onChange={(e) => setHostSearch(e.target.value)}
-                  placeholder="master-1 / 192.168.26.31"
-                  aria-label="筛选节点"
-                  className="park-input w-full h-7 text-xs pl-8"
-                />
-              </div>
+              <ClusterSelector clusterId={clusterId} onSelect={onSelectCluster} />
               <span className="text-xs font-mono-code tabular-nums shrink-0" style={{ color: "var(--text-muted)" }}>
                 共 {hostRows.length} 台
                 {selectedHosts.size > 0 ? ` · 已选 ${selectedHosts.size}` : ""}
@@ -823,7 +771,7 @@ export function ClusterConfigTab({
               ) : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <Button
                 variant="secondary"
                 size="sm"
@@ -853,39 +801,46 @@ export function ClusterConfigTab({
                     ? `探测 (${selectedHosts.size})`
                     : "探测主机"}
               </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<CheckCircle2 size={13} />}
-                disabled={validating}
-                onClick={() => void handleValidate("structured")}
-              >
-                {validating ? "校验中…" : "校验拓扑"}
-              </Button>
+              <span
+                aria-hidden="true"
+                className="hidden sm:block h-4 w-px mx-0.5 shrink-0"
+                style={{ backgroundColor: "var(--border)" }}
+              />
+              {dirty ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<RotateCcw size={12} />}
+                  disabled={saving}
+                  onClick={() => void loadConfig()}
+                >
+                  放弃
+                </Button>
+              ) : null}
               <Button
                 variant="primary"
                 size="sm"
                 icon={<Save size={13} />}
-                disabled={saving}
+                disabled={saving || !dirty}
                 onClick={() => void handleSave("structured")}
               >
                 {saving ? "保存中…" : "保存配置"}
               </Button>
-              <IconButton size="sm" aria-label="重新加载" title="重新加载" onClick={() => void loadConfig()}>
-                <RefreshCw size={13} />
-              </IconButton>
             </div>
           </>
         ) : (
           <>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className={`park-badge ${configured ? "park-badge-ok" : "park-badge-warn"}`}>
-                {configured ? "配置就绪" : `缺项: ${readinessMissing.join(" / ") || "拓扑未完备"}`}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <ClusterSelector clusterId={clusterId} onSelect={onSelectCluster} />
+              {!configured ? (
+                <span className="park-badge park-badge-warn">
+                  缺项: {readinessMissing.join(" / ") || "拓扑未完备"}
+                </span>
+              ) : null}
               {dirty ? <span className="park-badge park-badge-warn">未保存</span> : null}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <Button
                 variant="secondary"
                 size="sm"
@@ -913,27 +868,31 @@ export function ClusterConfigTab({
               >
                 预览渲染
               </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<CheckCircle2 size={13} />}
-                disabled={validating}
-                onClick={() => void handleValidate("structured")}
-              >
-                {validating ? "校验中…" : "校验拓扑"}
-              </Button>
+              <span
+                aria-hidden="true"
+                className="hidden sm:block h-4 w-px mx-0.5 shrink-0"
+                style={{ backgroundColor: "var(--border)" }}
+              />
+              {dirty ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<RotateCcw size={12} />}
+                  disabled={saving}
+                  onClick={() => void loadConfig()}
+                >
+                  放弃
+                </Button>
+              ) : null}
               <Button
                 variant="primary"
                 size="sm"
                 icon={<Save size={13} />}
-                disabled={saving}
+                disabled={saving || !dirty}
                 onClick={() => void handleSave("structured")}
               >
                 {saving ? "保存中…" : "保存配置"}
               </Button>
-              <IconButton size="sm" aria-label="重新加载" title="重新加载" onClick={() => void loadConfig()}>
-                <RefreshCw size={13} />
-              </IconButton>
             </div>
           </>
         )}
@@ -961,39 +920,16 @@ export function ClusterConfigTab({
 
       <StateView loading={loading} error={error} onRetry={() => void loadConfig()}>
         {view === "nodes" ? (
-          <div className="space-y-3">
-            <DataTable
-              rows={visibleHostRows}
-              getRowKey={(r) => r.hostname}
-              columns={hostColumns}
-              selection={{
-                selectedKeys: selectedHosts,
-                onChangeSelectedKeys: setSelectedHosts,
-              }}
-              emptyText="暂无集群节点"
-            />
-
-            {derived ? (
-              <div className="park-card p-3.5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono-code">
-                <div className="min-w-0">
-                  <div style={{ color: "var(--text-muted)" }}>首控制面</div>
-                  <div className="truncate mt-0.5">{derived.first_control_plane || "—"}</div>
-                </div>
-                <div className="min-w-0">
-                  <div style={{ color: "var(--text-muted)" }}>etcd Endpoints</div>
-                  <div className="truncate mt-0.5 tabular-nums">
-                    {derived.etcd_endpoints_str || "—"}
-                  </div>
-                </div>
-                <div className="min-w-0">
-                  <div style={{ color: "var(--text-muted)" }}>etcd Initial Cluster</div>
-                  <div className="truncate mt-0.5 tabular-nums">
-                    {derived.etcd_initial_cluster || "—"}
-                  </div>
-                </div>
-              </div>
-            ) : null}
-          </div>
+          <DataTable
+            rows={hostRows}
+            getRowKey={(r) => r.hostname}
+            columns={hostColumns}
+            selection={{
+              selectedKeys: selectedHosts,
+              onChangeSelectedKeys: setSelectedHosts,
+            }}
+            emptyText="暂无集群节点"
+          />
         ) : (
           <div className="space-y-4">
             <div className="park-card p-4 space-y-3">
@@ -1394,7 +1330,7 @@ export function ClusterConfigTab({
                                 : "false"
                             }
                             onClick={() => updateVarField("ca_cert_validity", p.value)}
-                            className="rtkk-chip"
+                            className="rtkk-chip h-6 px-2 text-[11px]"
                           >
                             {p.label}
                           </button>
@@ -1424,7 +1360,7 @@ export function ClusterConfigTab({
                                 : "false"
                             }
                             onClick={() => updateVarField("cert_validity", p.value)}
-                            className="rtkk-chip"
+                            className="rtkk-chip h-6 px-2 text-[11px]"
                           >
                             {p.label}
                           </button>
@@ -1460,39 +1396,6 @@ export function ClusterConfigTab({
         )}
       </StateView>
 
-      {dirty ? (
-        <div
-          className="fixed bottom-4 right-5 z-40 park-card px-3.5 py-2 shadow-lg flex items-center gap-2.5 text-xs"
-          style={{
-            borderColor: "var(--status-warn-border)",
-            backgroundColor: "var(--card)",
-          }}
-          data-testid="floating-save-bar"
-        >
-          <span style={{ color: "var(--status-warn-fg)" }} className="font-medium">
-            存在未保存修改
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={<RotateCcw size={12} />}
-            disabled={saving}
-            onClick={() => void loadConfig()}
-          >
-            放弃
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Save size={12} />}
-            disabled={saving}
-            onClick={() => void handleSave("structured")}
-          >
-            {saving ? "保存中…" : "保存配置"}
-          </Button>
-        </div>
-      ) : null}
-
       <Drawer
         open={yamlDrawerOpen}
         onOpenChange={setYamlDrawerOpen}
@@ -1501,7 +1404,7 @@ export function ClusterConfigTab({
         widthClass="max-w-3xl"
       >
         <div className="space-y-3 h-full flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
             <Button
               variant="secondary"
               size="sm"
@@ -1514,26 +1417,15 @@ export function ClusterConfigTab({
             >
               复制
             </Button>
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<CheckCircle2 size={13} />}
-                disabled={validating}
-                onClick={() => void handleValidate("yaml")}
-              >
-                {validating ? "校验中…" : "校验"}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Save size={13} />}
-                disabled={saving}
-                onClick={() => void handleSave("yaml")}
-              >
-                {saving ? "保存中…" : "保存源码"}
-              </Button>
-            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Save size={13} />}
+              disabled={saving}
+              onClick={() => void handleSave("yaml")}
+            >
+              {saving ? "保存中…" : "保存源码"}
+            </Button>
           </div>
           <textarea
             id="cluster-raw-yaml"

@@ -5,7 +5,6 @@ import { TopBarProvider, useTopBarSlotValue } from "../../lib/topbarContext";
 import type { RouteKey } from "../../modules/registry";
 import { ClusterDialogs } from "../ClusterDialogs";
 import { Drawer } from "../primitives/Drawer";
-import { CommandPalette } from "./CommandPalette";
 import { DesktopSidebar, SidebarNav } from "./Sidebar";
 import { TopBar } from "./TopBar";
 
@@ -14,9 +13,7 @@ const SIDEBAR_COLLAPSED_KEY = "rtkk-sidebar-collapsed";
 export interface AppShellProps {
   activeRouteKey: RouteKey;
   pageTitle: string;
-  showClusterSwitcher?: boolean;
   selectedClusterId: string | null;
-  onSelectCluster?: (clusterId: string) => void;
   authInfo: AuthMeResponse | null;
   activeJobsCount: number;
   onNavigate: (path: string) => void;
@@ -37,9 +34,7 @@ export function AppShell(props: AppShellProps) {
 function AppShellInner({
   activeRouteKey,
   pageTitle,
-  showClusterSwitcher = false,
   selectedClusterId,
-  onSelectCluster,
   authInfo,
   activeJobsCount,
   onNavigate,
@@ -50,7 +45,6 @@ function AppShellInner({
 }: AppShellProps) {
   const topBarSlot = useTopBarSlotValue();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
   const [mainScrolled, setMainScrolled] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(
     () => safeGetStorageItem(SIDEBAR_COLLAPSED_KEY) === "1",
@@ -124,14 +118,10 @@ function AppShellInner({
       <div className="flex-1 min-w-0 flex flex-col rtkk-canvas-surface rtkk-inset-sheet md:my-2 md:mr-2 md:rounded-xl overflow-hidden">
         <TopBar
           pageTitle={pageTitle}
-          showClusterSwitcher={showClusterSwitcher}
-          selectedClusterId={selectedClusterId}
-          onSelectCluster={onSelectCluster}
           slot={topBarSlot}
           activeJobsCount={activeJobsCount}
           scrolled={mainScrolled}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenCommandPalette={() => setPaletteOpen(true)}
           onNavigateToJobs={() => handleNavigate("/jobs")}
           onLogout={onLogout}
         />
@@ -148,11 +138,6 @@ function AppShellInner({
         </main>
       </div>
 
-      <CommandPalette
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        onNavigate={handleNavigate}
-      />
       <ClusterDialogs
         onClusterCreatedOrImported={onClusterCreatedOrImported}
         onClusterDeleted={onClusterDeleted}

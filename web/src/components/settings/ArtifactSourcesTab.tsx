@@ -1,5 +1,5 @@
-import { Plus, RefreshCw, RotateCcw, Save, Sparkles, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Plus, RotateCcw, Save, Sparkles, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiClientError } from "../../lib/api/client";
 import type { TargetArch } from "../../lib/api/enums";
 import {
@@ -47,10 +47,40 @@ export function ArtifactSourcesTab() {
   const [concurrencyDraft, setConcurrencyDraft] = useState("4");
   const [insecure, setInsecure] = useState(false);
   const [mirrors, setMirrors] = useState<MirrorEntry[]>([]);
+  const [savedSnapshot, setSavedSnapshot] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
+
+  const currentSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        downloadArch,
+        k8sUrl: k8sUrl.trim(),
+        githubUrl: githubUrl.trim(),
+        helmUrl: helmUrl.trim(),
+        ciliumUrl: ciliumUrl.trim(),
+        timeoutDraft: timeoutDraft.trim(),
+        retriesDraft: retriesDraft.trim(),
+        concurrencyDraft: concurrencyDraft.trim(),
+        insecure,
+        mirrors: mirrors.map((m) => [m.key.trim(), m.value.trim()]),
+      }),
+    [
+      downloadArch,
+      k8sUrl,
+      githubUrl,
+      helmUrl,
+      ciliumUrl,
+      timeoutDraft,
+      retriesDraft,
+      concurrencyDraft,
+      insecure,
+      mirrors,
+    ],
+  );
+  const hasUnsavedChanges = savedSnapshot.length > 0 && currentSnapshot !== savedSnapshot;
 
   const applyForm = useCallback((src: ArtifactSources) => {
     setDownloadArch(src.download_arch === "arm64" ? "arm64" : "amd64");
@@ -80,6 +110,20 @@ export function ArtifactSourcesTab() {
       setOfficialDefaults(res.official_defaults);
       if (res.sources) {
         applyForm(res.sources);
+        setSavedSnapshot(
+          JSON.stringify({
+            downloadArch: res.sources.download_arch === "arm64" ? "arm64" : "amd64",
+            k8sUrl: res.sources.k8s_base_url.trim(),
+            githubUrl: res.sources.github_base_url.trim(),
+            helmUrl: res.sources.helm_base_url.trim(),
+            ciliumUrl: res.sources.cilium_helm_base_url.trim(),
+            timeoutDraft: String(res.sources.http_timeout_secs),
+            retriesDraft: String(res.sources.retries),
+            concurrencyDraft: String(res.sources.layer_concurrency),
+            insecure: res.sources.insecure,
+            mirrors: Object.entries(res.sources.source_mirrors).map(([k, v]) => [k.trim(), v.trim()]),
+          }),
+        );
       } else {
         setDownloadArch("amd64");
         setK8sUrl("");
@@ -91,6 +135,20 @@ export function ArtifactSourcesTab() {
         setConcurrencyDraft(String(res.official_defaults.layer_concurrency));
         setInsecure(res.official_defaults.insecure);
         setMirrors([]);
+        setSavedSnapshot(
+          JSON.stringify({
+            downloadArch: "amd64",
+            k8sUrl: "",
+            githubUrl: "",
+            helmUrl: "",
+            ciliumUrl: "",
+            timeoutDraft: String(res.official_defaults.http_timeout_secs),
+            retriesDraft: String(res.official_defaults.retries),
+            concurrencyDraft: String(res.official_defaults.layer_concurrency),
+            insecure: res.official_defaults.insecure,
+            mirrors: [],
+          }),
+        );
       }
     } catch (err) {
       setError(err instanceof ApiClientError ? `${err.message} (${err.code})` : "下载源加载失败");
@@ -139,6 +197,7 @@ export function ArtifactSourcesTab() {
       });
       setConfigured(res.configured);
       setUpdatedAtMs(res.updated_at_ms);
+      setSavedSnapshot(currentSnapshot);
       pushToast("success", "下载源已保存");
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "下载源保存失败");
@@ -202,15 +261,12 @@ export function ArtifactSourcesTab() {
             variant="primary"
             size="sm"
             icon={<Save size={13} />}
-            disabled={saving}
+            disabled={saving || !hasUnsavedChanges}
             onClick={() => void handleSave()}
             data-testid="save-sources-btn"
           >
             {saving ? "保存中…" : "保存"}
           </Button>
-          <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadSources()}>
-            <RefreshCw size={13} />
-          </IconButton>
         </div>
       </div>
 

@@ -11,7 +11,6 @@ import {
   Layers,
   Loader2,
   MinusCircle,
-  Search,
   Server,
   Terminal,
   WrapText,
@@ -23,6 +22,7 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { formatDurationMs, formatTimestampMs } from "../lib/format";
 import { formatPlayName } from "../lib/jobLabels";
 import { type LiveTaskProgress, taskProgressKey } from "../lib/sse";
+import { Button } from "./primitives/Button";
 import { Select, type SelectOption } from "./primitives/Select";
 import { useToast } from "./primitives/Toast";
 
@@ -326,7 +326,6 @@ export function JobLogViewer({
   const [nodeStepExpanded, setNodeStepExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [rawExpanded, setRawExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedStepHost, setSelectedStepHost] = useState<Readonly<Record<string, string>>>({});
-  const [searchQuery, setSearchQuery] = useState("");
   const [hostFilter, setHostFilter] = useState("__all__");
   const [stepFilter, setStepFilter] = useState<StepFilterMode>("all");
   const [wrapLines, setWrapLines] = useState(false);
@@ -534,7 +533,6 @@ export function JobLogViewer({
 
   const isMultiHost = observedHosts.length > 1;
   const isMultiStage = effectiveStages.length > 1;
-  const trimmedSearch = searchQuery.trim().toLowerCase();
 
   const hostFilterOptions = useMemo<SelectOption[]>(() => {
     const base: SelectOption[] = [{ value: "__all__", label: "全部节点" }];
@@ -555,28 +553,7 @@ export function JobLogViewer({
     if (hostFilter !== "__all__" && !step.hosts.has(hostFilter)) {
       return false;
     }
-    if (!trimmedSearch) {
-      return true;
-    }
-    if (
-      step.taskName.toLowerCase().includes(trimmedSearch) ||
-      formatPlayName(step.playName).toLowerCase().includes(trimmedSearch)
-    ) {
-      return true;
-    }
-    for (const h of step.hosts.values()) {
-      if (hostFilter !== "__all__" && h.host !== hostFilter) {
-        continue;
-      }
-      if (
-        h.host.toLowerCase().includes(trimmedSearch) ||
-        h.stdout.toLowerCase().includes(trimmedSearch) ||
-        h.stderr.toLowerCase().includes(trimmedSearch)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return true;
   };
 
   const visibleStageGroups = useMemo(() => {
@@ -612,7 +589,7 @@ export function JobLogViewer({
         if (selectedStageName !== ALL_STAGES_KEY) {
           return true;
         }
-        if (trimmedSearch || stepFilter !== "all" || hostFilter !== "__all__") {
+        if (stepFilter !== "all" || hostFilter !== "__all__") {
           return group.steps.length > 0;
         }
         return group.steps.length > 0 || group.stage.state === "active" || group.stage.state === "failed";
@@ -622,7 +599,6 @@ export function JobLogViewer({
     selectedStageName,
     stepsByPlay,
     allSteps,
-    trimmedSearch,
     stepFilter,
     hostFilter,
   ]);
@@ -692,13 +668,6 @@ export function JobLogViewer({
           continue;
         }
         const label = formatPlayName(ev.play_name);
-        if (
-          trimmedSearch &&
-          !label.toLowerCase().includes(trimmedSearch) &&
-          !ev.play_name.toLowerCase().includes(trimmedSearch)
-        ) {
-          continue;
-        }
         out.push({
           key: `play:${f.seq}`,
           tsMs: f.ts_ms,
@@ -728,9 +697,6 @@ export function JobLogViewer({
           continue;
         }
         lastTaskStartKey = tk;
-        if (trimmedSearch && !ev.task_name.toLowerCase().includes(trimmedSearch)) {
-          continue;
-        }
         out.push({
           key: `start:${f.seq}`,
           tsMs: f.ts_ms,
@@ -755,9 +721,6 @@ export function JobLogViewer({
             prev.skipCount = (prev.skipCount ?? 1) + 1;
             continue;
           }
-          if (trimmedSearch && !ev.task_name.toLowerCase().includes(trimmedSearch)) {
-            continue;
-          }
           out.push({
             key: `skip:${f.seq}`,
             tsMs: f.ts_ms,
@@ -767,16 +730,6 @@ export function JobLogViewer({
             title: ev.task_name,
             skipCount: 1,
           });
-          continue;
-        }
-
-        const matchedSearch =
-          !trimmedSearch ||
-          ev.task_name.toLowerCase().includes(trimmedSearch) ||
-          ev.host.toLowerCase().includes(trimmedSearch) ||
-          ev.stdout.toLowerCase().includes(trimmedSearch) ||
-          ev.stderr.toLowerCase().includes(trimmedSearch);
-        if (!matchedSearch) {
           continue;
         }
 
@@ -799,9 +752,6 @@ export function JobLogViewer({
         if (stepFilter === "failed_only" && ev.level !== "error") {
           continue;
         }
-        if (trimmedSearch && !ev.message.toLowerCase().includes(trimmedSearch)) {
-          continue;
-        }
         out.push({
           key: `log:${f.seq}`,
           tsMs: f.ts_ms,
@@ -814,7 +764,7 @@ export function JobLogViewer({
     }
 
     return out;
-  }, [frames, hostFilter, stepFilter, trimmedSearch, hasStructuredTasks, showPipeline]);
+  }, [frames, hostFilter, stepFilter, hasStructuredTasks, showPipeline]);
 
   useEffect(() => {
     if (activeTab !== "logs" || !pinnedToBottom) {
@@ -895,17 +845,9 @@ export function JobLogViewer({
         if (stepFilter === "active_only" && x.exec.state === "skipped") {
           return false;
         }
-        if (!trimmedSearch) {
-          return true;
-        }
-        return (
-          x.step.taskName.toLowerCase().includes(trimmedSearch) ||
-          formatPlayName(x.step.playName).toLowerCase().includes(trimmedSearch) ||
-          x.exec.stdout.toLowerCase().includes(trimmedSearch) ||
-          x.exec.stderr.toLowerCase().includes(trimmedSearch)
-        );
+        return true;
       });
-  }, [allSteps, selectedHost, stepFilter, trimmedSearch]);
+  }, [allSteps, selectedHost, stepFilter]);
 
   useEffect(() => {
     if (activeTab !== "nodes") {
@@ -992,56 +934,51 @@ export function JobLogViewer({
                   </span>
                 </button>
               ) : null}
-            </>
-          ) : null}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab("logs")}
-            className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors border"
-            style={
-              activeTab === "logs"
-                ? {
-                    backgroundColor: "var(--xblue-soft)",
-                    borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                    color: "var(--xblue)",
-                  }
-                : {
-                    backgroundColor: "transparent",
-                    borderColor: "transparent",
-                    color: "var(--text-muted)",
-                  }
-            }
-          >
-            <Terminal size={13} />
-            <span>原始日志</span>
-            <span className="font-mono-code text-[11px] tabular-nums opacity-80">
-              {rawLogEntries.length}
-            </span>
-          </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("logs")}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors border"
+                style={
+                  activeTab === "logs"
+                    ? {
+                        backgroundColor: "var(--xblue-soft)",
+                        borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
+                        color: "var(--xblue)",
+                      }
+                    : {
+                        backgroundColor: "transparent",
+                        borderColor: "transparent",
+                        color: "var(--text-muted)",
+                      }
+                }
+              >
+                <Terminal size={13} />
+                <span>原始日志</span>
+                <span className="font-mono-code text-[11px] tabular-nums opacity-80">
+                  {rawLogEntries.length}
+                </span>
+              </button>
+            </>
+          ) : (
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold">
+              <Terminal size={13} style={{ color: "var(--text-muted)" }} />
+              <span>原始日志</span>
+              <span
+                className="font-mono-code text-[11px] font-normal tabular-nums"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {rawLogEntries.length}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          <div className="relative w-36 sm:w-44">
-            <Search
-              size={12}
-              className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="步骤 / 主机"
-              aria-label="筛选日志"
-              data-testid="job-log-search"
-              className="park-input w-full h-7 text-xs pl-7"
-            />
-          </div>
-
           {isMultiHost && activeTab !== "nodes" ? (
             <div className="w-32">
               <Select
+                size="sm"
                 ariaLabel="按节点筛选"
                 value={hostFilter}
                 options={hostFilterOptions}
@@ -1050,20 +987,24 @@ export function JobLogViewer({
             </div>
           ) : null}
 
-          <div className="inline-flex items-center gap-1">
-            {(
-              [
-                { value: "all", label: "全部" },
-                { value: "active_only", label: "隐藏跳过" },
-                { value: "failed_only", label: "仅失败" },
-              ] as const
+          <div className="rtkk-segmented" role="group" aria-label="日志筛选">
+            {(showPipeline
+              ? ([
+                  { value: "all", label: "全部" },
+                  { value: "active_only", label: "隐藏跳过" },
+                  { value: "failed_only", label: "仅失败" },
+                ] as const)
+              : ([
+                  { value: "all", label: "全部" },
+                  { value: "failed_only", label: "仅失败" },
+                ] as const)
             ).map((opt) => (
               <button
                 key={opt.value}
                 type="button"
                 data-active={stepFilter === opt.value ? "true" : "false"}
                 onClick={() => setStepFilter(opt.value)}
-                className="rtkk-chip h-7 px-2 text-xs"
+                className="rtkk-segmented-item"
               >
                 {opt.label}
               </button>
@@ -1071,65 +1012,52 @@ export function JobLogViewer({
           </div>
 
           {activeTab === "pipeline" && visibleStepKeys.length > 0 ? (
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={allVisibleExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
               onClick={handleToggleExpandAll}
               title={allVisibleExpanded ? "全部收起" : "全部展开"}
-              className="inline-flex h-7 px-2 items-center gap-1 rounded-md border text-xs cursor-pointer transition-colors"
-              style={{
-                borderColor: "var(--control-border)",
-                backgroundColor: "var(--control-bg)",
-                color: "var(--text-muted)",
-              }}
             >
-              {allVisibleExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
-              <span className="hidden xl:inline">{allVisibleExpanded ? "收起" : "展开"}</span>
-            </button>
+              {allVisibleExpanded ? "收起" : "展开"}
+            </Button>
           ) : null}
 
-          <button
-            type="button"
-            data-testid="job-log-wrap-toggle"
-            data-active={wrapLines ? "true" : "false"}
-            onClick={() => setWrapLines((prev) => !prev)}
-            title="自动换行"
-            className="rtkk-chip h-7 px-2 text-xs"
-          >
-            <WrapText size={13} />
-            <span className="hidden sm:inline">换行</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCopyLogs}
-            title="复制日志"
-            aria-label="复制日志"
-            className="inline-flex h-7 px-2 items-center gap-1 rounded-md border text-xs cursor-pointer transition-colors"
-            style={{
-              borderColor: "var(--control-border)",
-              backgroundColor: "var(--control-bg)",
-              color: "var(--text-muted)",
-            }}
-          >
-            <Copy size={12} />
-            <span className="hidden xl:inline">复制</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleDownloadLogs}
-            title="下载日志"
-            aria-label="下载日志"
-            className="inline-flex h-7 px-2 items-center gap-1 rounded-md border text-xs cursor-pointer transition-colors"
-            style={{
-              borderColor: "var(--control-border)",
-              backgroundColor: "var(--control-bg)",
-              color: "var(--text-muted)",
-            }}
-          >
-            <Download size={12} />
-            <span className="hidden xl:inline">下载</span>
-          </button>
+          {activeTab === "logs" ? (
+            <>
+              <button
+                type="button"
+                data-testid="job-log-wrap-toggle"
+                data-active={wrapLines ? "true" : "false"}
+                onClick={() => setWrapLines((prev) => !prev)}
+                title="自动换行"
+                className="rtkk-chip"
+              >
+                <WrapText size={13} />
+                <span className="hidden sm:inline">换行</span>
+              </button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Copy size={12} />}
+                onClick={handleCopyLogs}
+                title="复制日志"
+                aria-label="复制日志"
+              >
+                复制
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Download size={12} />}
+                onClick={handleDownloadLogs}
+                title="下载日志"
+                aria-label="下载日志"
+              >
+                下载
+              </Button>
+            </>
+          ) : null}
         </div>
       </div>
 

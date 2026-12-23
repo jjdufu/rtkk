@@ -10,14 +10,12 @@ import {
   Clock,
   Copy,
   Loader2,
-  RefreshCw,
-  Search,
   Server,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { JobLogViewer, type PipelineStagePlan } from "../components/JobLogViewer";
-import { Button, IconButton } from "../components/primitives/Button";
+import { Button } from "../components/primitives/Button";
 import { StateView } from "../components/primitives/StateView";
 import { useToast } from "../components/primitives/Toast";
 import { useActiveCluster } from "../hooks/useActiveCluster";
@@ -134,7 +132,6 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
   const [cancelling, setCancelling] = useState(false);
   const [showCompletedLayers, setShowCompletedLayers] = useState(false);
   const [showFullError, setShowFullError] = useState(false);
-  const [transferSearch, setTransferSearch] = useState("");
   const [expandedTransfers, setExpandedTransfers] = useState<Readonly<Record<string, boolean>>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const detailStatusRef = useRef<JobStatus | null>(null);
@@ -165,7 +162,6 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
   useEffect(() => {
     setShowFullError(false);
     setExpandedTransfers({});
-    setTransferSearch("");
     void loadDetail();
     fetchJobLogs(jobId, { failed_only: true, limit: 20 })
       .then((res) => setFailedFallback(res.failed_tasks))
@@ -409,18 +405,7 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
     };
   }, [stream.frames, stream.artifactProgress, stream.taskProgress, isActive]);
 
-  const filteredPrimaryTransfers = useMemo(() => {
-    const q = transferSearch.trim().toLowerCase();
-    if (!q) {
-      return transferState.primaryItems;
-    }
-    return transferState.primaryItems.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.summaryLine.toLowerCase().includes(q) ||
-        item.phaseLabel.toLowerCase().includes(q),
-    );
-  }, [transferState.primaryItems, transferSearch]);
+  const filteredPrimaryTransfers = transferState.primaryItems;
 
   const allTransfersExpanded =
     filteredPrimaryTransfers.length > 0 &&
@@ -615,18 +600,10 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
               {cancelling ? "取消中…" : "取消"}
             </Button>
           ) : null}
-          <IconButton
-            size="sm"
-            aria-label="刷新"
-            title="刷新"
-            onClick={() => void loadDetail(true)}
-          >
-            <RefreshCw size={13} />
-          </IconButton>
         </>
       ) : null,
     }),
-    [detail, effectiveStatus, isActive, elapsedMs, clusterName, cancelling, onNavigate, handleCancel, loadDetail],
+    [detail, effectiveStatus, isActive, elapsedMs, clusterName, cancelling, onNavigate, handleCancel],
   );
 
   useTopBarSlot(topBarSlot);
@@ -855,9 +832,9 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
                   }}
                 >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-semibold">传输清单</span>
+                    <span className="font-semibold shrink-0">传输清单</span>
                     <span
-                      className="font-mono-code tabular-nums text-[11px]"
+                      className="font-mono-code tabular-nums text-[11px] shrink-0"
                       style={{ color: "var(--text-muted)" }}
                     >
                       共 {transferState.primaryItems.length} 项
@@ -871,43 +848,7 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {transferState.primaryItems.length > 3 ? (
-                      <div className="relative w-40">
-                        <Search
-                          size={12}
-                          className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2"
-                          style={{ color: "var(--text-muted)" }}
-                        />
-                        <input
-                          type="search"
-                          value={transferSearch}
-                          onChange={(e) => setTransferSearch(e.target.value)}
-                          placeholder="kube-apiserver / cilium"
-                          aria-label="筛选传输项"
-                          className="park-input w-full h-7 text-xs pl-7"
-                        />
-                      </div>
-                    ) : null}
-                    {filteredPrimaryTransfers.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={toggleAllTransfers}
-                        className="inline-flex h-7 px-2 items-center gap-1 rounded-md border text-xs cursor-pointer transition-colors"
-                        style={{
-                          borderColor: "var(--control-border)",
-                          backgroundColor: "var(--control-bg)",
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        {allTransfersExpanded ? (
-                          <ChevronsDownUp size={13} />
-                        ) : (
-                          <ChevronsUpDown size={13} />
-                        )}
-                        <span>{allTransfersExpanded ? "收起全部" : "展开全部"}</span>
-                      </button>
-                    ) : null}
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     {transferState.layerItems.length > 0 ? (
                       <Button
                         variant="ghost"
@@ -918,6 +859,22 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
                         onClick={() => setShowCompletedLayers((prev) => !prev)}
                       >
                         层明细 ({transferState.layerItems.length})
+                      </Button>
+                    ) : null}
+                    {filteredPrimaryTransfers.length > 0 ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={
+                          allTransfersExpanded ? (
+                            <ChevronsDownUp size={13} />
+                          ) : (
+                            <ChevronsUpDown size={13} />
+                          )
+                        }
+                        onClick={toggleAllTransfers}
+                      >
+                        {allTransfersExpanded ? "收起" : "展开"}
                       </Button>
                     ) : null}
                   </div>

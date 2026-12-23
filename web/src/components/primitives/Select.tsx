@@ -15,6 +15,7 @@ export interface SelectProps {
   options: readonly SelectOption[];
   placeholder?: string;
   disabled?: boolean;
+  size?: "sm" | "md";
   onChange: (nextValue: string) => void;
   className?: string;
   ariaLabel?: string;
@@ -28,6 +29,7 @@ export function Select({
   options,
   placeholder = "—",
   disabled = false,
+  size = "md",
   onChange,
   className = "",
   ariaLabel,
@@ -83,14 +85,16 @@ export function Select({
       <ArkSelect.Control>
         <ArkSelect.Trigger
           aria-label={ariaLabel ?? label}
-          className="rtkk-select-trigger w-full h-8 px-2.5 py-1 flex items-center justify-between gap-2 text-left text-xs rounded-md border cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 disabled:opacity-50 disabled:cursor-not-allowed"
+          className={`rtkk-select-trigger w-full ${
+            size === "sm" ? "h-7 px-2 py-0.5" : "h-8 px-2.5 py-1"
+          } flex items-center justify-between gap-2 text-left text-xs rounded-md border cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-150 disabled:opacity-50 disabled:cursor-not-allowed`}
         >
           <ArkSelect.ValueText placeholder={placeholder} className="truncate" />
           <ArkSelect.Indicator
             className="shrink-0 inline-flex items-center"
             style={{ color: "var(--text-muted)" }}
           >
-            <ChevronDown size={14} />
+            <ChevronDown size={size === "sm" ? 13 : 14} />
           </ArkSelect.Indicator>
         </ArkSelect.Trigger>
       </ArkSelect.Control>

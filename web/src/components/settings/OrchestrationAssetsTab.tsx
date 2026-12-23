@@ -2,10 +2,9 @@ import {
   Download,
   FileDiff,
   FileUp,
-  RefreshCw,
+  MoreHorizontal,
   RotateCcw,
   Save,
-  Search,
   ShieldAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
@@ -26,6 +25,7 @@ import type { AssetKind } from "../../lib/api/enums";
 import { Button, IconButton } from "../primitives/Button";
 import { ConfirmModal } from "../primitives/ConfirmModal";
 import { Dialog } from "../primitives/Dialog";
+import { DropdownMenu } from "../primitives/DropdownMenu";
 import { StateView } from "../primitives/StateView";
 import { useToast } from "../primitives/Toast";
 
@@ -129,7 +129,6 @@ export function OrchestrationAssetsTab() {
   const [detail, setDetail] = useState<EffectiveAssetDetail | null>(null);
   const [draftContent, setDraftContent] = useState("");
   const [draftNote, setDraftNote] = useState("");
-  const [assetQuery, setAssetQuery] = useState("");
   const [showDiff, setShowDiff] = useState(false);
 
   const [loading, setLoading] = useState(true);
@@ -201,20 +200,16 @@ export function OrchestrationAssetsTab() {
   }, [selectedPath, pushToast]);
 
   const grouped = useMemo(() => {
-    const q = assetQuery.trim().toLowerCase();
     const map = new Map<AssetGroupKey, AssetSummaryItem[]>();
     for (const key of GROUP_ORDER) {
       map.set(key, []);
     }
     for (const item of items) {
-      if (q && !item.asset_path.toLowerCase().includes(q)) {
-        continue;
-      }
       const grp = assetGroupOf(item.kind);
       map.get(grp)?.push(item);
     }
     return map;
-  }, [items, assetQuery]);
+  }, [items]);
 
   const hasUnsavedChanges = useMemo(() => {
     if (!detail) {
@@ -331,84 +326,86 @@ export function OrchestrationAssetsTab() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-          <span style={{ color: "var(--text-muted)" }}>共 {items.length} 份官方编排</span>
-          <span className={`park-badge ${overriddenCount > 0 ? "park-badge-warn" : ""}`}>
-            已覆写 {overriddenCount}
-          </span>
-          {driftedCount > 0 ? (
-            <span className="park-badge park-badge-err">基线变更 {driftedCount}</span>
-          ) : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<FileUp size={13} />}
-            onClick={() => setImportOpen(true)}
-          >
-            导入覆盖
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<Download size={13} />}
-            onClick={() => triggerAssetsExport(false, "json")}
-          >
-            导出全部
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            icon={<RotateCcw size={13} />}
-            disabled={overriddenCount === 0}
-            onClick={() => setResetAllOpen(true)}
-          >
-            全部重置
-          </Button>
-          <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadList()}>
-            <RefreshCw size={13} />
-          </IconButton>
-        </div>
-      </div>
-
+    <div className="space-y-3 flex-1 flex flex-col min-h-0">
       <StateView loading={loading} error={error} onRetry={() => void loadList()}>
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-4 space-y-2.5">
-            <div className="relative">
-              <Search
-                size={13}
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-                style={{ color: "var(--text-muted)" }}
-              />
-              <input
-                id="assets-search-input"
-                name="assets_search"
-                type="search"
-                value={assetQuery}
-                onChange={(e) => setAssetQuery(e.target.value)}
-                placeholder="deploy.yaml / cilium"
-                aria-label="筛选编排文件"
-                className="park-input w-full pl-8"
+        <div
+          className="park-card grid grid-cols-1 lg:grid-cols-12 overflow-hidden flex-1 min-h-0"
+          style={{ borderColor: "var(--glass-surface-border)" }}
+        >
+          <div
+            className="lg:col-span-4 flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div
+              className="min-h-[44px] px-3 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+              style={{
+                backgroundColor: "var(--surface)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-semibold shrink-0">编排文件</span>
+                <span
+                  className="text-[11px] font-mono-code tabular-nums shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                  title={`共 ${items.length} 份官方编排`}
+                >
+                  {items.length} 份
+                </span>
+                {overriddenCount > 0 ? (
+                  <span className="park-badge park-badge-warn shrink-0">覆写 {overriddenCount}</span>
+                ) : null}
+                {driftedCount > 0 ? (
+                  <span className="park-badge park-badge-err shrink-0">漂移 {driftedCount}</span>
+                ) : null}
+              </div>
+              <DropdownMenu
+                trigger={
+                  <IconButton size="sm" aria-label="编排操作" title="编排操作">
+                    <MoreHorizontal size={14} />
+                  </IconButton>
+                }
+                items={[
+                  {
+                    key: "import",
+                    label: "导入覆盖",
+                    icon: <FileUp size={13} />,
+                    onSelect: () => setImportOpen(true),
+                  },
+                  {
+                    key: "export",
+                    label: "导出全部",
+                    icon: <Download size={13} />,
+                    onSelect: () => triggerAssetsExport(false, "json"),
+                  },
+                  {
+                    key: "reset-all",
+                    label: "全部重置",
+                    icon: <RotateCcw size={13} />,
+                    danger: true,
+                    disabled: overriddenCount === 0,
+                    dividerBefore: true,
+                    onSelect: () => setResetAllOpen(true),
+                  },
+                ]}
               />
             </div>
-            <div className="space-y-3 max-h-[calc(100vh-265px)] overflow-y-auto pr-1">
+
+            <div className="p-2 space-y-3 max-h-[300px] lg:max-h-[calc(100vh-140px)] overflow-y-auto">
               {GROUP_ORDER.map((group) => {
                 const groupItems = grouped.get(group) ?? [];
                 if (groupItems.length === 0) {
                   return null;
                 }
                 return (
-                  <div key={group} className="space-y-1">
+                  <div key={group} className="space-y-0.5">
                     <div
-                      className="text-[11px] font-semibold px-1 tabular-nums"
+                      className="text-[11px] font-semibold px-2 py-1 tabular-nums"
                       style={{ color: "var(--text-muted)" }}
                     >
                       {GROUP_LABELS[group]} ({groupItems.length})
                     </div>
-                    <div className="space-y-1">
+                    <div className="space-y-0.5">
                       {groupItems.map((item) => {
                         const active = item.asset_path === selectedPath;
                         const showBadge = item.base_drifted || item.is_overridden;
@@ -421,15 +418,15 @@ export function OrchestrationAssetsTab() {
                             onClick={() => setSelectedPath(item.asset_path)}
                             data-testid={`asset-item-${item.asset_path}`}
                             title={item.asset_path}
-                            className="park-card w-full text-left px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                            className="w-full text-left px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 cursor-pointer transition-colors rtkk-nav-item"
                             style={
                               active
                                 ? {
-                                    borderColor: "var(--accent)",
                                     backgroundColor: "var(--xblue-soft)",
                                     color: "var(--xblue)",
+                                    fontWeight: 500,
                                   }
-                                : undefined
+                                : { color: "var(--text)" }
                             }
                           >
                             <span className="font-mono-code text-xs truncate">{item.asset_path}</span>
@@ -446,10 +443,16 @@ export function OrchestrationAssetsTab() {
             </div>
           </div>
 
-          <div className="lg:col-span-8">
+          <div className="lg:col-span-8 flex flex-col min-w-0 min-h-0">
             {detail ? (
-              <div className="park-card p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <>
+                <div
+                  className="min-h-[44px] px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+                  style={{
+                    backgroundColor: "var(--surface)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="font-mono-code text-xs font-semibold truncate">
                       {detail.asset_path}
@@ -473,7 +476,7 @@ export function OrchestrationAssetsTab() {
                       <span className="park-badge park-badge-blue">未保存</span>
                     ) : null}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <Button
                       variant="secondary"
                       size="sm"
@@ -505,69 +508,71 @@ export function OrchestrationAssetsTab() {
                   </div>
                 </div>
 
-                {saveError ? (
-                  <div
-                    className="park-card p-3 flex items-start gap-2 text-xs"
-                    style={{
-                      borderColor: "var(--status-err-border)",
-                      color: "var(--danger)",
-                    }}
-                    data-testid="asset-validation-error"
-                  >
-                    <ShieldAlert size={14} className="shrink-0 mt-0.5" />
-                    <span className="font-mono-code break-all">{saveError}</span>
-                  </div>
-                ) : null}
+                <div className="p-3.5 space-y-3 flex-1 flex flex-col min-h-0">
+                  {saveError ? (
+                    <div
+                      className="park-card p-3 flex items-start gap-2 text-xs shrink-0"
+                      style={{
+                        borderColor: "var(--status-err-border)",
+                        color: "var(--danger)",
+                      }}
+                      data-testid="asset-validation-error"
+                    >
+                      <ShieldAlert size={14} className="shrink-0 mt-0.5" />
+                      <span className="font-mono-code break-all">{saveError}</span>
+                    </div>
+                  ) : null}
 
-                <div>
-                  <label htmlFor="asset-override-note" className="block mb-1 text-xs font-medium">
-                    覆写备注
-                  </label>
-                  <input
-                    id="asset-override-note"
-                    type="text"
-                    value={draftNote}
-                    onChange={(e) => setDraftNote(e.target.value)}
-                    placeholder="custom-annotation"
-                    className="park-input"
-                  />
+                  <div className="shrink-0">
+                    <label htmlFor="asset-override-note" className="block mb-1 text-xs font-medium">
+                      覆写备注
+                    </label>
+                    <input
+                      id="asset-override-note"
+                      type="text"
+                      value={draftNote}
+                      onChange={(e) => setDraftNote(e.target.value)}
+                      placeholder="custom-annotation"
+                      className="park-input"
+                    />
+                  </div>
+
+                  {showDiff ? (
+                    <div
+                      className="rounded-lg border overflow-x-auto flex-1 h-[calc(100vh-250px)] min-h-[400px] overflow-y-auto font-mono-code text-xs p-3 space-y-0.5"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--bg)",
+                      }}
+                    >
+                      {diffRows.map((row, idx) => (
+                        <div
+                          key={idx}
+                          className="whitespace-pre px-1.5 rounded-xs"
+                          style={
+                            row.kind === "add"
+                              ? { backgroundColor: "color-mix(in srgb, var(--success) 16%, transparent)" }
+                              : row.kind === "del"
+                                ? { backgroundColor: "color-mix(in srgb, var(--danger) 16%, transparent)" }
+                                : undefined
+                          }
+                        >
+                          {row.kind === "add" ? "+ " : row.kind === "del" ? "- " : "  "}
+                          {row.text}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <textarea
+                      value={draftContent}
+                      onChange={(e) => setDraftContent(e.target.value)}
+                      aria-label="编排源码"
+                      className="park-textarea font-mono-code text-xs flex-1 h-[calc(100vh-250px)] min-h-[400px] resize-y"
+                      data-testid="asset-editor-textarea"
+                    />
+                  )}
                 </div>
-
-                {showDiff ? (
-                  <div
-                    className="rounded-lg border overflow-x-auto h-[calc(100vh-330px)] min-h-[380px] overflow-y-auto font-mono-code text-xs p-3 space-y-0.5"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg)",
-                    }}
-                  >
-                    {diffRows.map((row, idx) => (
-                      <div
-                        key={idx}
-                        className="whitespace-pre px-1.5 rounded-xs"
-                        style={
-                          row.kind === "add"
-                            ? { backgroundColor: "color-mix(in srgb, var(--success) 16%, transparent)" }
-                            : row.kind === "del"
-                              ? { backgroundColor: "color-mix(in srgb, var(--danger) 16%, transparent)" }
-                              : undefined
-                        }
-                      >
-                        {row.kind === "add" ? "+ " : row.kind === "del" ? "- " : "  "}
-                        {row.text}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <textarea
-                    value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                    aria-label="编排源码"
-                    className="park-textarea font-mono-code text-xs h-[calc(100vh-330px)] min-h-[380px] resize-y"
-                    data-testid="asset-editor-textarea"
-                  />
-                )}
-              </div>
+              </>
             ) : null}
           </div>
         </div>
@@ -590,7 +595,8 @@ export function OrchestrationAssetsTab() {
         }
       >
         <div className="space-y-3">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">覆写内容 (JSON / YAML)</span>
             <input
               ref={importFileRef}
               type="file"

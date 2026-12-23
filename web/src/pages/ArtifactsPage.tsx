@@ -5,7 +5,6 @@ import {
   Layers,
   Lock,
   MoreHorizontal,
-  RefreshCw,
   RotateCcw,
   Search,
   Settings2,
@@ -14,11 +13,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Button, IconButton } from "../components/primitives/Button";
 import { Checkbox } from "../components/primitives/Checkbox";
+import { ClusterSelector } from "../components/primitives/ClusterSelector";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
 import { Dialog } from "../components/primitives/Dialog";
 import { DropdownMenu } from "../components/primitives/DropdownMenu";
 import { NoClusterEmptyState } from "../components/primitives/NoClusterEmptyState";
-import { PageToolbar } from "../components/primitives/PageToolbar";
 import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { useToast } from "../components/primitives/Toast";
@@ -50,6 +49,7 @@ import { buildClusterPath, buildJobPath } from "../modules/registry";
 export interface ArtifactsPageProps {
   mode: "packages" | "images";
   dataDir: string;
+  onSelectCluster: (clusterId: string) => void;
   onNavigate: (path: string) => void;
 }
 
@@ -99,7 +99,12 @@ const PLATFORM_OPTIONS: readonly SelectOption[] = [
   { value: "linux/arm64", label: "linux/arm64" },
 ];
 
-export function ArtifactsPage({ mode, dataDir, onNavigate }: ArtifactsPageProps) {
+export function ArtifactsPage({
+  mode,
+  dataDir,
+  onSelectCluster,
+  onNavigate,
+}: ArtifactsPageProps) {
   const { pushToast } = useToast();
   const { activeClusterId } = useActiveCluster();
 
@@ -107,7 +112,6 @@ export function ArtifactsPage({ mode, dataDir, onNavigate }: ArtifactsPageProps)
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [imageQuery, setImageQuery] = useState("");
   const [selectedImages, setSelectedImages] = useState<Set<string>>(new Set());
 
   const [pingBusy, setPingBusy] = useState(false);
@@ -194,21 +198,10 @@ export function ArtifactsPage({ mode, dataDir, onNavigate }: ArtifactsPageProps)
     return [...bins, ...tars];
   }, [statusData]);
 
-  const visibleImages = useMemo<ImageArtifactItem[]>(() => {
-    if (!statusData) {
-      return [];
-    }
-    const q = imageQuery.trim().toLowerCase();
-    if (!q) {
-      return statusData.images;
-    }
-    return statusData.images.filter(
-      (img) =>
-        img.name.toLowerCase().includes(q) ||
-        img.source.toLowerCase().includes(q) ||
-        img.target.toLowerCase().includes(q),
-    );
-  }, [statusData, imageQuery]);
+  const visibleImages = useMemo<ImageArtifactItem[]>(
+    () => statusData?.images ?? [],
+    [statusData],
+  );
 
   const requiredComponents = useMemo(
     () => componentRows.filter((r) => !r.optional),
@@ -570,236 +563,221 @@ export function ArtifactsPage({ mode, dataDir, onNavigate }: ArtifactsPageProps)
 
   return (
     <div className="space-y-3 w-full min-w-0 flex-1 flex flex-col">
-      {statusData?.scope === "cluster" ? (
-        <PageToolbar
-          left={
-            mode === "packages" ? (
-              <div
-                className="flex flex-wrap items-center gap-2 text-xs min-w-0"
-                data-testid="shared-downloads-banner"
-              >
-                <span className="park-badge font-mono-code">{statusData.arch}</span>
-                <span className="font-mono-code tabular-nums">
-                  必需 {componentReadyCount}/{requiredComponents.length}
-                </span>
-                <span className="font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
-                  · {formatBytes(componentBytes)}
-                </span>
-                <span
-                  className={`park-badge ${statusData.summary.debs_bundle_ready ? "park-badge-ok" : ""}`}
-                >
-                  {statusData.summary.debs_bundle_ready ? "Debian 离线包就绪" : "在线 APT"}
-                </span>
-                <span
-                  className="hidden xl:inline font-mono-code truncate"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {dataDir}/downloads/
-                </span>
-                <span
-                  className="inline-flex items-center gap-1 font-mono-code tabular-nums"
-                  style={{
-                    color: statusData.lock.writing ? "var(--status-warn-fg)" : "var(--text-muted)",
-                  }}
-                >
-                  <Lock size={11} />
-                  <span>{lockText}</span>
-                </span>
-                {lastUpload ? (
-                  <span className="font-mono-code tabular-nums" style={{ color: "var(--success)" }}>
-                    · 已传 {lastUpload.filename}
+      {statusData && statusData.scope !== "empty" ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div
+            className="flex flex-wrap items-center gap-2 text-xs min-w-0"
+            data-testid="shared-downloads-banner"
+          >
+            <ClusterSelector clusterId={activeClusterId} onSelect={onSelectCluster} />
+            {statusData.scope === "cluster" ? (
+              mode === "packages" ? (
+                <>
+                  <span className="park-badge font-mono-code">{statusData.arch}</span>
+                  <span className="font-mono-code tabular-nums">
+                    必需 {componentReadyCount}/{requiredComponents.length}
                   </span>
-                ) : null}
-              </div>
-            ) : (
-              <div
-                className="flex flex-wrap items-center gap-2 text-xs min-w-0"
-                data-testid="shared-downloads-banner"
-              >
-                <div className="relative w-44 sm:w-56">
-                  <Search
-                    size={13}
-                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                  <span className="font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
+                    · {formatBytes(componentBytes)}
+                  </span>
+                  <span
+                    className={`park-badge ${statusData.summary.debs_bundle_ready ? "park-badge-ok" : ""}`}
+                  >
+                    {statusData.summary.debs_bundle_ready ? "Debian 离线包就绪" : "在线 APT"}
+                  </span>
+                  <span
+                    className="hidden xl:inline font-mono-code truncate"
                     style={{ color: "var(--text-muted)" }}
-                  />
-                  <input
-                    id="artifacts-image-search"
-                    name="artifacts_image_search"
-                    type="search"
-                    value={imageQuery}
-                    onChange={(e) => setImageQuery(e.target.value)}
-                    placeholder="coredns / cilium"
-                    aria-label="筛选镜像"
-                    className="park-input w-full h-7 text-xs pl-8"
-                  />
-                </div>
-                <span className="park-badge font-mono-code">{statusData.arch}</span>
-                <span className="font-mono-code tabular-nums">
-                  已缓存 {statusData.summary.images_ready}/{statusData.summary.images_total}
-                </span>
-                <span className="font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
-                  · {formatBytes(imageBytes)}
-                </span>
-                {selectedImages.size > 0 ? (
-                  <span className="font-mono-code tabular-nums" style={{ color: "var(--xblue)" }}>
-                    · 已选 {selectedImages.size}
+                  >
+                    {dataDir}/downloads/
                   </span>
-                ) : null}
-                <span
-                  className="hidden lg:inline-flex items-center gap-1 font-mono-code tabular-nums"
-                  style={{
-                    color: statusData.lock.writing ? "var(--status-warn-fg)" : "var(--text-muted)",
-                  }}
-                >
-                  <Lock size={11} />
-                  <span>{lockText}</span>
-                </span>
-              </div>
-            )
-          }
-          right={
-            mode === "packages" ? (
-              <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Download size={13} />}
-                  disabled={!canDownload || !statusData.target_id}
-                  onClick={() =>
-                    statusData.target_id &&
-                    void launchJob(
-                      () =>
-                        startArtifactsDownload({
-                          cluster_id: statusData.target_id!,
-                          scopes: ["binaries", "archives", "charts", "debs"],
-                          force: false,
-                        }),
-                      "拉取制品",
-                    )
-                  }
-                >
-                  拉取制品
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<FileUp size={13} />}
-                  onClick={() => {
-                    handleCategoryChange("bin");
-                    setUploadOpen(true);
-                  }}
-                >
-                  上传制品
-                </Button>
-                <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadStatus()}>
-                  <RefreshCw size={13} />
-                </IconButton>
-              </>
-            ) : (
-              <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Activity size={13} />}
-                  disabled={!activeClusterId || pingBusy}
-                  onClick={() => void handlePing()}
-                >
-                  {pingBusy ? "探测中…" : "探测私库"}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Download size={13} />}
-                  disabled={!activeClusterId || !canDownload}
-                  onClick={() =>
-                    activeClusterId &&
-                    void launchJob(
-                      () =>
-                        startRegistryPull(activeClusterId, {
-                          image_names: selectedImageArray,
-                          force: false,
-                          insecure: false,
-                        }),
-                      "拉取镜像",
-                    )
-                  }
-                >
-                  {selectedImages.size > 0 ? `拉取镜像 (${selectedImages.size})` : "拉取镜像"}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<Upload size={13} />}
-                  disabled={!activeClusterId || !canDownload}
-                  onClick={() =>
-                    activeClusterId &&
-                    void launchJob(
-                      () => startRegistryPush(activeClusterId, selectedImageArray),
-                      "推送私库",
-                    )
-                  }
-                >
-                  {selectedImages.size > 0 ? `推送私库 (${selectedImages.size})` : "推送私库"}
-                </Button>
-                <DropdownMenu
-                  trigger={
-                    <IconButton size="sm" aria-label="更多镜像操作" title="更多镜像操作">
-                      <MoreHorizontal size={14} />
-                    </IconButton>
-                  }
-                  items={[
-                    {
-                      key: "force-pull",
-                      label: "强制重拉镜像",
-                      icon: <RotateCcw size={13} />,
-                      disabled: !activeClusterId || !canDownload,
-                      onSelect: () => {
-                        if (activeClusterId) {
-                          void launchJob(
-                            () =>
-                              startRegistryPull(activeClusterId, {
-                                image_names: selectedImageArray,
-                                force: true,
-                                insecure: false,
-                              }),
-                            "强制重拉",
-                          );
-                        }
+                  <span
+                    className="inline-flex items-center gap-1 font-mono-code tabular-nums"
+                    style={{
+                      color: statusData.lock.writing ? "var(--status-warn-fg)" : "var(--text-muted)",
+                    }}
+                  >
+                    <Lock size={11} />
+                    <span>{lockText}</span>
+                  </span>
+                  {lastUpload ? (
+                    <span className="font-mono-code tabular-nums" style={{ color: "var(--success)" }}>
+                      · 已传 {lastUpload.filename}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <span className="park-badge font-mono-code">{statusData.arch}</span>
+                  <span className="font-mono-code tabular-nums">
+                    已缓存 {statusData.summary.images_ready}/{statusData.summary.images_total}
+                  </span>
+                  <span className="font-mono-code tabular-nums" style={{ color: "var(--text-muted)" }}>
+                    · {formatBytes(imageBytes)}
+                  </span>
+                  {selectedImages.size > 0 ? (
+                    <span className="font-mono-code tabular-nums" style={{ color: "var(--xblue)" }}>
+                      · 已选 {selectedImages.size}
+                    </span>
+                  ) : null}
+                  <span
+                    className="hidden lg:inline-flex items-center gap-1 font-mono-code tabular-nums"
+                    style={{
+                      color: statusData.lock.writing ? "var(--status-warn-fg)" : "var(--text-muted)",
+                    }}
+                  >
+                    <Lock size={11} />
+                    <span>{lockText}</span>
+                  </span>
+                </>
+              )
+            ) : null}
+          </div>
+
+          {statusData.scope === "cluster" ? (
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {mode === "packages" ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download size={13} />}
+                    disabled={!canDownload || !statusData.target_id}
+                    onClick={() =>
+                      statusData.target_id &&
+                      void launchJob(
+                        () =>
+                          startArtifactsDownload({
+                            cluster_id: statusData.target_id!,
+                            scopes: ["binaries", "archives", "charts", "debs"],
+                            force: false,
+                          }),
+                        "拉取制品",
+                      )
+                    }
+                  >
+                    拉取制品
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<FileUp size={13} />}
+                    onClick={() => {
+                      handleCategoryChange("bin");
+                      setUploadOpen(true);
+                    }}
+                  >
+                    上传制品
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <DropdownMenu
+                    trigger={
+                      <IconButton size="sm" aria-label="更多镜像操作" title="更多镜像操作">
+                        <MoreHorizontal size={14} />
+                      </IconButton>
+                    }
+                    items={[
+                      {
+                        key: "force-pull",
+                        label: "强制重拉镜像",
+                        icon: <RotateCcw size={13} />,
+                        disabled: !activeClusterId || !canDownload,
+                        onSelect: () => {
+                          if (activeClusterId) {
+                            void launchJob(
+                              () =>
+                                startRegistryPull(activeClusterId, {
+                                  image_names: selectedImageArray,
+                                  force: true,
+                                  insecure: false,
+                                }),
+                              "强制重拉",
+                            );
+                          }
+                        },
                       },
-                    },
-                    {
-                      key: "sync-projects",
-                      label: "补建 Harbor 项目",
-                      icon: <Layers size={13} />,
-                      disabled: !activeClusterId || syncBusy,
-                      onSelect: () => void handleSyncProjects(),
-                    },
-                    {
-                      key: "mirror-import",
-                      label: "导入额外镜像",
-                      icon: <Download size={13} />,
-                      disabled: !activeClusterId,
-                      onSelect: () => setMirrorOpen(true),
-                    },
-                    {
-                      key: "upload-tar",
-                      label: "上传镜像包",
-                      icon: <FileUp size={13} />,
-                      dividerBefore: true,
-                      onSelect: () => {
-                        handleCategoryChange("images");
-                        setUploadOpen(true);
+                      {
+                        key: "sync-projects",
+                        label: "补建 Harbor 项目",
+                        icon: <Layers size={13} />,
+                        disabled: !activeClusterId || syncBusy,
+                        onSelect: () => void handleSyncProjects(),
                       },
-                    },
-                  ]}
-                />
-                <IconButton size="sm" aria-label="刷新" title="刷新" onClick={() => void loadStatus()}>
-                  <RefreshCw size={13} />
-                </IconButton>
-              </>
-            )
-          }
-        />
+                      {
+                        key: "mirror-import",
+                        label: "导入额外镜像",
+                        icon: <Download size={13} />,
+                        disabled: !activeClusterId,
+                        onSelect: () => setMirrorOpen(true),
+                      },
+                      {
+                        key: "upload-tar",
+                        label: "上传镜像包",
+                        icon: <FileUp size={13} />,
+                        dividerBefore: true,
+                        onSelect: () => {
+                          handleCategoryChange("images");
+                          setUploadOpen(true);
+                        },
+                      },
+                    ]}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="hidden sm:block h-4 w-px mx-0.5 shrink-0"
+                    style={{ backgroundColor: "var(--border)" }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Activity size={13} />}
+                    disabled={!activeClusterId || pingBusy}
+                    onClick={() => void handlePing()}
+                  >
+                    {pingBusy ? "探测中…" : "探测私库"}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download size={13} />}
+                    disabled={!activeClusterId || !canDownload}
+                    onClick={() =>
+                      activeClusterId &&
+                      void launchJob(
+                        () =>
+                          startRegistryPull(activeClusterId, {
+                            image_names: selectedImageArray,
+                            force: false,
+                            insecure: false,
+                          }),
+                        "拉取镜像",
+                      )
+                    }
+                  >
+                    {selectedImages.size > 0 ? `拉取镜像 (${selectedImages.size})` : "拉取镜像"}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<Upload size={13} />}
+                    disabled={!activeClusterId || !canDownload}
+                    onClick={() =>
+                      activeClusterId &&
+                      void launchJob(
+                        () => startRegistryPush(activeClusterId, selectedImageArray),
+                        "推送私库",
+                      )
+                    }
+                  >
+                    {selectedImages.size > 0 ? `推送私库 (${selectedImages.size})` : "推送私库"}
+                  </Button>
+                </>
+              )}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {mode === "images" && pingResult ? (

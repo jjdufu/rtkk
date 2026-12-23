@@ -1,8 +1,7 @@
-import { CheckCircle2, Clock, Loader2, Package, RefreshCw, Server, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Loader2, Package, Server, XCircle } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, IconButton } from "../components/primitives/Button";
+import { Button } from "../components/primitives/Button";
 import { DataTable, type DataTableColumn } from "../components/primitives/DataTable";
-import { PageToolbar } from "../components/primitives/PageToolbar";
 import { Select, type SelectOption } from "../components/primitives/Select";
 import { StateView } from "../components/primitives/StateView";
 import { useToast } from "../components/primitives/Toast";
@@ -324,59 +323,47 @@ export function JobsPage({ onNavigate }: JobsPageProps) {
 
   return (
     <div className="space-y-3 w-full min-w-0 flex-1 flex flex-col">
-      <PageToolbar
-        left={
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex flex-wrap items-center gap-1">
-              {QUICK_STATUS_FILTERS.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  data-active={statusFilter === opt.value ? "true" : "false"}
-                  onClick={() => setStatusFilter(opt.value)}
-                  className="rtkk-chip h-7 px-2.5 text-xs"
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <div className="w-28">
-              <Select
-                ariaLabel="类型筛选"
-                value={categoryFilter}
-                options={CATEGORY_OPTIONS}
-                onChange={setCategoryFilter}
-              />
-            </div>
-            <div className="w-40">
-              <Select
-                ariaLabel="对象筛选"
-                value={targetFilter}
-                options={targetOptions}
-                onChange={setTargetFilter}
-              />
-            </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="rtkk-segmented" role="group" aria-label="状态筛选">
+            {QUICK_STATUS_FILTERS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                data-active={statusFilter === opt.value ? "true" : "false"}
+                onClick={() => setStatusFilter(opt.value)}
+                className="rtkk-segmented-item"
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
-        }
-        right={
-          <>
-            <span
-              className="text-xs font-mono-code tabular-nums mr-1"
-              style={{ color: "var(--text-muted)" }}
-            >
-              共 {visibleJobs.length} 条
-            </span>
-            <IconButton
+          <div className="w-28">
+            <Select
               size="sm"
-              aria-label="刷新"
-              title="刷新"
-              onClick={() => void loadJobs()}
-            >
-              <RefreshCw size={13} />
-            </IconButton>
-          </>
-        }
-      />
+              ariaLabel="类型筛选"
+              value={categoryFilter}
+              options={CATEGORY_OPTIONS}
+              onChange={setCategoryFilter}
+            />
+          </div>
+          <div className="w-40">
+            <Select
+              size="sm"
+              ariaLabel="对象筛选"
+              value={targetFilter}
+              options={targetOptions}
+              onChange={setTargetFilter}
+            />
+          </div>
+        </div>
+        <span
+          className="text-xs font-mono-code tabular-nums shrink-0"
+          style={{ color: "var(--text-muted)" }}
+        >
+          共 {visibleJobs.length} 条
+        </span>
+      </div>
 
       <StateView loading={loading} error={error} onRetry={() => void loadJobs()}>
         <DataTable
