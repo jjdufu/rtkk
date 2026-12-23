@@ -31,15 +31,58 @@ networking:
   dnsDomain: {{ default "cluster.local" .cluster_domain }}
   podSubnet: {{ default "10.233.0.0/18" .pod_subnet }}
   serviceSubnet: {{ default "10.233.64.0/18" .service_subnet }}
+{{- $auditEnabled := eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true" -}}
+{{- $auditLogPath := default "/var/log/kubernetes/audit/audit.log" .apiserver_audit_log_path -}}
+{{- $auditLogDir := default (regexReplaceAll "/[^/]+$" $auditLogPath "") .apiserver_audit_log_dir -}}
+{{- $auditPolicyFile := default "/etc/kubernetes/audit/policy.yaml" .apiserver_audit_policy_file -}}
+{{- $encPath := default "" .apiserver_encryption_config_path -}}
+{{- $encEnabled := not (empty $encPath) -}}
+# Optional apiserver audit logging (default off; watch disk usage) and Secret encryption
+# at rest (default off; losing encryption keys renders stored Secrets unreadable).
 apiServer:
-  extraEnvs:
-    - name: KUBE_WATCHCACHE_CONSISTENCY_CHECKER
-      value: "false"
   extraArgs:
     - name: authorization-mode
       value: Node,RBAC
     - name: enable-aggregator-routing
       value: "true"
+{{- if $auditEnabled }}
+    - name: audit-log-path
+      value: "{{ $auditLogPath }}"
+    - name: audit-log-maxage
+      value: "{{ int (default "30" .apiserver_audit_log_maxage) }}"
+    - name: audit-log-maxbackup
+      value: "{{ int (default "10" .apiserver_audit_log_maxbackup) }}"
+    - name: audit-log-maxsize
+      value: "{{ int (default "100" .apiserver_audit_log_maxsize) }}"
+    - name: audit-policy-file
+      value: "{{ $auditPolicyFile }}"
+{{- end }}
+{{- if $encEnabled }}
+    - name: encryption-provider-config
+      value: "{{ $encPath }}"
+{{- end }}
+{{- if or $auditEnabled $encEnabled }}
+  extraVolumes:
+{{- if $auditEnabled }}
+    - name: apiserver-audit-policy
+      hostPath: "{{ $auditPolicyFile }}"
+      mountPath: "{{ $auditPolicyFile }}"
+      readOnly: true
+      pathType: File
+    - name: apiserver-audit-logs
+      hostPath: "{{ $auditLogDir }}"
+      mountPath: "{{ $auditLogDir }}"
+      readOnly: false
+      pathType: DirectoryOrCreate
+{{- end }}
+{{- if $encEnabled }}
+    - name: apiserver-encryption-config
+      hostPath: "{{ $encPath }}"
+      mountPath: "{{ $encPath }}"
+      readOnly: true
+      pathType: File
+{{- end }}
+{{- end }}
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration

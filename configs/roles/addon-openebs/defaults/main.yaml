@@ -1,1 +1,2 @@
 openebs_version: "4.6.0"
+openebs_hdd_enabled: false

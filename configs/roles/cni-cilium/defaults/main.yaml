@@ -2,3 +2,6 @@ cni_plugin: "cilium"
 ca_cert_validity: "867240h"
 cert_validity: "867240h"
 cluster_pool_mask_size: "24"
+cilium_envoy_enabled: true
+cilium_envoy_access_log_enabled: false
+cilium_l2_external_ips: false

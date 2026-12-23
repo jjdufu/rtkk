@@ -39,9 +39,11 @@ images:
   - name: operator-generic
     source: "quay.io/cilium/operator-generic:{{ .cilium_version }}"
     target: "{{ .registry.url }}/operator-generic:{{ .cilium_version }}"
+{{- if and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") }}
   - name: cilium-envoy
     source: "quay.io/cilium/cilium-envoy:{{ .cilium_envoy_version }}"
     target: "{{ .registry.url }}/cilium-envoy:{{ .cilium_envoy_version }}"
+{{- end }}
 {{- end }}
 {{- if .addons }}
 {{- if and (ne .addons.openebs_localpv false) (ne .addons.openebs_localpv "false") }}

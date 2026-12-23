@@ -104,7 +104,47 @@
   when: 'or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false")'
 - name: Wait for Cilium CRDs to become established
   shell: '{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) -}}kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=Established --timeout=20s crd/ciliumnodes.cilium.io{{ if ne (printf "%v" (default false .cilium_l2_announcements)) "false" }} crd/ciliumloadbalancerippools.cilium.io crd/ciliuml2announcementpolicies.cilium.io{{ end }}{{ if $lrp }} crd/ciliumlocalredirectpolicies.cilium.io{{ end }}'
-  when: '{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) -}}{{ or $l2 $lrp (not (empty .custom_manifests)) }}'
+  when: '{{- $kpr := or (ne (printf "%v" (default false .cilium_kube_proxy_replacement)) "false") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" -}}{{- $ndns := ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false" -}}{{- $lrpCfg := printf "%v" (default "auto" .cilium_local_redirect_policy) -}}{{- $lrp := or (eq $lrpCfg "true") (and (eq $lrpCfg "auto") $kpr $ndns) -}}{{ or $l2 $lrp (not (empty .custom_manifests)) (not (empty .cluster_manifests)) }}'
   retries: 24
   delay: 5
   changed_when: "false"
+# Note: Reserve 1 IP from a small L2 pool (e.g. via lbipam.cilium.io/ips) for a unified Ingress.
+- name: Render Cilium L2 LoadBalancer IP pool and announcement policy
+  copy:
+    content: |
+      apiVersion: cilium.io/v2
+      kind: CiliumLoadBalancerIPPool
+      metadata:
+        name: {{ default "default-l2-pool" .cilium_l2_pool_name }}
+      spec:
+        blocks:
+          - start: "{{ .cilium_l2_pool_start }}"
+            stop: "{{ .cilium_l2_pool_stop }}"
+      ---
+      apiVersion: cilium.io/v2alpha1
+      kind: CiliumL2AnnouncementPolicy
+      metadata:
+        name: {{ default "default-l2-policy" .cilium_l2_policy_name }}
+      spec:
+        {{- if gt (len .groups.kube_node) 0 }}
+        nodeSelector:
+          matchExpressions:
+            - key: node-role.kubernetes.io/control-plane
+              operator: DoesNotExist
+        {{- end }}
+        {{- if not (empty .cilium_l2_interfaces) }}
+        interfaces:
+          {{- range .cilium_l2_interfaces }}
+          - "{{ . }}"
+          {{- end }}
+        {{- end }}
+        loadBalancerIPs: true
+        externalIPs: {{ eq (printf "%v" (default false .cilium_l2_external_ips)) "true" }}
+    dest: "/etc/kubernetes/addons/cilium-l2-lb.yaml"
+    mode: "0644"
+  when: '{{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" -}}{{ and $l2 (not (empty .cilium_l2_pool_start)) (not (empty .cilium_l2_pool_stop)) }}'
+- name: Apply Cilium L2 LoadBalancer IP pool and announcement policy
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/cilium-l2-lb.yaml"
+  when: '{{- $l2 := ne (printf "%v" (default false .cilium_l2_announcements)) "false" -}}{{ and $l2 (not (empty .cilium_l2_pool_start)) (not (empty .cilium_l2_pool_stop)) }}'
+  retries: 18
+  delay: 5

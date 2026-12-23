@@ -43,13 +43,17 @@ spec:
       image: "{{ .registry.url }}/kube-vip:{{ .kube_vip_version }}"
       imagePullPolicy: IfNotPresent
       name: kube-vip
-      resources: {}
+      resources:
+        requests:
+          cpu: 20m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
       securityContext:
         capabilities:
           add:
             - NET_ADMIN
             - NET_RAW
-            - SYS_TIME
       volumeMounts:
         - mountPath: /etc/kubernetes/admin.conf
           name: kubeconfig

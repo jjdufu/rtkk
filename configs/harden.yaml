@@ -120,7 +120,8 @@
         {{- $cfgRep := int (default "0" .coredns_replicas) -}}
         {{- $autoRep := ternary 3 $clusterLen (ge $clusterLen 3) -}}
         {{- $targetRep := ternary $cfgRep $autoRep (gt $cfgRep 0) -}}
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]}}}}'
+        {{- $excludeCp := and (eq (printf "%v" (default false .coredns_exclude_control_plane)) "true") (ge (len .groups.kube_node) $targetRep) -}}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]{{- if $excludeCp }},"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}{{- end }}}}}'
       when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
       tags: ["coredns"]
     - name: Render CoreDNS PodDisruptionBudget
@@ -227,7 +228,6 @@
           [Service]
           Type=oneshot
           UMask=0077
-          Environment=ETCDCTL_API=3
           ExecStart=/bin/sh -eu -c 'dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"; install -d -m 0700 "$dir"; ts="$(date +%%Y%%m%%d-%%H%%M%%S)"; tmp="$dir/etcd-$ts.db.tmp"; dst="$dir/etcd-$ts.db"; /usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem snapshot save "$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$dst"; find "$dir" -maxdepth 1 -type f -name "etcd-*.db" -mtime +{{ int (default "7" .etcd_snapshot_retention_days) }} -delete'
         dest: "/etc/systemd/system/rtkk-etcd-snapshot.service"
         mode: "0644"
@@ -336,6 +336,9 @@
     - role: addon-nodelocaldns
       tags: ["nodelocaldns"]
       when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true (index . "addons" "nodelocaldns"))) "false")'
+    - role: custom-manifests
+      tags: ["cni", "addons", "custom"]
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (not (empty .custom_manifests)) (not (empty .cluster_manifests)))'
 
 - name: Stage 3b - Clean Residual kube-proxy Rules, NodeLocalDNS Dummy Links and VXLAN Interfaces
   hosts: k8s_cluster

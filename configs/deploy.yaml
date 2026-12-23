@@ -865,7 +865,6 @@
           [Service]
           Type=oneshot
           UMask=0077
-          Environment=ETCDCTL_API=3
           ExecStart=/bin/sh -eu -c 'dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"; install -d -m 0700 "$dir"; ts="$(date +%%Y%%m%%d-%%H%%M%%S)"; tmp="$dir/etcd-$ts.db.tmp"; dst="$dir/etcd-$ts.db"; /usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem snapshot save "$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$dst"; find "$dir" -maxdepth 1 -type f -name "etcd-*.db" -mtime +{{ int (default "7" .etcd_snapshot_retention_days) }} -delete'
         dest: "/etc/systemd/system/rtkk-etcd-snapshot.service"
         mode: "0644"
@@ -1228,7 +1227,7 @@
       when: '{{- if ne .inventory_hostname .first_control_plane -}}false{{- else -}}{{ ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}{{- end -}}'
     - role: custom-manifests
       tags: ["cni", "addons", "custom"]
-      when: 'and (eq .inventory_hostname .first_control_plane) (not (empty .custom_manifests))'
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (not (empty .custom_manifests)) (not (empty .cluster_manifests)))'
   tasks:
     - name: Converge CoreDNS single-node deployment without multi-node PDB
       shell: |
@@ -1244,7 +1243,8 @@
         {{- $cfgRep := int (default "0" .coredns_replicas) -}}
         {{- $autoRep := ternary 3 $clusterLen (ge $clusterLen 3) -}}
         {{- $targetRep := ternary $cfgRep $autoRep (gt $cfgRep 0) -}}
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]}}}}'
+        {{- $excludeCp := and (eq (printf "%v" (default false .coredns_exclude_control_plane)) "true") (ge (len .groups.kube_node) $targetRep) -}}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]{{- if $excludeCp }},"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}{{- end }}}}}'
       when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
       tags: ["cni", "addons", "coredns"]
     - name: Render CoreDNS PodDisruptionBudget manifest
@@ -1411,3 +1411,126 @@
       fetch:
         src: "/etc/kubernetes/kubelet.conf"
         dest: "./rtkk_bak/nodes/{{ .ip }}/kubeconfig/kubelet.conf"
+
+- name: Play 10 - Post-Deploy Health and Compliance Checks
+  hosts: kube_control_plane
+  tasks:
+    - name: Verify critical kube-system components define memory requests and limits
+      shell: |
+        set -eu
+        {{ $isCilium := eq (default "cilium" .cni_plugin) "cilium" -}}
+        {{- $envoyEnabled := and $isCilium (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") -}}
+        {{- $openebs := or (not .addons) (and (ne .addons.openebs_localpv false) (ne .addons.openebs_localpv "false")) -}}
+        {{- $metrics := ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}
+        check_pods() {
+          sel="$1"
+          label="$2"
+          out="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -l "$sel" -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].resources.requests.memory}{"|"}{.spec.containers[0].resources.limits.memory}{"\n"}{end}')"
+          if [ -z "$out" ]; then
+            echo "missing pods for $label ($sel)" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out" | while IFS='|' read -r name req lim; do
+            [ -n "$name" ] || continue
+            if [ -z "$req" ] || [ -z "$lim" ]; then
+              echo "$label pod $name missing resources.requests.memory ('$req') or limits.memory ('$lim')" >&2
+              exit 1
+            fi
+          done
+        }
+        kv_out="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].resources.requests.memory}{"|"}{.spec.containers[0].resources.limits.memory}{"\n"}{end}' | grep '^kube-vip-' || true)"
+        if [ -z "$kv_out" ]; then
+          echo "missing kube-vip static pods" >&2
+          exit 1
+        fi
+        printf '%s\n' "$kv_out" | while IFS='|' read -r name req lim; do
+          [ -n "$name" ] || continue
+          if [ -z "$req" ] || [ -z "$lim" ]; then
+            echo "kube-vip pod $name missing resources.requests.memory ('$req') or limits.memory ('$lim')" >&2
+            exit 1
+          fi
+        done
+        {{- if $isCilium }}
+        check_pods "k8s-app=cilium" "cilium"
+        check_pods "io.cilium/app=operator" "cilium-operator"
+        {{- end }}
+        {{- if $envoyEnabled }}
+        check_pods "k8s-app=cilium-envoy" "cilium-envoy"
+        {{- end }}
+        {{- if $openebs }}
+        check_pods "name=openebs-localpv-provisioner" "openebs-localpv-provisioner"
+        {{- end }}
+        {{- if $metrics }}
+        check_pods "k8s-app=metrics-server" "metrics-server"
+        {{- end }}
+      when: 'eq .inventory_hostname .first_control_plane'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify metrics-server replicas are spread across distinct nodes
+      shell: |
+        set -eu
+        nodes="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=metrics-server --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sed '/^$/d')"
+        total="$(printf '%s\n' "$nodes" | wc -l)"
+        uniq="$(printf '%s\n' "$nodes" | sort -u | wc -l)"
+        if [ "$total" -lt 2 ] || [ "$uniq" -ne "$total" ]; then
+          echo "metrics-server anti-affinity check failed: total=$total unique_nodes=$uniq" >&2
+          exit 1
+        fi
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1) (ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false")'
+      retries: 12
+      delay: 5
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify required kube-system PodDisruptionBudgets exist
+      shell: |
+        set -eu
+        pdbs="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pdb -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')"
+        require_pdb() {
+          if ! printf '%s\n' "$pdbs" | grep -qx "$1"; then
+            echo "missing kube-system PodDisruptionBudget: $1" >&2
+            exit 1
+          fi
+        }
+        require_pdb coredns
+        {{- if eq (default "cilium" .cni_plugin) "cilium" }}
+        require_pdb cilium-operator
+        {{- end }}
+        {{- if ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false" }}
+        require_pdb metrics-server
+        {{- end }}
+      when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify Cilium L2 IP pools and announcement policy exclude control-plane nodes
+      shell: |
+        set -eu
+        pools="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumloadbalancerippools --no-headers 2>/dev/null | sed '/^$/d' | wc -l)"
+        policies="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliuml2announcementpolicies --no-headers 2>/dev/null | sed '/^$/d' | wc -l)"
+        if [ "$pools" -lt 1 ] || [ "$policies" -lt 1 ]; then
+          echo "Cilium L2 incomplete: pools=$pools policies=$policies" >&2
+          exit 1
+        fi
+        {{- if gt (len .groups.kube_node) 0 }}
+        sel="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliuml2announcementpolicies -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .spec.nodeSelector.matchExpressions[*]}{.key}={.operator};{" "}{end}{"\n"}{end}')"
+        if ! printf '%s\n' "$sel" | grep -Fq "node-role.kubernetes.io/control-plane=DoesNotExist"; then
+          echo "CiliumL2AnnouncementPolicy must exclude node-role.kubernetes.io/control-plane via DoesNotExist: $sel" >&2
+          exit 1
+        fi
+        {{- end }}
+      when: '{{- $l2 := and (eq (default "cilium" .cni_plugin) "cilium") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $hasCfg := or (and (not (empty .cilium_l2_pool_start)) (not (empty .cilium_l2_pool_stop))) (not (empty .cluster_manifests)) (not (empty .custom_manifests)) -}}{{ and (eq .inventory_hostname .first_control_plane) $l2 $hasCfg }}'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Report cluster Warning events after deployment
+      shell: |
+        set -eu
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get events -A --field-selector type=Warning --no-headers 2>/dev/null || true
+      when: 'eq .inventory_hostname .first_control_plane'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify metrics API responds to kubectl top nodes
+      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf top nodes"
+      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false")'
+      retries: 12
+      delay: 5
+      changed_when: "false"
+      tags: ["verify"]

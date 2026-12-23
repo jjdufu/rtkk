@@ -1,21 +1,52 @@
+{{- $envoyEnabled := and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") -}}
+{{- $envoyAccessLog := eq (printf "%v" (default false .cilium_envoy_access_log_enabled)) "true" -}}
+{{- $multiNode := gt (len .groups.k8s_cluster) 1 -}}
 image:
   override: "{{ .registry.url }}/cilium:{{ .cilium_version }}"
   pullPolicy: "IfNotPresent"
   useDigest: false
 
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
 operator:
-  replicas: {{ if gt (len .groups.k8s_cluster) 1 }}2{{ else }}1{{ end }}
+  replicas: {{ if $multiNode }}2{{ else }}1{{ end }}
   image:
     override: "{{ .registry.url }}/operator-generic:{{ .cilium_version }}"
     pullPolicy: "IfNotPresent"
     useDigest: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  {{- if $multiNode }}
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  {{- end }}
 
 envoy:
-  enabled: true
+  enabled: {{ $envoyEnabled }}
+  {{- if $envoyEnabled }}
   image:
     override: "{{ .registry.url }}/cilium-envoy:{{ .cilium_envoy_version }}"
     pullPolicy: "IfNotPresent"
     useDigest: false
+  log:
+    accessLogEnabled: {{ $envoyAccessLog }}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  {{- end }}
 
 ipam:
   mode: "cluster-pool"

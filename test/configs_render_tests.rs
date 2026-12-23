@@ -2851,3 +2851,316 @@ fn kubectl_node_operations_resolve_real_node_name_by_internal_ip() -> Result<(),
     }
     Ok(())
 }
+
+fn assert_hardening_metrics_cilium_kubevip(cp_ctx: &Value) -> Result<(), String> {
+    let ms_ha = render_config_template("templates/metrics-server.yaml.gtmpl", cp_ctx)?;
+    let ms_ha_docs = parse_multi_doc_yaml("metrics-server-ha", &ms_ha)?;
+    let ms_deploy = ms_ha_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("Deployment"))
+        .ok_or("missing metrics-server Deployment")?;
+    let ms_res = ms_deploy
+        .pointer("/spec/template/spec/containers/0/resources")
+        .ok_or("missing metrics-server resources")?;
+    ensure(
+        ms_res.pointer("/requests/memory").and_then(Value::as_str) == Some("200Mi")
+            && ms_res.pointer("/limits/memory").and_then(Value::as_str) == Some("512Mi")
+            && ms_res.pointer("/limits/cpu").is_none()
+            && ms_deploy
+                .pointer("/spec/template/spec/affinity/podAntiAffinity/requiredDuringSchedulingIgnoredDuringExecution/0/topologyKey")
+                .and_then(Value::as_str)
+                == Some("kubernetes.io/hostname")
+            && ms_deploy
+                .pointer("/spec/template/spec/topologySpreadConstraints/0/whenUnsatisfiable")
+                .and_then(Value::as_str)
+                == Some("DoNotSchedule"),
+        &format!("metrics-server HA/resources mismatch:\n{ms_ha}"),
+    )?;
+    ensure(
+        ms_ha_docs.iter().any(|d| {
+            d.get("kind").and_then(Value::as_str) == Some("PodDisruptionBudget")
+                && d.pointer("/metadata/name").and_then(Value::as_str) == Some("metrics-server")
+                && d.pointer("/spec/maxUnavailable").and_then(Value::as_u64) == Some(1)
+        }),
+        "multi-node metrics-server must include PodDisruptionBudget with maxUnavailable: 1",
+    )?;
+    let mut single_ctx = cp_ctx.clone();
+    if let Some(groups) = single_ctx.get_mut("groups").and_then(Value::as_object_mut) {
+        groups.insert("k8s_cluster".to_string(), json!(["c23-p61"]));
+    }
+    let ms_single = render_config_template("templates/metrics-server.yaml.gtmpl", &single_ctx)?;
+    ensure(
+        !ms_single.contains("kind: PodDisruptionBudget"),
+        "single-node metrics-server must omit PodDisruptionBudget",
+    )?;
+
+    assert_hardening_cilium_and_kubevip(cp_ctx, &single_ctx)
+}
+
+fn assert_hardening_cilium_and_kubevip(cp_ctx: &Value, single_ctx: &Value) -> Result<(), String> {
+    let cil_ha = render_config_template("templates/cilium-values.yaml.gtmpl", cp_ctx)?;
+    let cil_root = parse_multi_doc_yaml("cilium-ha-hardening", &cil_ha)?
+        .into_iter()
+        .next()
+        .ok_or("missing cilium root")?;
+    ensure(
+        cil_root
+            .pointer("/resources/requests/memory")
+            .and_then(Value::as_str)
+            == Some("512Mi")
+            && cil_root
+                .pointer("/resources/limits/memory")
+                .and_then(Value::as_str)
+                == Some("2Gi")
+            && cil_root.pointer("/resources/limits/cpu").is_none()
+            && cil_root
+                .pointer("/operator/resources/limits/memory")
+                .and_then(Value::as_str)
+                == Some("512Mi")
+            && cil_root.pointer("/operator/resources/limits/cpu").is_none()
+            && cil_root
+                .pointer("/operator/podDisruptionBudget/enabled")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && cil_root
+                .pointer("/operator/podDisruptionBudget/maxUnavailable")
+                .and_then(Value::as_u64)
+                == Some(1)
+            && cil_root
+                .pointer("/envoy/log/accessLogEnabled")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && cil_root
+                .pointer("/envoy/resources/limits/memory")
+                .and_then(Value::as_str)
+                == Some("512Mi")
+            && cil_root.pointer("/envoy/resources/limits/cpu").is_none(),
+        &format!("unexpected cilium-values defaults:\n{cil_ha}"),
+    )?;
+    let cil_single = render_config_template("templates/cilium-values.yaml.gtmpl", single_ctx)?;
+    ensure(
+        !cil_single.contains("podDisruptionBudget:"),
+        "single-node cilium-values must omit operator.podDisruptionBudget",
+    )?;
+    for disabled_val in [json!(false), json!("false")] {
+        let mut no_envoy_ctx = cp_ctx.clone();
+        if let Some(obj) = no_envoy_ctx.as_object_mut() {
+            obj.insert("cilium_envoy_enabled".to_string(), disabled_val);
+        }
+        let no_envoy_cil =
+            render_config_template("templates/cilium-values.yaml.gtmpl", &no_envoy_ctx)?;
+        let no_envoy_imgs = render_config_template("images.yaml", &no_envoy_ctx)?;
+        ensure(
+            no_envoy_cil.contains("enabled: false") && !no_envoy_imgs.contains("cilium-envoy"),
+            "cilium_envoy_enabled=false must disable envoy and omit cilium-envoy image",
+        )?;
+    }
+
+    let kv = render_config_template("templates/kube-vip.yaml.gtmpl", cp_ctx)?;
+    let kv_doc = parse_multi_doc_yaml("kube-vip-hardening", &kv)?
+        .into_iter()
+        .next()
+        .ok_or("missing kube-vip doc")?;
+    let caps: Vec<&str> = kv_doc
+        .pointer("/spec/containers/0/securityContext/capabilities/add")
+        .and_then(Value::as_array)
+        .ok_or("missing kube-vip caps")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    ensure(
+        caps == vec!["NET_ADMIN", "NET_RAW"]
+            && kv_doc
+                .pointer("/spec/containers/0/resources/limits/memory")
+                .and_then(Value::as_str)
+                == Some("256Mi")
+            && kv_doc
+                .pointer("/spec/containers/0/resources/limits/cpu")
+                .is_none(),
+        &format!("unexpected kube-vip caps/resources:\n{kv}"),
+    )
+}
+
+fn assert_hardening_openebs_and_kubeadm(cp_ctx: &Value) -> Result<(), String> {
+    let lv_default = render_config_template("templates/local-volume.yaml.gtmpl", cp_ctx)?;
+    ensure(
+        lv_default.contains("memory: 256Mi") && !lv_default.contains("name: local-hdd"),
+        "default local-volume must set 256Mi limit and omit local-hdd",
+    )?;
+    let mut hdd_ctx = cp_ctx.clone();
+    if let Some(obj) = hdd_ctx.as_object_mut() {
+        obj.insert("openebs_hdd_enabled".to_string(), json!(true));
+    }
+    let lv_hdd = render_config_template("templates/local-volume.yaml.gtmpl", &hdd_ctx)?;
+    let lv_hdd_docs = parse_multi_doc_yaml("local-volume-hdd", &lv_hdd)?;
+    let hdd_sc_names: Vec<&str> = lv_hdd_docs
+        .iter()
+        .filter(|d| d.get("kind").and_then(Value::as_str) == Some("StorageClass"))
+        .filter_map(|d| d.pointer("/metadata/name").and_then(Value::as_str))
+        .collect();
+    ensure(
+        hdd_sc_names.contains(&"local-hdd")
+            && hdd_sc_names.contains(&"local-hdd-retain")
+            && lv_hdd.contains("XFSQuota")
+            && lv_hdd.contains("storage-tier/hdd"),
+        &format!("openebs_hdd_enabled=true must render HDD XFSQuota SCs:\n{lv_hdd}"),
+    )?;
+
+    let ka_default = render_config_template("templates/kubeadm-config.yaml.gtmpl", cp_ctx)?;
+    ensure(
+        !ka_default.contains("KUBE_WATCHCACHE_CONSISTENCY_CHECKER")
+            && !ka_default.contains("audit-log-path")
+            && !ka_default.contains("encryption-provider-config"),
+        &format!("unexpected default kubeadm-config flags:\n{ka_default}"),
+    )?;
+    let mut sec_ctx = cp_ctx.clone();
+    if let Some(obj) = sec_ctx.as_object_mut() {
+        obj.insert("apiserver_audit_log_enabled".to_string(), json!(true));
+        obj.insert(
+            "apiserver_encryption_config_path".to_string(),
+            json!("/etc/kubernetes/enc/encryption.yaml"),
+        );
+    }
+    let ka_sec = render_config_template("templates/kubeadm-config.yaml.gtmpl", &sec_ctx)?;
+    parse_multi_doc_yaml("kubeadm-audit-enc", &ka_sec)?;
+    ensure(
+        ka_sec.contains("audit-log-path")
+            && ka_sec.contains("audit-policy-file")
+            && ka_sec.contains("encryption-provider-config")
+            && ka_sec.contains("apiserver-audit-logs")
+            && ka_sec.contains("apiserver-encryption-config"),
+        &format!("optional audit/encryption fields missing:\n{ka_sec}"),
+    )
+}
+
+fn assert_hardening_manifests_l2_and_play10(cp_ctx: &Value) -> Result<(), String> {
+    for rel in ["deploy.yaml", "harden.yaml"] {
+        let raw = read_config_file(rel)?;
+        ensure(
+            !raw.contains("ETCDCTL_API=3"),
+            &format!("{rel} must not set deprecated ETCDCTL_API=3"),
+        )?;
+    }
+    let deploy_pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let harden_pb = compile_playbook(&configs_dir().join("harden.yaml"))?;
+    let mut cm_only_ctx = cp_ctx.clone();
+    if let Some(obj) = cm_only_ctx.as_object_mut() {
+        obj.insert("custom_manifests".to_string(), json!([]));
+        obj.insert(
+            "cluster_manifests".to_string(),
+            json!([{ "name": "10-cilium-l2-lb-pool.yaml", "is_template": false, "apply_order": 10, "uri": "manifest://10-cilium-l2-lb-pool.yaml" }]),
+        );
+    }
+    let p6_tasks = deploy_pb
+        .0
+        .iter()
+        .find(|p| {
+            p.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Play 6 - Deploy"))
+        })
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("missing Play 6 tasks")?;
+    let cm_when = p6_tasks
+        .get(4)
+        .and_then(|t| t.when.as_ref())
+        .ok_or("missing deploy custom-manifests when")?;
+    ensure(
+        eval_condition(cm_when, &cm_only_ctx)?,
+        "cluster_manifests alone must trigger custom-manifests role in deploy.yaml",
+    )?;
+    let s3a_tasks = harden_pb
+        .0
+        .iter()
+        .find(|p| p.name.as_deref().is_some_and(|n| n.contains("Stage 3a")))
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("missing harden Stage 3a tasks")?;
+    let mut harden_matches_cm = false;
+    for t in s3a_tasks {
+        if let Some(w) = t.when.as_ref()
+            && eval_condition(w, &cm_only_ctx)?
+        {
+            harden_matches_cm = true;
+            break;
+        }
+    }
+    ensure(
+        harden_matches_cm,
+        "harden.yaml Stage 3a must run custom-manifests for cluster_manifests",
+    )?;
+
+    assert_hardening_l2_yaml_and_play10(cp_ctx, &deploy_pb, p6_tasks)
+}
+
+fn assert_hardening_l2_yaml_and_play10(
+    cp_ctx: &Value,
+    deploy_pb: &rtkk::playbook::Playbook,
+    p6_tasks: &[rtkk::tasks::Task],
+) -> Result<(), String> {
+    let mut l2_ctx = cp_ctx.clone();
+    if let Some(obj) = l2_ctx.as_object_mut() {
+        obj.insert("cilium_l2_announcements".to_string(), json!(true));
+        obj.insert("cilium_l2_pool_start".to_string(), json!("192.0.2.34"));
+        obj.insert("cilium_l2_pool_stop".to_string(), json!("192.0.2.39"));
+        obj.insert("cilium_l2_interfaces".to_string(), json!(["^ens18$"]));
+        obj.insert(
+            "addons".to_string(),
+            json!({ "nodelocaldns": true, "openebs_localpv": true, "metrics_server": true }),
+        );
+        obj.insert("coredns_exclude_control_plane".to_string(), json!(true));
+    }
+    let l2_task = p6_tasks
+        .first()
+        .and_then(|t| t.block.as_ref())
+        .and_then(|b| {
+            b.iter().find(|t| {
+                t.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Cilium L2 LoadBalancer IP pool"))
+            })
+        })
+        .ok_or("missing L2 pool render task in cni-cilium")?;
+    let l2_content_raw = l2_task
+        .copy
+        .as_ref()
+        .and_then(|c| c.get("content"))
+        .and_then(Value::as_str)
+        .ok_or("missing L2 copy.content")?;
+    let l2_yaml = render_template_string(l2_content_raw, &json_to_gtmpl(&l2_ctx))?;
+    let l2_docs = parse_multi_doc_yaml("cilium-l2-lb", &l2_yaml)?;
+    ensure(
+        l2_docs.iter().any(|d| {
+            d.get("apiVersion").and_then(Value::as_str) == Some("cilium.io/v2")
+                && d.get("kind").and_then(Value::as_str) == Some("CiliumLoadBalancerIPPool")
+        }) && l2_docs.iter().any(|d| {
+            d.get("apiVersion").and_then(Value::as_str) == Some("cilium.io/v2alpha1")
+                && d.get("kind").and_then(Value::as_str) == Some("CiliumL2AnnouncementPolicy")
+                && d.pointer("/spec/loadBalancerIPs").and_then(Value::as_bool) == Some(true)
+                && d.pointer("/spec/externalIPs").and_then(Value::as_bool) == Some(false)
+                && d.pointer("/spec/nodeSelector/matchExpressions/0/key")
+                    .and_then(Value::as_str)
+                    == Some("node-role.kubernetes.io/control-plane")
+                && d.pointer("/spec/nodeSelector/matchExpressions/0/operator")
+                    .and_then(Value::as_str)
+                    == Some("DoesNotExist")
+        }),
+        &format!("Cilium L2 pool/policy YAML mismatch:\n{l2_yaml}"),
+    )?;
+
+    let p10_idx = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 10")))
+        .ok_or("missing Play 10 in deploy.yaml")?;
+    assert_rendered_shells_valid("deploy-p10", deploy_pb, Some(&[p10_idx]), &l2_ctx)
+}
+
+#[test]
+fn cluster_hardening_fixes_for_resources_pdb_l2_envoy_openebs_and_verify() -> Result<(), String> {
+    let inv = load_base_inventory()?;
+    let flat = finalize_flat_inventory(&inv)?;
+    let cp_ctx = host_context_json(&flat, "c23-p61")?;
+    assert_hardening_metrics_cilium_kubevip(&cp_ctx)?;
+    assert_hardening_openebs_and_kubeadm(&cp_ctx)?;
+    assert_hardening_manifests_l2_and_play10(&cp_ctx)
+}

@@ -34,6 +34,60 @@ provisioner: openebs.io/local
 volumeBindingMode: WaitForFirstConsumer
 reclaimPolicy: Retain
 {{- end }}
+{{- if eq (printf "%v" (default false .openebs_hdd_enabled)) "true" }}
+# Node prerequisites for HDD tier: XFS filesystem mounted with pquota, chattr +i on unmounted dir,
+# no `nofail` in /etc/fstab, and node label `storage-tier/hdd=true`.
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-hdd
+  annotations:
+    storageclass.kubesphere.io/supported-access-modes: '["ReadWriteOnce"]'
+    openebs.io/cas-type: local
+    cas.openebs.io/config: |
+      - name: StorageType
+        value: "hostpath"
+      - name: BasePath
+        value: "{{ default "/var/openebs/local-hdd" .openebs_hdd_base_path }}"
+      - name: XFSQuota
+        enabled: "true"
+provisioner: openebs.io/local
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: false
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: "{{ default "storage-tier/hdd" .openebs_hdd_node_selector_key }}"
+        values:
+          - "true"
+{{- if and (ne .openebs_create_retain_sc false) (ne .openebs_create_retain_sc "false") }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-hdd-retain
+  annotations:
+    storageclass.kubesphere.io/supported-access-modes: '["ReadWriteOnce"]'
+    openebs.io/cas-type: local
+    cas.openebs.io/config: |
+      - name: StorageType
+        value: "hostpath"
+      - name: BasePath
+        value: "{{ default "/var/openebs/local-hdd" .openebs_hdd_base_path }}"
+      - name: XFSQuota
+        enabled: "true"
+provisioner: openebs.io/local
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+allowVolumeExpansion: false
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: "{{ default "storage-tier/hdd" .openebs_hdd_node_selector_key }}"
+        values:
+          - "true"
+{{- end }}
+{{- end }}
 ---
 # Create Maya Service Account
 apiVersion: v1
@@ -119,6 +173,12 @@ spec:
         - name: openebs-provisioner-hostpath
           imagePullPolicy: IfNotPresent
           image: "{{ .registry.url }}/provisioner-localpv:{{ .openebs_version }}"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           env:
             - name: NODE_NAME
               valueFrom:
