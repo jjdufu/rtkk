@@ -212,6 +212,8 @@
   }
 
   .park-panel {
+    --border: var(--glass-surface-border);
+    --border-subtle: var(--glass-surface-border-subtle);
     background-color: var(--glass-surface-bg);
     border: 1px solid var(--glass-surface-border);
     border-radius: var(--radius-lg);

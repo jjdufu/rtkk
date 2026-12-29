@@ -1,8 +1,10 @@
 import {
   ArrowDown,
+  ArrowUpDown,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
   Circle,
@@ -51,16 +53,47 @@ interface PipelineStep {
   hosts: Map<string, HostExecution>;
 }
 
+export interface TransferItemLog {
+  tsMs: number;
+  level: string;
+  message: string;
+}
+
+export interface TransferItemView {
+  key: string;
+  label: string;
+  phaseLabel: string;
+  sizeText: string;
+  detailText: string;
+  pct: number | null;
+  done: boolean;
+  cachedSkip: boolean;
+  failed: boolean;
+  lastTsMs: number | null;
+  summaryLine: string;
+  logs: TransferItemLog[];
+}
+
+export interface JobTransferData {
+  primaryItems: readonly TransferItemView[];
+  layerItems: readonly TransferItemView[];
+  activeCount: number;
+  completedCount: number;
+  skippedCount: number;
+  totalCount: number;
+}
+
 export interface JobLogViewerProps {
   frames: readonly SseExecutionFrame[];
   stages?: readonly PipelineStagePlan[];
   taskProgress?: ReadonlyMap<string, LiveTaskProgress>;
+  transfers?: JobTransferData;
   showPipeline?: boolean;
   jobActive?: boolean;
   jobId?: string;
 }
 
-type WorkspaceTab = "pipeline" | "nodes" | "logs";
+type WorkspaceTab = "pipeline" | "nodes" | "transfers" | "logs";
 type StepFilterMode = "all" | "active_only" | "failed_only";
 
 const ALL_STAGES_KEY = "__all__";
@@ -193,39 +226,60 @@ function summarizeStep(step: PipelineStep) {
   };
 }
 
+function filterStepHosts(step: PipelineStep, hostFilter: string): HostExecution[] {
+  return Array.from(step.hosts.values())
+    .filter((h) => hostFilter === "__all__" || h.host === hostFilter)
+    .sort(
+      (a, b) =>
+        hostPriority(a.state) - hostPriority(b.state) || compareHostNames(a.host, b.host),
+    );
+}
+
 function hostChipStyle(state: HostExecution["state"], selected: boolean) {
   if (state === "failed") {
     return {
-      borderColor: selected ? "var(--danger)" : "var(--status-err-border)",
       backgroundColor: "var(--status-err-bg)",
       color: "var(--status-err-fg)",
+      boxShadow: selected
+        ? "inset 0 0 0 1px color-mix(in srgb, var(--danger) 55%, transparent)"
+        : undefined,
     };
   }
   if (state === "running") {
     return {
-      borderColor: "color-mix(in srgb, var(--xblue) 55%, transparent)",
       backgroundColor: "var(--xblue-soft)",
       color: "var(--xblue)",
+      boxShadow: selected
+        ? "inset 0 0 0 1px color-mix(in srgb, var(--xblue) 50%, transparent)"
+        : undefined,
     };
   }
   if (state === "changed") {
     return {
-      borderColor: selected ? "var(--accent)" : "var(--status-warn-border)",
       backgroundColor: selected ? "var(--xblue-soft)" : "var(--status-warn-bg)",
       color: selected ? "var(--xblue)" : "var(--status-warn-fg)",
+      boxShadow: selected
+        ? "inset 0 0 0 1px color-mix(in srgb, var(--xblue) 45%, transparent)"
+        : undefined,
     };
   }
   if (state === "ok") {
     return {
-      borderColor: selected ? "var(--accent)" : "var(--status-ok-border)",
       backgroundColor: selected ? "var(--xblue-soft)" : "var(--status-ok-bg)",
       color: selected ? "var(--xblue)" : "var(--status-ok-fg)",
+      boxShadow: selected
+        ? "inset 0 0 0 1px color-mix(in srgb, var(--xblue) 45%, transparent)"
+        : undefined,
     };
   }
   return {
-    borderColor: selected ? "var(--accent)" : "var(--border-subtle)",
-    backgroundColor: selected ? "var(--xblue-soft)" : "var(--bg)",
+    backgroundColor: selected
+      ? "var(--xblue-soft)"
+      : "color-mix(in srgb, var(--muted) 75%, transparent)",
     color: selected ? "var(--xblue)" : "var(--text-muted)",
+    boxShadow: selected
+      ? "inset 0 0 0 1px color-mix(in srgb, var(--xblue) 45%, transparent)"
+      : undefined,
   };
 }
 
@@ -311,12 +365,17 @@ export function JobLogViewer({
   frames,
   stages = EMPTY_STAGES,
   taskProgress = EMPTY_PROGRESS_MAP,
+  transfers,
   showPipeline = true,
   jobActive = false,
   jobId,
 }: JobLogViewerProps) {
   const { pushToast } = useToast();
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>(showPipeline ? "pipeline" : "logs");
+  const hasTransfers = (transfers?.totalCount ?? 0) > 0;
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(
+    showPipeline ? "pipeline" : hasTransfers ? "transfers" : "logs",
+  );
+  const [userPickedTab, setUserPickedTab] = useState(false);
   const [selectedStageName, setSelectedStageName] = useState<string>(ALL_STAGES_KEY);
   const [userPickedStage, setUserPickedStage] = useState(false);
   const [selectedHost, setSelectedHost] = useState<string | null>(null);
@@ -326,18 +385,61 @@ export function JobLogViewer({
   const [nodeStepExpanded, setNodeStepExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [rawExpanded, setRawExpanded] = useState<Readonly<Record<string, boolean>>>({});
   const [selectedStepHost, setSelectedStepHost] = useState<Readonly<Record<string, string>>>({});
+  const [expandedTransfers, setExpandedTransfers] = useState<Readonly<Record<string, boolean>>>({});
+  const [showCompletedLayers, setShowCompletedLayers] = useState(false);
   const [hostFilter, setHostFilter] = useState("__all__");
-  const [stepFilter, setStepFilter] = useState<StepFilterMode>("all");
+  const [stepFilter, setStepFilter] = useState<StepFilterMode>(
+    showPipeline ? "active_only" : "all",
+  );
   const [wrapLines, setWrapLines] = useState(false);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const [pipelinePinned, setPipelinePinned] = useState(true);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
   const nodeStepsRef = useRef<HTMLDivElement | null>(null);
+  const pipelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const stageSidebarRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!showPipeline && activeTab !== "logs") {
-      setActiveTab("logs");
+    setUserPickedTab(false);
+    setUserPickedStage(false);
+    setStepExpandedOverrides({});
+    setPipelinePinned(true);
+    setExpandedTransfers({});
+    setShowCompletedLayers(false);
+  }, [jobId]);
+
+  useEffect(() => {
+    if (!showPipeline) {
+      if (activeTab === "pipeline" || activeTab === "nodes") {
+        setActiveTab(hasTransfers ? "transfers" : "logs");
+      } else if (!userPickedTab && hasTransfers && activeTab !== "transfers") {
+        setActiveTab("transfers");
+      } else if (!hasTransfers && activeTab === "transfers") {
+        setActiveTab("logs");
+      }
+      return;
     }
-  }, [showPipeline, activeTab]);
+    if (!hasTransfers && activeTab === "transfers") {
+      setActiveTab("pipeline");
+    }
+  }, [showPipeline, hasTransfers, activeTab, userPickedTab]);
+
+  const primaryTransfers = transfers?.primaryItems ?? [];
+  const layerTransfers = transfers?.layerItems ?? [];
+  const allTransfersExpanded =
+    primaryTransfers.length > 0 &&
+    primaryTransfers.every((item) => Boolean(expandedTransfers[item.key]));
+
+  const toggleAllTransfers = () => {
+    const nextVal = !allTransfersExpanded;
+    setExpandedTransfers((prev) => {
+      const next = { ...prev };
+      for (const item of primaryTransfers) {
+        next[item.key] = nextVal;
+      }
+      return next;
+    });
+  };
 
   const { stepsByPlay, allSteps, observedHosts, hasStructuredTasks, hostSummaries } = useMemo(() => {
     const stepsList: PipelineStep[] = [];
@@ -509,19 +611,21 @@ export function JobLogViewer({
       return;
     }
     const failedStage = effectiveStages.find((s) => s.state === "failed");
-    if (failedStage) {
-      setSelectedStageName(failedStage.rawName);
-      return;
-    }
     const activeStage = effectiveStages.find((s) => s.state === "active");
-    if (activeStage) {
-      setSelectedStageName(activeStage.rawName);
-      return;
+    const nextStage = failedStage
+      ? failedStage.rawName
+      : activeStage
+        ? activeStage.rawName
+        : effectiveStages.length > 1
+          ? ALL_STAGES_KEY
+          : (effectiveStages[0]?.rawName ?? ALL_STAGES_KEY);
+    if (nextStage !== selectedStageName) {
+      setSelectedStageName(nextStage);
+      if (jobActive && activeStage && nextStage === activeStage.rawName) {
+        setPipelinePinned(true);
+      }
     }
-    setSelectedStageName(
-      effectiveStages.length > 1 ? ALL_STAGES_KEY : (effectiveStages[0]?.rawName ?? ALL_STAGES_KEY),
-    );
-  }, [effectiveStages, userPickedStage]);
+  }, [effectiveStages, userPickedStage, selectedStageName, jobActive]);
 
   useEffect(() => {
     if (selectedHost && observedHosts.includes(selectedHost)) {
@@ -530,6 +634,23 @@ export function JobLogViewer({
     const failedHost = hostSummaries.find((h) => h.failed > 0);
     setSelectedHost(failedHost?.host ?? observedHosts[0] ?? null);
   }, [observedHosts, hostSummaries, selectedHost]);
+
+  const skippedStageCount = useMemo(
+    () => effectiveStages.filter((s) => s.state === "skipped").length,
+    [effectiveStages],
+  );
+
+  const sidebarStages = useMemo(() => {
+    if (stepFilter === "active_only") {
+      const active = effectiveStages.filter((s) => s.state !== "skipped");
+      return active.length > 0 ? active : effectiveStages;
+    }
+    if (stepFilter === "failed_only") {
+      const failed = effectiveStages.filter((s) => s.state === "failed");
+      return failed.length > 0 ? failed : effectiveStages;
+    }
+    return effectiveStages;
+  }, [effectiveStages, stepFilter]);
 
   const isMultiHost = observedHosts.length > 1;
   const isMultiStage = effectiveStages.length > 1;
@@ -608,7 +729,37 @@ export function JobLogViewer({
     [visibleStageGroups],
   );
 
+  const canExpandStep = (step: PipelineStep): boolean => {
+    const hostList = filterStepHosts(step, hostFilter);
+    const hasActiveTransfers = hostList.some(
+      (h) => h.state === "running" && taskProgress.has(taskProgressKey(h.host, step.taskName)),
+    );
+    const hasVisibleOutput = hostList.some(
+      (h) => h.stdout.trim().length > 0 || h.stderr.trim().length > 0,
+    );
+    return hostList.length > 1 || hasVisibleOutput || hasActiveTransfers;
+  };
+
+  const expandableStepKeys = useMemo(
+    () => visibleStageGroups.flatMap((g) => g.steps.filter(canExpandStep).map((s) => s.key)),
+    [visibleStageGroups, hostFilter, taskProgress],
+  );
+
+  const firstFailedStepKey = useMemo(() => {
+    for (const group of visibleStageGroups) {
+      for (const step of group.steps) {
+        if (summarizeStep(step).failed > 0) {
+          return step.key;
+        }
+      }
+    }
+    return null;
+  }, [visibleStageGroups]);
+
   const isStepExpanded = (step: PipelineStep): boolean => {
+    if (!canExpandStep(step)) {
+      return false;
+    }
     const override = stepExpandedOverrides[step.key];
     if (override !== undefined) {
       return override;
@@ -618,14 +769,16 @@ export function JobLogViewer({
   };
 
   const allVisibleExpanded =
-    visibleStepKeys.length > 0 &&
-    visibleStageGroups.every((g) => g.steps.every((s) => isStepExpanded(s)));
+    expandableStepKeys.length > 0 &&
+    visibleStageGroups.every((g) =>
+      g.steps.every((s) => !canExpandStep(s) || isStepExpanded(s)),
+    );
 
   const handleToggleExpandAll = () => {
     const nextVal = !allVisibleExpanded;
     setStepExpandedOverrides((prev) => {
       const next = { ...prev };
-      for (const key of visibleStepKeys) {
+      for (const key of expandableStepKeys) {
         next[key] = nextVal;
       }
       return next;
@@ -767,6 +920,74 @@ export function JobLogViewer({
   }, [frames, hostFilter, stepFilter, hasStructuredTasks, showPipeline]);
 
   useEffect(() => {
+    if (activeTab !== "pipeline" || !isMultiStage) {
+      return undefined;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const activeEl = stageSidebarRef.current?.querySelector<HTMLElement>(
+        '[data-stage-selected="true"]',
+      );
+      if (activeEl) {
+        activeEl.scrollIntoView({ block: "nearest" });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTab, isMultiStage, selectedStageName]);
+
+  useEffect(() => {
+    if (activeTab !== "pipeline" || !firstFailedStepKey) {
+      return undefined;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const el = pipelineScrollRef.current?.querySelector<HTMLElement>(
+        '[data-step-failed="true"]',
+      );
+      if (el) {
+        el.scrollIntoView({ block: "center" });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTab, firstFailedStepKey]);
+
+  useEffect(() => {
+    if (activeTab !== "pipeline" || !jobActive || !pipelinePinned || firstFailedStepKey) {
+      return undefined;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      const el = pipelineScrollRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    activeTab,
+    jobActive,
+    pipelinePinned,
+    firstFailedStepKey,
+    selectedStageName,
+    visibleStepKeys.length,
+    frames.length,
+    taskProgress.size,
+  ]);
+
+  const handlePipelineScroll = () => {
+    const el = pipelineScrollRef.current;
+    if (!el) {
+      return;
+    }
+    setPipelinePinned(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
+  };
+
+  const scrollPipelineToBottom = () => {
+    const el = pipelineScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+    setPipelinePinned(true);
+  };
+
+  useEffect(() => {
     if (activeTab !== "logs" || !pinnedToBottom) {
       return undefined;
     }
@@ -876,27 +1097,25 @@ export function JobLogViewer({
     >
       <div
         className="min-h-10 py-1.5 px-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
-        style={{ backgroundColor: "var(--surface)", borderColor: "var(--border-subtle)" }}
+        style={{
+          backgroundColor: "color-mix(in srgb, var(--surface) 45%, transparent)",
+          borderColor: "var(--border-subtle)",
+        }}
       >
         <div className="flex flex-wrap items-center gap-1 min-w-0">
           {showPipeline ? (
             <>
               <button
                 type="button"
-                onClick={() => setActiveTab("pipeline")}
-                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors border"
+                onClick={() => {
+                  setUserPickedTab(true);
+                  setActiveTab("pipeline");
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 style={
                   activeTab === "pipeline"
-                    ? {
-                        backgroundColor: "var(--xblue-soft)",
-                        borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                        color: "var(--xblue)",
-                      }
-                    : {
-                        backgroundColor: "transparent",
-                        borderColor: "transparent",
-                        color: "var(--text-muted)",
-                      }
+                    ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                    : { backgroundColor: "transparent", color: "var(--text-muted)" }
                 }
               >
                 <Layers size={13} />
@@ -911,20 +1130,15 @@ export function JobLogViewer({
               {isMultiHost ? (
                 <button
                   type="button"
-                  onClick={() => setActiveTab("nodes")}
-                  className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors border"
+                  onClick={() => {
+                    setUserPickedTab(true);
+                    setActiveTab("nodes");
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                   style={
                     activeTab === "nodes"
-                      ? {
-                          backgroundColor: "var(--xblue-soft)",
-                          borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                          color: "var(--xblue)",
-                        }
-                      : {
-                          backgroundColor: "transparent",
-                          borderColor: "transparent",
-                          color: "var(--text-muted)",
-                        }
+                      ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                      : { backgroundColor: "transparent", color: "var(--text-muted)" }
                   }
                 >
                   <Server size={13} />
@@ -935,22 +1149,81 @@ export function JobLogViewer({
                 </button>
               ) : null}
 
+              {hasTransfers ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserPickedTab(true);
+                    setActiveTab("transfers");
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  style={
+                    activeTab === "transfers"
+                      ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                      : { backgroundColor: "transparent", color: "var(--text-muted)" }
+                  }
+                >
+                  <ArrowUpDown size={13} />
+                  <span>传输清单</span>
+                  <span className="font-mono-code text-[11px] tabular-nums opacity-80">
+                    {primaryTransfers.length}
+                  </span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
-                onClick={() => setActiveTab("logs")}
-                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors border"
+                onClick={() => {
+                  setUserPickedTab(true);
+                  setActiveTab("logs");
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 style={
                   activeTab === "logs"
-                    ? {
-                        backgroundColor: "var(--xblue-soft)",
-                        borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                        color: "var(--xblue)",
-                      }
-                    : {
-                        backgroundColor: "transparent",
-                        borderColor: "transparent",
-                        color: "var(--text-muted)",
-                      }
+                    ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                    : { backgroundColor: "transparent", color: "var(--text-muted)" }
+                }
+              >
+                <Terminal size={13} />
+                <span>原始日志</span>
+                <span className="font-mono-code text-[11px] tabular-nums opacity-80">
+                  {rawLogEntries.length}
+                </span>
+              </button>
+            </>
+          ) : hasTransfers ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setUserPickedTab(true);
+                  setActiveTab("transfers");
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                style={
+                  activeTab === "transfers"
+                    ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                    : { backgroundColor: "transparent", color: "var(--text-muted)" }
+                }
+              >
+                <ArrowUpDown size={13} />
+                <span>传输清单</span>
+                <span className="font-mono-code text-[11px] tabular-nums opacity-80">
+                  {primaryTransfers.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setUserPickedTab(true);
+                  setActiveTab("logs");
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                style={
+                  activeTab === "logs"
+                    ? { backgroundColor: "var(--xblue-soft)", color: "var(--xblue)" }
+                    : { backgroundColor: "transparent", color: "var(--text-muted)" }
                 }
               >
                 <Terminal size={13} />
@@ -975,7 +1248,7 @@ export function JobLogViewer({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          {isMultiHost && activeTab !== "nodes" ? (
+          {isMultiHost && activeTab !== "nodes" && activeTab !== "transfers" ? (
             <div className="w-32">
               <Select
                 size="sm"
@@ -987,31 +1260,66 @@ export function JobLogViewer({
             </div>
           ) : null}
 
-          <div className="rtkk-segmented" role="group" aria-label="日志筛选">
-            {(showPipeline
-              ? ([
-                  { value: "all", label: "全部" },
-                  { value: "active_only", label: "隐藏跳过" },
-                  { value: "failed_only", label: "仅失败" },
-                ] as const)
-              : ([
-                  { value: "all", label: "全部" },
-                  { value: "failed_only", label: "仅失败" },
-                ] as const)
-            ).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                data-active={stepFilter === opt.value ? "true" : "false"}
-                onClick={() => setStepFilter(opt.value)}
-                className="rtkk-segmented-item"
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          {activeTab !== "transfers" ? (
+            <div className="rtkk-segmented" role="group" aria-label="日志筛选">
+              {(showPipeline
+                ? ([
+                    { value: "active_only", label: "有效步骤" },
+                    { value: "all", label: "全部" },
+                    { value: "failed_only", label: "仅失败" },
+                  ] as const)
+                : ([
+                    { value: "all", label: "全部" },
+                    { value: "failed_only", label: "仅失败" },
+                  ] as const)
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-active={stepFilter === opt.value ? "true" : "false"}
+                  onClick={() => setStepFilter(opt.value)}
+                  className="rtkk-segmented-item"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
 
-          {activeTab === "pipeline" && visibleStepKeys.length > 0 ? (
+          {activeTab === "transfers" ? (
+            <>
+              {layerTransfers.length > 0 ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={
+                    showCompletedLayers ? <ChevronUp size={13} /> : <ChevronDown size={13} />
+                  }
+                  onClick={() => setShowCompletedLayers((prev) => !prev)}
+                >
+                  层明细 ({layerTransfers.length})
+                </Button>
+              ) : null}
+              {primaryTransfers.length > 0 ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={
+                    allTransfersExpanded ? (
+                      <ChevronsDownUp size={13} />
+                    ) : (
+                      <ChevronsUpDown size={13} />
+                    )
+                  }
+                  onClick={toggleAllTransfers}
+                >
+                  {allTransfersExpanded ? "收起" : "展开"}
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+
+          {activeTab === "pipeline" && expandableStepKeys.length > 0 ? (
             <Button
               variant="secondary"
               size="sm"
@@ -1069,62 +1377,57 @@ export function JobLogViewer({
         >
           {isMultiStage ? (
             <aside
+              ref={stageSidebarRef}
               aria-label="执行阶段"
               className="lg:col-span-3 border-b lg:border-b-0 lg:border-r overflow-y-auto p-2 space-y-0.5 max-h-52 lg:max-h-none"
               style={{
                 borderColor: "var(--border-subtle)",
-                backgroundColor: "var(--surface)",
+                backgroundColor: "color-mix(in srgb, var(--surface) 38%, transparent)",
               }}
             >
               <button
                 type="button"
+                data-stage-selected={selectedStageName === ALL_STAGES_KEY ? "true" : undefined}
                 onClick={() => {
                   setUserPickedStage(true);
                   setSelectedStageName(ALL_STAGES_KEY);
                 }}
-                className="w-full text-left px-2.5 py-1.5 rounded-md border transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs"
+                className="w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs"
                 style={
                   selectedStageName === ALL_STAGES_KEY
                     ? {
                         backgroundColor: "var(--xblue-soft)",
-                        borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
                         color: "var(--xblue)",
                         fontWeight: 600,
                       }
                     : {
                         backgroundColor: "transparent",
-                        borderColor: "transparent",
                         color: "var(--text)",
                       }
                 }
               >
                 <span className="truncate">全部阶段</span>
                 <span className="font-mono-code text-[11px] tabular-nums opacity-75 shrink-0">
-                  {effectiveStages.length}
+                  {sidebarStages.length}
                 </span>
               </button>
 
-              {effectiveStages.map((st, idx) => {
+              {sidebarStages.map((st, idx) => {
                 const selected = selectedStageName === st.rawName;
                 return (
                   <button
                     key={st.rawName}
                     type="button"
+                    data-stage-selected={selected ? "true" : undefined}
                     onClick={() => {
                       setUserPickedStage(true);
                       setSelectedStageName(st.rawName);
                     }}
-                    className="w-full text-left px-2.5 py-1.5 rounded-md border transition-colors cursor-pointer flex items-center gap-2"
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-2"
                     style={
                       selected
-                        ? {
-                            backgroundColor: "var(--xblue-soft)",
-                            borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                          }
-                        : {
-                            backgroundColor: "transparent",
-                            borderColor: "transparent",
-                          }
+                        ? { backgroundColor: "var(--xblue-soft)" }
+                        : { backgroundColor: "transparent" }
                     }
                   >
                     <StageStatusIcon state={st.state} />
@@ -1169,13 +1472,34 @@ export function JobLogViewer({
                   </button>
                 );
               })}
+
+              {stepFilter === "active_only" && skippedStageCount > 0 && sidebarStages.length < effectiveStages.length ? (
+                <div
+                  className="mt-1.5 pt-1.5 px-2.5 border-t flex items-center justify-between gap-2 text-[11px]"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                >
+                  <span className="truncate">{skippedStageCount} 个未触发阶段</span>
+                  <button
+                    type="button"
+                    onClick={() => setStepFilter("all")}
+                    className="shrink-0 font-medium hover:underline cursor-pointer"
+                    style={{ color: "var(--xblue)" }}
+                  >
+                    显示
+                  </button>
+                </div>
+              ) : null}
             </aside>
           ) : null}
 
           <div
-            className={`${isMultiStage ? "lg:col-span-9" : ""} overflow-y-auto p-3 space-y-3 min-w-0`}
-            style={{ backgroundColor: "var(--bg)" }}
+            className={`${isMultiStage ? "lg:col-span-9" : ""} relative min-w-0 min-h-0 flex flex-col`}
           >
+            <div
+              ref={pipelineScrollRef}
+              onScroll={handlePipelineScroll}
+              className="flex-1 overflow-y-auto p-3 space-y-3 min-w-0"
+            >
             {visibleStageGroups.length === 0 ? (
               <div
                 className="py-12 text-center text-xs"
@@ -1183,21 +1507,15 @@ export function JobLogViewer({
               >
                 {allSteps.length === 0
                   ? jobActive
-                    ? "正在等待执行事件…"
-                    : "暂无结构化步骤记录"
-                  : "当前筛选条件下无匹配步骤"}
+                    ? "等待执行…"
+                    : "暂无步骤"
+                  : "无匹配步骤"}
               </div>
             ) : (
               visibleStageGroups.map(({ stage, steps, index }) => (
                 <div key={stage.rawName} className="space-y-1">
-                  {isMultiStage ? (
-                    <div
-                      className="sticky top-0 z-10 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs"
-                      style={{
-                        backgroundColor: "var(--surface)",
-                        borderColor: "var(--border-subtle)",
-                      }}
-                    >
+                  {isMultiStage && selectedStageName === ALL_STAGES_KEY ? (
+                    <div className="flex items-center justify-between gap-2 px-1.5 pt-2 pb-1 text-xs">
                       <div className="flex items-center gap-2 min-w-0">
                         <StageStatusIcon state={stage.state} />
                         <span
@@ -1222,37 +1540,20 @@ export function JobLogViewer({
 
                   {steps.length === 0 ? (
                     <div
-                      className="px-3 py-4 text-xs text-center rounded-md border"
-                      style={{
-                        color: "var(--text-muted)",
-                        borderColor: "var(--border-subtle)",
-                        backgroundColor: "var(--surface)",
-                      }}
+                      className="py-8 text-xs text-center"
+                      style={{ color: "var(--text-muted)" }}
                     >
                       {stage.state === "pending"
-                        ? "该阶段尚未执行"
+                        ? "等待执行…"
                         : stage.state === "skipped"
-                          ? "该阶段已跳过"
+                          ? "已跳过"
                           : "无匹配步骤"}
                     </div>
                   ) : (
-                    <div
-                      className="rounded-md border overflow-hidden divide-y"
-                      style={{
-                        borderColor: "var(--border-subtle)",
-                        backgroundColor: "var(--surface)",
-                      }}
-                    >
+                    <div className="space-y-0.5">
                       {steps.map((step) => {
                         const summary = summarizeStep(step);
-                        const expanded = isStepExpanded(step);
-                        const hostList = Array.from(step.hosts.values())
-                          .filter((h) => hostFilter === "__all__" || h.host === hostFilter)
-                          .sort(
-                            (a, b) =>
-                              hostPriority(a.state) - hostPriority(b.state) ||
-                              compareHostNames(a.host, b.host),
-                          );
+                        const hostList = filterStepHosts(step, hostFilter);
                         const defaultHost =
                           hostList.find((h) => h.state === "failed")?.host ??
                           hostList.find(
@@ -1266,28 +1567,48 @@ export function JobLogViewer({
                           hostList[0] ??
                           null;
 
-                        const liveProg = activeHost
-                          ? taskProgress.get(taskProgressKey(activeHost.host, step.taskName))
-                          : undefined;
+                        const activeStepTransfers = hostList
+                          .filter((h) => h.state === "running")
+                          .map((h) => {
+                            const tp = taskProgress.get(taskProgressKey(h.host, step.taskName));
+                            return tp
+                              ? {
+                                  host: h.host,
+                                  percent: Math.min(100, Math.max(0, tp.percent)),
+                                  detail: tp.detail,
+                                }
+                              : null;
+                          })
+                          .filter(
+                            (x): x is { host: string; percent: number; detail: string } =>
+                              x !== null,
+                          );
 
-                        return (
-                          <div
-                            key={step.key}
-                            data-step-row={step.taskName}
-                            style={{ borderColor: "var(--border-subtle)" }}
-                          >
-                            <button
-                              type="button"
-                              aria-expanded={expanded}
-                              onClick={() => toggleStep(step.key, expanded)}
-                              className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_65%,transparent)] transition-colors"
-                              style={
-                                summary.failed > 0
-                                  ? { backgroundColor: "var(--status-err-bg)" }
-                                  : undefined
-                              }
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        const hasVisibleOutput = hostList.some(
+                          (h) => h.stdout.trim().length > 0 || h.stderr.trim().length > 0,
+                        );
+                        const canExpand =
+                          hostList.length > 1 || hasVisibleOutput || activeStepTransfers.length > 0;
+                        const expanded = canExpand && isStepExpanded(step);
+
+                        const avgTransferPct =
+                          activeStepTransfers.length > 0
+                            ? Math.round(
+                                activeStepTransfers.reduce((acc, item) => acc + item.percent, 0) /
+                                  activeStepTransfers.length,
+                              )
+                            : null;
+
+                        const activeHostHasOutput = Boolean(
+                          activeHost &&
+                            (activeHost.stdout.trim().length > 0 ||
+                              activeHost.stderr.trim().length > 0),
+                        );
+
+                        const rowHeaderInner = (
+                          <>
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              {canExpand ? (
                                 <span
                                   className="shrink-0 opacity-70"
                                   style={{ color: "var(--text-muted)" }}
@@ -1298,78 +1619,139 @@ export function JobLogViewer({
                                     <ChevronRight size={13} />
                                   )}
                                 </span>
-                                <StepStatusIcon state={summary.overall} />
-                                <span
-                                  className="text-xs truncate"
-                                  style={{
-                                    color:
-                                      summary.failed > 0
-                                        ? "var(--status-err-fg)"
-                                        : summary.overall === "skipped"
-                                          ? "var(--text-muted)"
-                                          : "var(--text)",
-                                    fontWeight:
-                                      summary.failed > 0 || summary.overall === "changed"
-                                        ? 600
-                                        : 500,
-                                  }}
-                                  title={step.taskName}
-                                >
-                                  {step.taskName}
-                                </span>
-                              </div>
-
-                              <div
-                                className="flex items-center gap-2 shrink-0 text-[11px] font-mono-code tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                {summary.hasOutput ? (
-                                  <span
-                                    className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px]"
-                                    style={{
-                                      backgroundColor: "var(--muted)",
-                                      color: "var(--text-muted)",
-                                    }}
-                                  >
-                                    输出
-                                  </span>
-                                ) : null}
-                                <span
-                                  style={{
-                                    color:
-                                      summary.failed > 0
-                                        ? "var(--status-err-fg)"
-                                        : summary.overall === "changed"
-                                          ? "var(--status-warn-fg)"
-                                          : summary.overall === "ok"
-                                            ? "var(--status-ok-fg)"
-                                            : "var(--text-muted)",
-                                  }}
-                                >
-                                  {summary.text}
-                                </span>
-                                <span className="w-12 text-right">
-                                  {summary.maxDurationMs > 0
-                                    ? formatDurationMs(summary.maxDurationMs)
-                                    : "—"}
-                                </span>
-                              </div>
-                            </button>
-
-                            {expanded ? (
-                              <div
-                                className="px-3 py-2.5 border-t space-y-2"
+                              ) : (
+                                <span className="w-[13px] shrink-0" aria-hidden="true" />
+                              )}
+                              <StepStatusIcon state={summary.overall} />
+                              <span
+                                className="text-xs truncate"
                                 style={{
-                                  borderColor: "var(--border-subtle)",
-                                  backgroundColor: "var(--bg)",
+                                  color:
+                                    summary.failed > 0
+                                      ? "var(--status-err-fg)"
+                                      : summary.overall === "skipped"
+                                        ? "var(--text-muted)"
+                                        : "var(--text)",
+                                  fontWeight:
+                                    summary.failed > 0 || summary.overall === "changed" ? 600 : 500,
+                                }}
+                                title={step.taskName}
+                              >
+                                {step.taskName}
+                              </span>
+                            </div>
+
+                            <div
+                              className="flex items-center gap-2 shrink-0 text-[11px] font-mono-code tabular-nums"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {avgTransferPct !== null ? (
+                                <div className="hidden sm:flex items-center gap-1.5">
+                                  <div
+                                    className="w-16 h-1.5 rounded-full overflow-hidden"
+                                    style={{ backgroundColor: "var(--surface-2)" }}
+                                  >
+                                    <div
+                                      className="h-full transition-[width] duration-200"
+                                      style={{
+                                        width: `${avgTransferPct}%`,
+                                        backgroundColor: "var(--accent)",
+                                      }}
+                                    />
+                                  </div>
+                                  <span style={{ color: "var(--xblue)" }}>
+                                    {avgTransferPct}%
+                                  </span>
+                                </div>
+                              ) : null}
+                              {summary.hasOutput ? (
+                                <span
+                                  className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px]"
+                                  style={{
+                                    backgroundColor: "var(--muted)",
+                                    color: "var(--text-muted)",
+                                  }}
+                                >
+                                  输出
+                                </span>
+                              ) : null}
+                              <span
+                                style={{
+                                  color:
+                                    summary.failed > 0
+                                      ? "var(--status-err-fg)"
+                                      : summary.overall === "changed"
+                                        ? "var(--status-warn-fg)"
+                                        : summary.overall === "ok"
+                                          ? "var(--status-ok-fg)"
+                                          : "var(--text-muted)",
                                 }}
                               >
+                                {summary.text}
+                              </span>
+                              <span className="w-12 text-right">
+                                {summary.maxDurationMs > 0
+                                  ? formatDurationMs(summary.maxDurationMs)
+                                  : "—"}
+                              </span>
+                            </div>
+                          </>
+                        );
+
+                        return (
+                          <div
+                            key={step.key}
+                            data-step-row={step.taskName}
+                            data-step-failed={summary.failed > 0 ? "true" : undefined}
+                            className="rounded-lg overflow-hidden"
+                            style={
+                              expanded
+                                ? {
+                                    backgroundColor:
+                                      "color-mix(in srgb, var(--surface) 58%, transparent)",
+                                  }
+                                : undefined
+                            }
+                          >
+                            {canExpand ? (
+                              <button
+                                type="button"
+                                aria-expanded={expanded}
+                                onClick={() => toggleStep(step.key, expanded)}
+                                className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_65%,transparent)] transition-colors"
+                                style={
+                                  summary.failed > 0
+                                    ? { backgroundColor: "var(--status-err-bg)" }
+                                    : undefined
+                                }
+                              >
+                                {rowHeaderInner}
+                              </button>
+                            ) : (
+                              <div
+                                className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left"
+                                style={
+                                  summary.failed > 0
+                                    ? { backgroundColor: "var(--status-err-bg)" }
+                                    : undefined
+                                }
+                              >
+                                {rowHeaderInner}
+                              </div>
+                            )}
+
+                            {expanded ? (
+                              <div className="px-3 pb-2.5 pt-1.5 space-y-2">
                                 {hostList.length > 1 ? (
                                   <div className="flex flex-wrap items-center gap-1">
                                     {hostList.map((h) => {
                                       const isSelected = activeHost?.host === h.host;
                                       const hasHostOut =
                                         h.stdout.trim().length > 0 || h.stderr.trim().length > 0;
+                                      const hostProg =
+                                        h.state === "running"
+                                          ? taskProgress.get(taskProgressKey(h.host, step.taskName))
+                                          : undefined;
                                       return (
                                         <button
                                           key={h.host}
@@ -1380,13 +1762,17 @@ export function JobLogViewer({
                                               [step.key]: h.host,
                                             }))
                                           }
-                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono-code tabular-nums cursor-pointer transition-colors"
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono-code tabular-nums cursor-pointer transition-colors"
                                           style={hostChipStyle(h.state, isSelected)}
                                         >
                                           <span className={isSelected ? "font-semibold" : ""}>
                                             {h.host}
                                           </span>
-                                          {h.durationMs !== undefined && h.durationMs > 0 ? (
+                                          {hostProg ? (
+                                            <span className="opacity-85">
+                                              {Math.min(100, Math.max(0, hostProg.percent))}%
+                                            </span>
+                                          ) : h.durationMs !== undefined && h.durationMs > 0 ? (
                                             <span className="opacity-75">
                                               {formatDurationMs(h.durationMs)}
                                             </span>
@@ -1402,31 +1788,73 @@ export function JobLogViewer({
                                   </div>
                                 ) : null}
 
-                                {liveProg && activeHost?.state === "running" ? (
-                                  <div className="space-y-1">
-                                    <div
-                                      className="flex items-center justify-between gap-2 text-[11px] font-mono-code tabular-nums"
-                                      style={{ color: "var(--xblue)" }}
-                                    >
-                                      <span className="truncate">{liveProg.detail || "执行中"}</span>
-                                      <span className="shrink-0">{liveProg.percent}%</span>
+                                {activeStepTransfers.length > 0 ? (
+                                  <div
+                                    className="rounded-md overflow-hidden"
+                                    data-testid="step-transfer-list"
+                                    style={{
+                                      backgroundColor:
+                                        "color-mix(in srgb, var(--bg) 55%, transparent)",
+                                    }}
+                                  >
+                                    <div className="px-2.5 pt-1.5 pb-1 flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="font-medium" style={{ color: "var(--text)" }}>
+                                        节点传输
+                                      </span>
+                                      <span
+                                        className="font-mono-code tabular-nums"
+                                        style={{ color: "var(--xblue)" }}
+                                      >
+                                        {activeStepTransfers.length} 节点 · {avgTransferPct ?? 0}%
+                                      </span>
                                     </div>
-                                    <div
-                                      className="w-full h-1 rounded-full overflow-hidden"
-                                      style={{ backgroundColor: "var(--surface-2)" }}
-                                    >
-                                      <div
-                                        className="h-full transition-[width] duration-200"
-                                        style={{
-                                          width: `${Math.min(100, Math.max(0, liveProg.percent))}%`,
-                                          backgroundColor: "var(--accent)",
-                                        }}
-                                      />
+                                    <div className="max-h-48 overflow-y-auto px-2.5 pb-1.5 space-y-1">
+                                      {activeStepTransfers.map((tr) => (
+                                        <div
+                                          key={tr.host}
+                                          className="py-1 flex items-center gap-2.5 text-[11px] font-mono-code tabular-nums"
+                                        >
+                                          <span
+                                            className="w-24 sm:w-28 truncate shrink-0 font-medium"
+                                            style={{ color: "var(--text)" }}
+                                            title={tr.host}
+                                          >
+                                            {tr.host}
+                                          </span>
+                                          <div
+                                            className="flex-1 h-1.5 rounded-full overflow-hidden min-w-[60px]"
+                                            style={{ backgroundColor: "var(--surface-2)" }}
+                                          >
+                                            <div
+                                              className="h-full transition-[width] duration-200"
+                                              style={{
+                                                width: `${tr.percent}%`,
+                                                backgroundColor: "var(--accent)",
+                                              }}
+                                            />
+                                          </div>
+                                          {tr.detail ? (
+                                            <span
+                                              className="hidden md:inline max-w-[200px] truncate shrink-0"
+                                              style={{ color: "var(--text-muted)" }}
+                                              title={tr.detail}
+                                            >
+                                              {tr.detail}
+                                            </span>
+                                          ) : null}
+                                          <span
+                                            className="w-9 text-right shrink-0"
+                                            style={{ color: "var(--xblue)" }}
+                                          >
+                                            {tr.percent}%
+                                          </span>
+                                        </div>
+                                      ))}
                                     </div>
                                   </div>
                                 ) : null}
 
-                                {activeHost ? (
+                                {activeHost && activeHostHasOutput ? (
                                   <div className="space-y-1.5">
                                     <div
                                       className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code tabular-nums"
@@ -1446,36 +1874,34 @@ export function JobLogViewer({
                                           </span>
                                         ) : null}
                                       </div>
-                                      {activeHost.stdout.trim() || activeHost.stderr.trim() ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            void copyTextToClipboard(
-                                              [activeHost.stdout.trim(), activeHost.stderr.trim()]
-                                                .filter(Boolean)
-                                                .join("\n"),
-                                            ).then((ok) =>
-                                              pushToast(
-                                                ok ? "success" : "error",
-                                                ok ? "已复制输出" : "复制失败",
-                                              ),
-                                            )
-                                          }
-                                          className="inline-flex items-center gap-1 hover:underline cursor-pointer"
-                                          style={{ color: "var(--xblue)" }}
-                                        >
-                                          <Copy size={11} />
-                                          <span>复制输出</span>
-                                        </button>
-                                      ) : null}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void copyTextToClipboard(
+                                            [activeHost.stdout.trim(), activeHost.stderr.trim()]
+                                              .filter(Boolean)
+                                              .join("\n"),
+                                          ).then((ok) =>
+                                            pushToast(
+                                              ok ? "success" : "error",
+                                              ok ? "已复制输出" : "复制失败",
+                                            ),
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                                        style={{ color: "var(--xblue)" }}
+                                      >
+                                        <Copy size={11} />
+                                        <span>复制输出</span>
+                                      </button>
                                     </div>
 
                                     {activeHost.stdout.trim().length > 0 ? (
                                       <pre
-                                        className={`m-0 px-2.5 py-2 rounded border text-[11.5px] leading-[1.45] font-mono-code max-h-80 overflow-y-auto ${preWrapClass}`}
+                                        className={`m-0 px-2.5 py-2 rounded-md text-[11.5px] leading-[1.45] font-mono-code max-h-80 overflow-y-auto ${preWrapClass}`}
                                         style={{
-                                          backgroundColor: "var(--surface)",
-                                          borderColor: "var(--border-subtle)",
+                                          backgroundColor:
+                                            "color-mix(in srgb, var(--bg) 72%, transparent)",
                                           color: "var(--text)",
                                         }}
                                       >
@@ -1485,33 +1911,14 @@ export function JobLogViewer({
 
                                     {activeHost.stderr.trim().length > 0 ? (
                                       <pre
-                                        className={`m-0 px-2.5 py-2 rounded border text-[11.5px] leading-[1.45] font-mono-code max-h-80 overflow-y-auto ${preWrapClass}`}
+                                        className={`m-0 px-2.5 py-2 rounded-md text-[11.5px] leading-[1.45] font-mono-code max-h-80 overflow-y-auto ${preWrapClass}`}
                                         style={{
                                           backgroundColor: "var(--status-err-bg)",
-                                          borderColor: "var(--status-err-border)",
                                           color: "var(--status-err-fg)",
                                         }}
                                       >
                                         {activeHost.stderr.trim()}
                                       </pre>
-                                    ) : null}
-
-                                    {activeHost.stdout.trim().length === 0 &&
-                                    activeHost.stderr.trim().length === 0 ? (
-                                      <div
-                                        className="px-2.5 py-1.5 rounded border text-[11px] font-mono-code"
-                                        style={{
-                                          backgroundColor: "var(--surface)",
-                                          borderColor: "var(--border-subtle)",
-                                          color: "var(--text-muted)",
-                                        }}
-                                      >
-                                        {activeHost.state === "skipped"
-                                          ? "条件未满足，该节点已跳过此步骤"
-                                          : activeHost.state === "running"
-                                            ? "步骤运行中，暂无输出"
-                                            : "命令执行成功，无标准输出"}
-                                      </div>
                                     ) : null}
                                   </div>
                                 ) : null}
@@ -1525,6 +1932,22 @@ export function JobLogViewer({
                 </div>
               ))
             )}
+            </div>
+
+            {!pipelinePinned && visibleStepKeys.length > 0 ? (
+              <button
+                type="button"
+                onClick={scrollPipelineToBottom}
+                className="absolute bottom-3 right-4 inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-xs font-medium shadow-md cursor-pointer"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-fg)",
+                }}
+              >
+                <ArrowDown size={12} />
+                <span>最新进度</span>
+              </button>
+            ) : null}
           </div>
         </div>
       ) : activeTab === "nodes" && showPipeline ? (
@@ -1534,7 +1957,7 @@ export function JobLogViewer({
             className="lg:col-span-3 border-b lg:border-b-0 lg:border-r overflow-y-auto p-2 space-y-0.5 max-h-52 lg:max-h-none"
             style={{
               borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--surface)",
+              backgroundColor: "color-mix(in srgb, var(--surface) 38%, transparent)",
             }}
           >
             {hostSummaries.map((hs) => {
@@ -1544,17 +1967,11 @@ export function JobLogViewer({
                   key={hs.host}
                   type="button"
                   onClick={() => setSelectedHost(hs.host)}
-                  className="w-full text-left px-2.5 py-1.5 rounded-md border transition-colors cursor-pointer flex items-center justify-between gap-2"
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2"
                   style={
                     selected
-                      ? {
-                          backgroundColor: "var(--xblue-soft)",
-                          borderColor: "color-mix(in srgb, var(--xblue) 45%, transparent)",
-                        }
-                      : {
-                          backgroundColor: "transparent",
-                          borderColor: "transparent",
-                        }
+                      ? { backgroundColor: "var(--xblue-soft)" }
+                      : { backgroundColor: "transparent" }
                   }
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -1585,104 +2002,125 @@ export function JobLogViewer({
           <div
             ref={nodeStepsRef}
             className="lg:col-span-9 overflow-y-auto p-3 space-y-1.5 min-w-0"
-            style={{ backgroundColor: "var(--bg)" }}
           >
             {selectedHostSteps.length === 0 ? (
               <div className="py-12 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                 无匹配步骤
               </div>
             ) : (
-              <div
-                className="rounded-md border overflow-hidden divide-y"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  backgroundColor: "var(--surface)",
-                }}
-              >
+              <div className="space-y-0.5">
                 {selectedHostSteps.map(({ step, exec }) => {
                   const rowKey = `${selectedHost ?? ""}::${step.key}`;
-                  const expanded = nodeStepExpanded[rowKey] ?? exec.state === "failed";
                   const hasOut = exec.stdout.trim().length > 0 || exec.stderr.trim().length > 0;
+                  const expanded = hasOut && (nodeStepExpanded[rowKey] ?? exec.state === "failed");
+                  const rowHeaderInner = (
+                    <>
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        {hasOut ? (
+                          <span
+                            className="shrink-0 opacity-70"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          </span>
+                        ) : (
+                          <span className="w-[13px] shrink-0" aria-hidden="true" />
+                        )}
+                        <StepStatusIcon state={exec.state} />
+                        <span
+                          className="text-xs truncate"
+                          style={{
+                            color:
+                              exec.state === "failed"
+                                ? "var(--status-err-fg)"
+                                : exec.state === "skipped"
+                                  ? "var(--text-muted)"
+                                  : "var(--text)",
+                            fontWeight: exec.state === "failed" ? 600 : 500,
+                          }}
+                        >
+                          {step.taskName}
+                        </span>
+                        <span
+                          className="hidden md:inline text-[11px] truncate shrink-0 max-w-[160px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          · {formatPlayName(step.playName)}
+                        </span>
+                      </div>
+                      <div
+                        className="flex items-center gap-2 shrink-0 text-[11px] font-mono-code tabular-nums"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {hasOut ? (
+                          <span
+                            className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px]"
+                            style={{ backgroundColor: "var(--muted)" }}
+                          >
+                            输出
+                          </span>
+                        ) : null}
+                        <span>{hostStateLabel(exec.state)}</span>
+                        {exec.durationMs !== undefined && exec.durationMs > 0 ? (
+                          <span className="w-12 text-right">
+                            {formatDurationMs(exec.durationMs)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </>
+                  );
+
                   return (
                     <div
                       key={rowKey}
                       data-node-step-failed={exec.state === "failed" ? "true" : undefined}
-                      style={{ borderColor: "var(--border-subtle)" }}
+                      className="rounded-lg overflow-hidden"
+                      style={
+                        expanded
+                          ? {
+                              backgroundColor:
+                                "color-mix(in srgb, var(--surface) 58%, transparent)",
+                            }
+                          : undefined
+                      }
                     >
-                      <button
-                        type="button"
-                        aria-expanded={expanded}
-                        onClick={() =>
-                          setNodeStepExpanded((prev) => ({ ...prev, [rowKey]: !expanded }))
-                        }
-                        className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_65%,transparent)] transition-colors"
-                        style={
-                          exec.state === "failed"
-                            ? { backgroundColor: "var(--status-err-bg)" }
-                            : undefined
-                        }
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span className="shrink-0 opacity-70" style={{ color: "var(--text-muted)" }}>
-                            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          </span>
-                          <StepStatusIcon state={exec.state} />
-                          <span
-                            className="text-xs truncate"
-                            style={{
-                              color:
-                                exec.state === "failed"
-                                  ? "var(--status-err-fg)"
-                                  : exec.state === "skipped"
-                                    ? "var(--text-muted)"
-                                    : "var(--text)",
-                              fontWeight: exec.state === "failed" ? 600 : 500,
-                            }}
-                          >
-                            {step.taskName}
-                          </span>
-                          <span
-                            className="hidden md:inline text-[11px] truncate shrink-0 max-w-[160px]"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            · {formatPlayName(step.playName)}
-                          </span>
-                        </div>
-                        <div
-                          className="flex items-center gap-2 shrink-0 text-[11px] font-mono-code tabular-nums"
-                          style={{ color: "var(--text-muted)" }}
+                      {hasOut ? (
+                        <button
+                          type="button"
+                          aria-expanded={expanded}
+                          onClick={() =>
+                            setNodeStepExpanded((prev) => ({ ...prev, [rowKey]: !expanded }))
+                          }
+                          className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_65%,transparent)] transition-colors"
+                          style={
+                            exec.state === "failed"
+                              ? { backgroundColor: "var(--status-err-bg)" }
+                              : undefined
+                          }
                         >
-                          {hasOut ? (
-                            <span
-                              className="hidden sm:inline px-1.5 py-0.5 rounded text-[10px]"
-                              style={{ backgroundColor: "var(--muted)" }}
-                            >
-                              输出
-                            </span>
-                          ) : null}
-                          <span>{hostStateLabel(exec.state)}</span>
-                          {exec.durationMs !== undefined && exec.durationMs > 0 ? (
-                            <span className="w-12 text-right">
-                              {formatDurationMs(exec.durationMs)}
-                            </span>
-                          ) : null}
+                          {rowHeaderInner}
+                        </button>
+                      ) : (
+                        <div
+                          className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left"
+                          style={
+                            exec.state === "failed"
+                              ? { backgroundColor: "var(--status-err-bg)" }
+                              : undefined
+                          }
+                        >
+                          {rowHeaderInner}
                         </div>
-                      </button>
+                      )}
 
                       {expanded ? (
-                        <div
-                          className="px-3 py-2 border-t space-y-1.5"
-                          style={{
-                            borderColor: "var(--border-subtle)",
-                            backgroundColor: "var(--bg)",
-                          }}
-                        >
+                        <div className="px-3 pb-2.5 pt-1.5 space-y-1.5">
                           {exec.stdout.trim().length > 0 ? (
                             <pre
-                              className={`m-0 px-2.5 py-2 rounded border text-[11.5px] leading-[1.45] font-mono-code max-h-72 overflow-y-auto ${preWrapClass}`}
+                              className={`m-0 px-2.5 py-2 rounded-md text-[11.5px] leading-[1.45] font-mono-code max-h-72 overflow-y-auto ${preWrapClass}`}
                               style={{
-                                backgroundColor: "var(--surface)",
-                                borderColor: "var(--border-subtle)",
+                                backgroundColor:
+                                  "color-mix(in srgb, var(--bg) 72%, transparent)",
                                 color: "var(--text)",
                               }}
                             >
@@ -1691,29 +2129,14 @@ export function JobLogViewer({
                           ) : null}
                           {exec.stderr.trim().length > 0 ? (
                             <pre
-                              className={`m-0 px-2.5 py-2 rounded border text-[11.5px] leading-[1.45] font-mono-code max-h-72 overflow-y-auto ${preWrapClass}`}
+                              className={`m-0 px-2.5 py-2 rounded-md text-[11.5px] leading-[1.45] font-mono-code max-h-72 overflow-y-auto ${preWrapClass}`}
                               style={{
                                 backgroundColor: "var(--status-err-bg)",
-                                borderColor: "var(--status-err-border)",
                                 color: "var(--status-err-fg)",
                               }}
                             >
                               {exec.stderr.trim()}
                             </pre>
-                          ) : null}
-                          {!hasOut ? (
-                            <div
-                              className="px-2.5 py-1.5 rounded border text-[11px] font-mono-code"
-                              style={{
-                                backgroundColor: "var(--surface)",
-                                borderColor: "var(--border-subtle)",
-                                color: "var(--text-muted)",
-                              }}
-                            >
-                              {exec.state === "skipped"
-                                ? "条件未满足，已跳过"
-                                : "命令执行成功，无标准输出"}
-                            </div>
                           ) : null}
                         </div>
                       ) : null}
@@ -1724,6 +2147,234 @@ export function JobLogViewer({
             )}
           </div>
         </div>
+      ) : activeTab === "transfers" && hasTransfers ? (
+        <div
+          className={`flex flex-col min-h-0 ${panelHeightClass}`}
+          data-testid="job-transfer-progress"
+        >
+          <div
+            className="px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code tabular-nums shrink-0"
+            style={{
+              backgroundColor: "color-mix(in srgb, var(--surface) 38%, transparent)",
+              borderColor: "var(--border-subtle)",
+              color: "var(--text-muted)",
+            }}
+          >
+            <span>
+              共 {primaryTransfers.length} 项
+              {(transfers?.activeCount ?? 0) > 0 ? ` · 进行中 ${transfers?.activeCount}` : ""}
+              {(transfers?.completedCount ?? 0) > 0 ? ` · 已完成 ${transfers?.completedCount}` : ""}
+              {(transfers?.skippedCount ?? 0) > 0 ? ` · 缓存命中 ${transfers?.skippedCount}` : ""}
+            </span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-2 space-y-1 min-h-0">
+            {primaryTransfers.length > 0 ? (
+              primaryTransfers.map((item) => {
+                const expanded = Boolean(expandedTransfers[item.key]);
+                return (
+                  <div
+                    key={item.key}
+                    data-transfer-row={item.label}
+                    className="rounded-lg overflow-hidden"
+                    style={
+                      expanded
+                        ? {
+                            backgroundColor:
+                              "color-mix(in srgb, var(--surface) 58%, transparent)",
+                          }
+                        : undefined
+                    }
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpandedTransfers((prev) => ({
+                          ...prev,
+                          [item.key]: !expanded,
+                        }))
+                      }
+                      className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_60%,transparent)] transition-colors"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <span
+                          className="shrink-0 opacity-70"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        </span>
+                        {item.failed ? (
+                          <XCircle
+                            size={13}
+                            className="shrink-0"
+                            style={{ color: "var(--status-err-fg)" }}
+                          />
+                        ) : item.done ? (
+                          <CheckCircle2
+                            size={13}
+                            className="shrink-0"
+                            style={{ color: "var(--status-ok-fg)" }}
+                          />
+                        ) : (
+                          <Loader2
+                            size={13}
+                            className="shrink-0 animate-spin"
+                            style={{ color: "var(--xblue)" }}
+                          />
+                        )}
+                        <span
+                          className="text-xs font-mono-code font-medium truncate shrink-0 max-w-[200px] sm:max-w-[280px]"
+                          style={{ color: "var(--text)" }}
+                          title={item.label}
+                        >
+                          {item.label}
+                        </span>
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                          style={{
+                            backgroundColor: "var(--muted)",
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          {item.phaseLabel}
+                        </span>
+                        {item.summaryLine ? (
+                          <span
+                            className="hidden lg:inline text-[11px] font-mono-code truncate flex-1 min-w-0"
+                            style={{ color: "var(--text-muted)" }}
+                            title={item.summaryLine}
+                          >
+                            {item.summaryLine}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0 text-[11px] font-mono-code tabular-nums">
+                        {!item.done && item.pct !== null ? (
+                          <div
+                            className="w-16 h-1.5 rounded-full overflow-hidden hidden sm:block"
+                            style={{ backgroundColor: "var(--surface-2)" }}
+                          >
+                            <div
+                              className="h-full transition-[width] duration-200"
+                              style={{
+                                width: `${item.pct}%`,
+                                backgroundColor: "var(--accent)",
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                        <span style={{ color: "var(--text-muted)" }}>{item.sizeText}</span>
+                        <span
+                          className={`park-badge ${
+                            item.failed
+                              ? "park-badge-err"
+                              : item.done
+                                ? "park-badge-ok"
+                                : "park-badge-blue"
+                          }`}
+                        >
+                          {item.failed
+                            ? "失败"
+                            : item.cachedSkip
+                              ? "缓存命中"
+                              : item.done
+                                ? "完成"
+                                : item.pct !== null
+                                  ? `${item.pct}%`
+                                  : "进行中"}
+                        </span>
+                      </div>
+                    </button>
+
+                    {expanded ? (
+                      <div className="px-3.5 pb-2.5 pt-1.5 space-y-2">
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code tabular-nums"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <span>阶段: {item.phaseLabel}</span>
+                            <span>传输量: {item.detailText}</span>
+                            {item.pct !== null ? <span>进度: {item.pct}%</span> : null}
+                            {item.lastTsMs ? (
+                              <span>时间: {formatTimestampMs(item.lastTsMs).slice(11)}</span>
+                            ) : null}
+                          </div>
+                          {item.logs.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyTextToClipboard(
+                                  item.logs.map((l) => l.message).join("\n"),
+                                ).then((ok) =>
+                                  pushToast(
+                                    ok ? "success" : "error",
+                                    ok ? "已复制详情" : "复制失败",
+                                  ),
+                                )
+                              }
+                              className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                              style={{ color: "var(--xblue)" }}
+                            >
+                              <Copy size={11} />
+                              <span>复制</span>
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {item.logs.length > 0 ? (
+                          <pre
+                            className="m-0 px-2.5 py-2 rounded-md text-[11px] leading-[1.45] font-mono-code whitespace-pre overflow-x-auto max-h-48 overflow-y-auto"
+                            style={{
+                              backgroundColor:
+                                "color-mix(in srgb, var(--bg) 72%, transparent)",
+                              color: "var(--text)",
+                            }}
+                          >
+                            {item.logs
+                              .map((l) => `[${formatTimestampMs(l.tsMs).slice(11)}] ${l.message}`)
+                              .join("\n")}
+                          </pre>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="py-10 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                暂无传输记录
+              </div>
+            )}
+          </div>
+
+          {showCompletedLayers && layerTransfers.length > 0 ? (
+            <div
+              className="max-h-48 overflow-y-auto border-t divide-y text-[11px] font-mono-code tabular-nums shrink-0"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--surface)",
+              }}
+            >
+              {layerTransfers.map((layer) => (
+                <div
+                  key={layer.key}
+                  className="px-3 py-1.5 flex items-center justify-between gap-2"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <span className="truncate" title={layer.label}>
+                    {layer.label}
+                  </span>
+                  <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                    {layer.detailText}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
       ) : (
         <div className={`relative flex flex-col min-h-0 ${panelHeightClass}`}>
           <div
@@ -1731,11 +2382,10 @@ export function JobLogViewer({
             onScroll={handleLogScroll}
             data-testid="job-raw-log-stream"
             className="flex-1 overflow-auto px-3 py-2 font-mono-code text-[11.5px] leading-[1.5]"
-            style={{ backgroundColor: "var(--bg)" }}
           >
             {rawLogEntries.length === 0 ? (
               <div className="py-12 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                {frames.length === 0 ? "等待日志流…" : "当前筛选条件下无匹配日志"}
+                {frames.length === 0 ? "等待日志…" : "无匹配日志"}
               </div>
             ) : (
               rawLogEntries.map((entry) => {
@@ -1818,14 +2468,12 @@ export function JobLogViewer({
                     </div>
                     {body && expanded ? (
                       <pre
-                        className={`m-0 mt-1 ml-[74px] px-2.5 py-1.5 rounded border text-[11px] leading-[1.45] ${preWrapClass}`}
+                        className={`m-0 mt-1 ml-[74px] px-2.5 py-1.5 rounded-md text-[11px] leading-[1.45] ${preWrapClass}`}
                         style={{
                           backgroundColor:
-                            entry.tone === "err" ? "var(--status-err-bg)" : "var(--surface)",
-                          borderColor:
                             entry.tone === "err"
-                              ? "var(--status-err-border)"
-                              : "var(--border-subtle)",
+                              ? "var(--status-err-bg)"
+                              : "color-mix(in srgb, var(--bg) 72%, transparent)",
                           color: entry.tone === "err" ? "var(--status-err-fg)" : "var(--text)",
                         }}
                       >

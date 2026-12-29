@@ -806,6 +806,7 @@ export function ClusterDeployTab({
         open={cleanupOpen}
         onOpenChange={setCleanupOpen}
         title={`清理集群 · ${clusterName}`}
+        maxWidthClass="max-w-xl"
         footer={
           <>
             <Button variant="secondary" disabled={submitting} onClick={() => setCleanupOpen(false)}>
@@ -821,87 +822,99 @@ export function ClusterDeployTab({
           </>
         }
       >
-        <div className="space-y-4 w-full">
-          <div className="space-y-2">
-            <p className="leading-relaxed" style={{ color: "var(--text)" }}>
-              将在节点卸载 Kubernetes、Etcd 与 Cilium 组件并复位网络规则；默认保留宿主机 Docker、节点快照、持久存储与{" "}
-              <code className="font-mono-code">custom/*</code> 证书。
+        <div className="space-y-3.5 w-full">
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--surface)" }}
+          >
+            <p className="text-xs leading-relaxed min-w-0 flex-1" style={{ color: "var(--text)" }}>
+              卸载节点 K8s、Etcd、Cilium 并复位网络；未勾选的备份、持久卷与{" "}
+              <code className="font-mono-code">custom/*</code> 证书默认保留。
             </p>
-            <div>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Download size={13} />}
-                onClick={() => triggerBackupsArchiveDownload(clusterId)}
-              >
-                下载归档
-              </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Download size={13} />}
+              onClick={() => triggerBackupsArchiveDownload(clusterId)}
+            >
+              下载归档
+            </Button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium" style={{ color: "var(--text)" }}>
+                清理模式
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  data-active={cleanupProfile === "rtkk" ? "true" : "false"}
+                  onClick={() => {
+                    setCleanupProfile("rtkk");
+                    setPurgeDocker(false);
+                  }}
+                  className="rtkk-chip h-7 px-3 text-xs"
+                >
+                  标准模式
+                </button>
+                <button
+                  type="button"
+                  data-active={cleanupProfile === "universal" ? "true" : "false"}
+                  onClick={() => setCleanupProfile("universal")}
+                  className="rtkk-chip h-7 px-3 text-xs"
+                >
+                  通用模式
+                </button>
+              </div>
             </div>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {cleanupProfile === "rtkk"
+                ? "清理 RTKK 托管组件、eBPF 挂载与路由，保留宿主机 Docker。"
+                : "额外卸载 K3s/RKE2/MicroK8s、dpkg K8s 包、CRI-O 与其他 CNI 残留。"}
+            </p>
           </div>
 
           <div className="space-y-1.5">
             <div className="text-xs font-medium" style={{ color: "var(--text)" }}>
-              清理模式
+              额外清理项
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                data-active={cleanupProfile === "rtkk" ? "true" : "false"}
-                onClick={() => {
-                  setCleanupProfile("rtkk");
-                  setPurgeDocker(false);
-                }}
-                className="rtkk-chip h-7 px-3 text-xs"
-              >
-                标准模式
-              </button>
-              <button
-                type="button"
-                data-active={cleanupProfile === "universal" ? "true" : "false"}
-                onClick={() => setCleanupProfile("universal")}
-                className="rtkk-chip h-7 px-3 text-xs"
-              >
-                通用模式
-              </button>
-            </div>
-            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {cleanupProfile === "rtkk"
-                ? "还原 RTKK 托管组件、eBPF 挂载与策略路由，保留宿主机容器与外部发行版。"
-                : "叠加卸载 K3s、RKE2、MicroK8s、dpkg K8s 包、CRI-O 及 Calico/Flannel/IPVS 遗留。"}
-            </p>
-          </div>
-
-          <div className="space-y-3 w-full [&>label]:flex [&>label]:w-full [&_span]:break-all">
-            <Switch
-              checked={wipeBackups}
-              onChange={setWipeBackups}
-              label="快照备份"
-              description={`清除节点快照目录 ${etcdSnapshotDir} 及平台托管的全部 5 类加密备份（kubeconfig、节点 PKI、systemd、containerd、清单快照）`}
-            />
-            <Switch
-              checked={wipeStorageData}
-              onChange={setWipeStorageData}
-              label="持久存储"
-              description={
-                cleanupProfile === "universal"
-                  ? `清除本地持久卷目录 ${openebsBasePath} 及 /var/lib/longhorn、/opt/local-path-provisioner、/var/lib/rook`
-                  : `清除本地持久卷目录 ${openebsBasePath}`
-              }
-            />
-            {cleanupProfile === "universal" ? (
-              <Switch
-                checked={purgeDocker}
-                onChange={setPurgeDocker}
-                label="宿主容器"
-                description="停禁宿主机 Docker 并清空 /var/lib/docker 与 /etc/docker"
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full">
+              <Checkbox
+                card
+                checked={wipeBackups}
+                onChange={setWipeBackups}
+                label="快照备份"
+                description={`清除 ${etcdSnapshotDir} 与平台托管加密备份`}
               />
-            ) : null}
-            <Switch
-              checked={rebootAfterCleanup}
-              onChange={setRebootAfterCleanup}
-              label="自动重启"
-              description="洁净度验收通过后经系统定时器延迟 5s 异步重启节点"
-            />
+              <Checkbox
+                card
+                checked={wipeStorageData}
+                onChange={setWipeStorageData}
+                label="持久存储"
+                description={
+                  cleanupProfile === "universal"
+                    ? `清除 ${openebsBasePath} 及 Longhorn/Rook 卷目录`
+                    : `清除本地持久卷目录 ${openebsBasePath}`
+                }
+              />
+              {cleanupProfile === "universal" ? (
+                <Checkbox
+                  card
+                  checked={purgeDocker}
+                  onChange={setPurgeDocker}
+                  label="宿主容器"
+                  description="停止 Docker 并清空 /var/lib/docker 与 /etc/docker"
+                />
+              ) : null}
+              <Checkbox
+                card
+                checked={rebootAfterCleanup}
+                onChange={setRebootAfterCleanup}
+                label="自动重启"
+                description="洁净验收通过后延迟 5s 重启节点"
+              />
+            </div>
           </div>
 
           <div>

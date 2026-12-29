@@ -17,9 +17,10 @@ import { useToast } from "../primitives/Toast";
 
 export interface ClusterManifestsPanelProps {
   clusterId: string;
+  onMutated?: () => void;
 }
 
-export function ClusterManifestsPanel({ clusterId }: ClusterManifestsPanelProps) {
+export function ClusterManifestsPanel({ clusterId, onMutated }: ClusterManifestsPanelProps) {
   const { pushToast } = useToast();
   const [items, setItems] = useState<ClusterManifestRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -82,6 +83,7 @@ export function ClusterManifestsPanel({ clusterId }: ClusterManifestsPanelProps)
         apply_order: Number.isFinite(orderNum) ? orderNum : 100,
       });
       await loadManifests();
+      onMutated?.();
       pushToast("success", `清单 ${trimmedName} 已保存`);
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "清单保存失败");
@@ -102,6 +104,7 @@ export function ClusterManifestsPanel({ clusterId }: ClusterManifestsPanelProps)
       }
       setDeleteName(null);
       await loadManifests();
+      onMutated?.();
       pushToast("success", "清单已删除");
     } catch (err) {
       pushToast("error", err instanceof ApiClientError ? err.message : "清单删除失败");

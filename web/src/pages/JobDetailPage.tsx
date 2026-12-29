@@ -1,12 +1,8 @@
 import {
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
-  ChevronsDownUp,
-  ChevronsUpDown,
   Clock,
   Copy,
   Loader2,
@@ -14,7 +10,13 @@ import {
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { JobLogViewer, type PipelineStagePlan } from "../components/JobLogViewer";
+import {
+  JobLogViewer,
+  type JobTransferData,
+  type PipelineStagePlan,
+  type TransferItemLog,
+  type TransferItemView,
+} from "../components/JobLogViewer";
 import { Button } from "../components/primitives/Button";
 import { StateView } from "../components/primitives/StateView";
 import { useToast } from "../components/primitives/Toast";
@@ -99,27 +101,6 @@ function transferPhaseLabel(item: string, phase: string): string {
   return phase;
 }
 
-interface TransferItemLog {
-  tsMs: number;
-  level: string;
-  message: string;
-}
-
-interface TransferItemView {
-  key: string;
-  label: string;
-  phaseLabel: string;
-  sizeText: string;
-  detailText: string;
-  pct: number | null;
-  done: boolean;
-  cachedSkip: boolean;
-  failed: boolean;
-  lastTsMs: number | null;
-  summaryLine: string;
-  logs: TransferItemLog[];
-}
-
 export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
   const { pushToast } = useToast();
   const { clusters } = useActiveCluster();
@@ -130,9 +111,7 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
   const [outline, setOutline] = useState<PlaybookOutlineResponse | null>(null);
   const [failedFallback, setFailedFallback] = useState<FailedTaskLogItem[]>([]);
   const [cancelling, setCancelling] = useState(false);
-  const [showCompletedLayers, setShowCompletedLayers] = useState(false);
   const [showFullError, setShowFullError] = useState(false);
-  const [expandedTransfers, setExpandedTransfers] = useState<Readonly<Record<string, boolean>>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const detailStatusRef = useRef<JobStatus | null>(null);
   detailStatusRef.current = detail?.status ?? null;
@@ -161,7 +140,6 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
 
   useEffect(() => {
     setShowFullError(false);
-    setExpandedTransfers({});
     void loadDetail();
     fetchJobLogs(jobId, { failed_only: true, limit: 20 })
       .then((res) => setFailedFallback(res.failed_tasks))
@@ -308,7 +286,7 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
     };
   }, [stream.frames, outline, effectiveStatus, isActive]);
 
-  const transferState = useMemo(() => {
+  const transferState = useMemo<JobTransferData>(() => {
     const allLogLines: TransferItemLog[] = [];
     const lastProgressTsByItem = new Map<string, number>();
 
@@ -369,28 +347,6 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
       }
     }
 
-    if (isActive) {
-      for (const tp of stream.taskProgress.values()) {
-        if (stream.artifactProgress.has(tp.taskName) || tp.percent >= 100) {
-          continue;
-        }
-        primaryItems.push({
-          key: `task:${tp.host}:${tp.taskName}`,
-          label: tp.taskName,
-          phaseLabel: "下载",
-          sizeText: `${tp.percent}%`,
-          detailText: tp.detail || `${tp.percent}%`,
-          pct: tp.percent,
-          done: false,
-          cachedSkip: false,
-          failed: false,
-          lastTsMs: null,
-          summaryLine: tp.detail || "",
-          logs: [],
-        });
-      }
-    }
-
     const activeCount = primaryItems.filter((i) => !i.done && !i.failed).length;
     const completedCount = primaryItems.filter((i) => i.done && !i.failed).length;
     const skippedCount = primaryItems.filter((i) => i.cachedSkip).length;
@@ -403,24 +359,44 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
       skippedCount,
       totalCount: primaryItems.length + layerItems.length,
     };
-  }, [stream.frames, stream.artifactProgress, stream.taskProgress, isActive]);
+  }, [stream.frames, stream.artifactProgress, isActive]);
 
-  const filteredPrimaryTransfers = transferState.primaryItems;
-
-  const allTransfersExpanded =
-    filteredPrimaryTransfers.length > 0 &&
-    filteredPrimaryTransfers.every((item) => Boolean(expandedTransfers[item.key]));
-
-  const toggleAllTransfers = () => {
-    const nextVal = !allTransfersExpanded;
-    setExpandedTransfers((prev) => {
-      const next = { ...prev };
-      for (const item of filteredPrimaryTransfers) {
-        next[item.key] = nextVal;
-      }
-      return next;
-    });
-  };
+  const transferProgressBar = useMemo(() => {
+    const total = transferState.primaryItems.length;
+    if (total === 0) {
+      return null;
+    }
+    const activeItem = transferState.primaryItems.find((i) => !i.done && !i.failed);
+    const failedItem = transferState.primaryItems.find((i) => i.failed);
+    let headline = "等待传输";
+    if (effectiveStatus === "succeeded") {
+      headline = "传输完成";
+    } else if (failedItem || effectiveStatus === "failed") {
+      headline = failedItem ? `传输失败：${failedItem.label}` : "传输失败";
+    } else if (effectiveStatus === "cancelled") {
+      headline = "任务已取消";
+    } else if (activeItem) {
+      headline = `${activeItem.phaseLabel}：${activeItem.label}`;
+    } else {
+      headline = "传输中";
+    }
+    const pct =
+      effectiveStatus === "succeeded"
+        ? 100
+        : Math.round(
+            (transferState.primaryItems.reduce(
+              (acc, item) => acc + (item.done ? 100 : (item.pct ?? 0)),
+              0,
+            ) /
+              (total * 100)) *
+              100,
+          );
+    return {
+      headline,
+      counterText: `${transferState.completedCount} / ${total} 项`,
+      pct: Math.min(100, Math.max(0, pct)),
+    };
+  }, [transferState, effectiveStatus]);
 
   const completedStages = stagePlans.filter(
     (s) => s.state === "done" || s.state === "skipped",
@@ -644,15 +620,17 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
       <StateView loading={loading && !detail} error={error} onRetry={() => void loadDetail()}>
         {detail ? (
           <div className="space-y-3 flex-1 flex flex-col min-h-0">
-            {stagePlans.length > 0 ? (
+            {stagePlans.length > 0 || transferProgressBar ? (
               <section
                 className="park-card px-3.5 py-2 space-y-1.5 shrink-0"
                 data-testid="job-stage-stepper"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="font-semibold truncate">{stageHeadline}</span>
-                    {observedHostCount > 1 ? (
+                    <span className="font-semibold truncate">
+                      {stagePlans.length > 0 ? stageHeadline : transferProgressBar?.headline}
+                    </span>
+                    {stagePlans.length > 0 && observedHostCount > 1 ? (
                       <span
                         className="font-mono-code tabular-nums shrink-0"
                         style={{ color: "var(--text-muted)" }}
@@ -666,8 +644,9 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
                     style={{ color: "var(--text-muted)" }}
                   >
                     <span>
-                      {stageCounterText}
-                      {stagePct !== null ? ` · ${stagePct}%` : ""}
+                      {stagePlans.length > 0
+                        ? `${stageCounterText}${stagePct !== null ? ` · ${stagePct}%` : ""}`
+                        : `${transferProgressBar?.counterText ?? ""} · ${transferProgressBar?.pct ?? 0}%`}
                     </span>
                     <span className="hidden sm:inline" aria-hidden="true">
                       ·
@@ -702,7 +681,7 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
                   <div
                     className="h-full transition-[width] duration-300"
                     style={{
-                      width: `${stagePct ?? 0}%`,
+                      width: `${stagePlans.length > 0 ? (stagePct ?? 0) : (transferProgressBar?.pct ?? 0)}%`,
                       backgroundColor:
                         effectiveStatus === "failed" ? "var(--danger)" : "var(--accent)",
                     }}
@@ -819,301 +798,11 @@ export function JobDetailPage({ jobId, onNavigate }: JobDetailPageProps) {
               </section>
             ) : null}
 
-            {transferState.totalCount > 0 ? (
-              <section
-                className="park-panel overflow-hidden shrink-0"
-                data-testid="job-transfer-progress"
-              >
-                <div
-                  className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs"
-                  style={{
-                    backgroundColor: "var(--surface)",
-                    borderColor: "var(--border-subtle)",
-                  }}
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-semibold shrink-0">传输清单</span>
-                    <span
-                      className="font-mono-code tabular-nums text-[11px] shrink-0"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      共 {transferState.primaryItems.length} 项
-                      {transferState.activeCount > 0 ? ` · 进行中 ${transferState.activeCount}` : ""}
-                      {transferState.completedCount > 0
-                        ? ` · 已完成 ${transferState.completedCount}`
-                        : ""}
-                      {transferState.skippedCount > 0
-                        ? ` (缓存跳过 ${transferState.skippedCount})`
-                        : ""}
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {transferState.layerItems.length > 0 ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon={
-                          showCompletedLayers ? <ChevronUp size={13} /> : <ChevronDown size={13} />
-                        }
-                        onClick={() => setShowCompletedLayers((prev) => !prev)}
-                      >
-                        层明细 ({transferState.layerItems.length})
-                      </Button>
-                    ) : null}
-                    {filteredPrimaryTransfers.length > 0 ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        icon={
-                          allTransfersExpanded ? (
-                            <ChevronsDownUp size={13} />
-                          ) : (
-                            <ChevronsUpDown size={13} />
-                          )
-                        }
-                        onClick={toggleAllTransfers}
-                      >
-                        {allTransfersExpanded ? "收起" : "展开"}
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-
-                {filteredPrimaryTransfers.length > 0 ? (
-                  <div
-                    className="max-h-80 overflow-y-auto divide-y"
-                    style={{
-                      backgroundColor: "var(--bg)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    {filteredPrimaryTransfers.map((item) => {
-                      const expanded = Boolean(expandedTransfers[item.key]);
-                      return (
-                        <div
-                          key={item.key}
-                          data-transfer-row={item.label}
-                          style={{ borderColor: "var(--border-subtle)" }}
-                        >
-                          <button
-                            type="button"
-                            aria-expanded={expanded}
-                            onClick={() =>
-                              setExpandedTransfers((prev) => ({
-                                ...prev,
-                                [item.key]: !expanded,
-                              }))
-                            }
-                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[color-mix(in_srgb,var(--muted)_60%,transparent)] transition-colors"
-                          >
-                            <div className="flex items-center gap-2 min-w-0 flex-1">
-                              <span
-                                className="shrink-0 opacity-70"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                              </span>
-                              {item.failed ? (
-                                <XCircle
-                                  size={13}
-                                  className="shrink-0"
-                                  style={{ color: "var(--status-err-fg)" }}
-                                />
-                              ) : item.done ? (
-                                <CheckCircle2
-                                  size={13}
-                                  className="shrink-0"
-                                  style={{ color: "var(--status-ok-fg)" }}
-                                />
-                              ) : (
-                                <Loader2
-                                  size={13}
-                                  className="shrink-0 animate-spin"
-                                  style={{ color: "var(--xblue)" }}
-                                />
-                              )}
-                              <span
-                                className="text-xs font-mono-code font-medium truncate shrink-0 max-w-[200px] sm:max-w-[260px]"
-                                style={{ color: "var(--text)" }}
-                                title={item.label}
-                              >
-                                {item.label}
-                              </span>
-                              <span
-                                className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                                style={{
-                                  backgroundColor: "var(--muted)",
-                                  color: "var(--text-muted)",
-                                }}
-                              >
-                                {item.phaseLabel}
-                              </span>
-                              {item.summaryLine ? (
-                                <span
-                                  className="hidden lg:inline text-[11px] font-mono-code truncate flex-1 min-w-0"
-                                  style={{ color: "var(--text-muted)" }}
-                                  title={item.summaryLine}
-                                >
-                                  {item.summaryLine}
-                                </span>
-                              ) : null}
-                            </div>
-
-                            <div className="flex items-center gap-2.5 shrink-0 text-[11px] font-mono-code tabular-nums">
-                              {!item.done && item.pct !== null ? (
-                                <div
-                                  className="w-16 h-1.5 rounded-full overflow-hidden hidden sm:block"
-                                  style={{ backgroundColor: "var(--surface-2)" }}
-                                >
-                                  <div
-                                    className="h-full transition-[width] duration-200"
-                                    style={{
-                                      width: `${item.pct}%`,
-                                      backgroundColor: "var(--accent)",
-                                    }}
-                                  />
-                                </div>
-                              ) : null}
-                              <span style={{ color: "var(--text-muted)" }}>{item.sizeText}</span>
-                              <span
-                                className={`park-badge ${
-                                  item.failed
-                                    ? "park-badge-err"
-                                    : item.done
-                                      ? "park-badge-ok"
-                                      : "park-badge-blue"
-                                }`}
-                              >
-                                {item.failed
-                                  ? "失败"
-                                  : item.cachedSkip
-                                    ? "缓存命中"
-                                    : item.done
-                                      ? "完成"
-                                      : item.pct !== null
-                                        ? `${item.pct}%`
-                                        : "进行中"}
-                              </span>
-                            </div>
-                          </button>
-
-                          {expanded ? (
-                            <div
-                              className="px-3.5 py-2.5 border-t space-y-2"
-                              style={{
-                                borderColor: "var(--border-subtle)",
-                                backgroundColor: "var(--surface)",
-                              }}
-                            >
-                              <div
-                                className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                <div className="flex flex-wrap items-center gap-2.5">
-                                  <span>阶段: {item.phaseLabel}</span>
-                                  <span>传输量: {item.detailText}</span>
-                                  {item.pct !== null ? <span>进度: {item.pct}%</span> : null}
-                                  {item.lastTsMs ? (
-                                    <span>时间: {formatTimestampMs(item.lastTsMs).slice(11)}</span>
-                                  ) : null}
-                                </div>
-                                {item.logs.length > 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void copyTextToClipboard(
-                                        item.logs.map((l) => l.message).join("\n"),
-                                      ).then((ok) =>
-                                        pushToast(
-                                          ok ? "success" : "error",
-                                          ok ? "已复制详情" : "复制失败",
-                                        ),
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 hover:underline cursor-pointer"
-                                    style={{ color: "var(--xblue)" }}
-                                  >
-                                    <Copy size={11} />
-                                    <span>复制</span>
-                                  </button>
-                                ) : null}
-                              </div>
-
-                              {item.logs.length > 0 ? (
-                                <pre
-                                  className="m-0 px-2.5 py-2 rounded border text-[11px] leading-[1.45] font-mono-code whitespace-pre overflow-x-auto max-h-48 overflow-y-auto"
-                                  style={{
-                                    backgroundColor: "var(--bg)",
-                                    borderColor: "var(--border-subtle)",
-                                    color: "var(--text)",
-                                  }}
-                                >
-                                  {item.logs
-                                    .map(
-                                      (l) =>
-                                        `[${formatTimestampMs(l.tsMs).slice(11)}] ${l.message}`,
-                                    )
-                                    .join("\n")}
-                                </pre>
-                              ) : (
-                                <div
-                                  className="px-2.5 py-1.5 rounded border text-[11px] font-mono-code"
-                                  style={{
-                                    backgroundColor: "var(--bg)",
-                                    borderColor: "var(--border-subtle)",
-                                    color: "var(--text-muted)",
-                                  }}
-                                >
-                                  无额外日志输出（传输量 {item.detailText}）
-                                </div>
-                              )}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div
-                    className="py-6 text-center text-xs"
-                    style={{ color: "var(--text-muted)", backgroundColor: "var(--bg)" }}
-                  >
-                    无匹配传输项
-                  </div>
-                )}
-
-                {showCompletedLayers && transferState.layerItems.length > 0 ? (
-                  <div
-                    className="max-h-48 overflow-y-auto border-t divide-y text-[11px] font-mono-code tabular-nums"
-                    style={{
-                      borderColor: "var(--border-subtle)",
-                      backgroundColor: "var(--surface)",
-                    }}
-                  >
-                    {transferState.layerItems.map((layer) => (
-                      <div
-                        key={layer.key}
-                        className="px-3 py-1.5 flex items-center justify-between gap-2"
-                        style={{ borderColor: "var(--border-subtle)" }}
-                      >
-                        <span className="truncate" title={layer.label}>
-                          {layer.label}
-                        </span>
-                        <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
-                          {layer.detailText}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-
             <JobLogViewer
               frames={stream.frames}
               stages={stagePlans}
               taskProgress={stream.taskProgress}
+              transfers={transferState}
               showPipeline={!isTransferOnly}
               jobActive={isActive}
               jobId={detail.id}

@@ -21,11 +21,13 @@ import {
   deleteClusterRegistryCa,
   deleteClusterSshKey,
   fetchClusterConfig,
+  fetchClusterManifests,
   probeClusterHosts,
   putClusterRegistryCa,
   putClusterSshKey,
   saveClusterConfig,
   type ClusterConfigWritePayload,
+  type ClusterManifestRecord,
   type HostProbeResult,
 } from "../../lib/api/clusters";
 import {
@@ -50,6 +52,12 @@ import { StateView } from "../primitives/StateView";
 import { Switch } from "../primitives/Switch";
 import { useToast } from "../primitives/Toast";
 import { ClusterManifestsPanel } from "../studio/ClusterSecretsAndManifestsPanel";
+import {
+  CiliumNetworkControls,
+  ClusterAdvancedVarsSection,
+  RegistryMirrorControls,
+  RegistryMirrorsDrawer,
+} from "./ClusterConfigAdvanced";
 import { TemplatePreviewDrawer } from "./TemplatePreviewDrawer";
 
 export interface ClusterConfigTabProps {
@@ -196,6 +204,8 @@ export function ClusterConfigTab({
   const [editMode, setEditMode] = useState<"structured" | "yaml">("structured");
   const [yamlDrawerOpen, setYamlDrawerOpen] = useState(false);
   const [manifestsDrawerOpen, setManifestsDrawerOpen] = useState(false);
+  const [mirrorsDrawerOpen, setMirrorsDrawerOpen] = useState(false);
+  const [manifests, setManifests] = useState<ClusterManifestRecord[]>([]);
   const [secretFingerprints, setSecretFingerprints] = useState<Record<string, string>>({});
   const [recommendedVersions, setRecommendedVersions] = useState<RecommendedVersions | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -233,6 +243,15 @@ export function ClusterConfigTab({
   const [confirmDeleteCa, setConfirmDeleteCa] = useState(false);
   const caFileRef = useRef<HTMLInputElement | null>(null);
 
+  const refreshManifests = useCallback(async () => {
+    try {
+      const res = await fetchClusterManifests(clusterId);
+      setManifests(res.items);
+    } catch {
+      // keep existing badge count on transient failure
+    }
+  }, [clusterId]);
+
   const loadConfig = useCallback(
     async (silent = false) => {
       if (!silent) {
@@ -240,10 +259,14 @@ export function ClusterConfigTab({
       }
       setError(null);
       try {
-        const res = await fetchClusterConfig(clusterId);
+        const [res, mfRes] = await Promise.all([
+          fetchClusterConfig(clusterId),
+          fetchClusterManifests(clusterId).catch(() => ({ items: [] as ClusterManifestRecord[] })),
+        ]);
         setConfigured(res.configured);
         setInventoryDoc(res.inventory);
         setRawYaml(res.masked_yaml);
+        setManifests(mfRes.items);
         setSecretFingerprints(res.secret_fingerprints);
         setWarnings(res.warnings);
         const loadedVars = asRecord(res.inventory["vars"]);
@@ -335,6 +358,30 @@ export function ClusterConfigTab({
         sub[key] = value;
       }
       nextVars[sectionKey] = sub;
+      next["vars"] = nextVars;
+      return next;
+    });
+    setDirty(true);
+    setEditMode("structured");
+  }, []);
+
+  const updateRegistryUrl = useCallback((nextUrl: string) => {
+    setInventoryDoc((prev) => {
+      const next = cloneDeepRecord(prev);
+      const nextVars = asRecord(next["vars"]);
+      const sub = asRecord(nextVars["registry"]);
+      const trimmed = nextUrl.trim();
+      if (!trimmed) {
+        delete sub["url"];
+        delete sub["host"];
+      } else {
+        sub["url"] = nextUrl;
+        const derivedHost = trimmed.replace(/^https?:\/\//i, "").split("/")[0] ?? "";
+        if (derivedHost) {
+          sub["host"] = derivedHost;
+        }
+      }
+      nextVars["registry"] = sub;
       next["vars"] = nextVars;
       return next;
     });
@@ -626,6 +673,19 @@ export function ClusterConfigTab({
 
   const sshFp = secretFingerprints["ssh_private_key"] ?? "";
   const caFp = secretFingerprints["registry_ca_crt"] ?? "";
+  const becomePassFp = secretFingerprints["become_password"] ?? "";
+  const registryPassFp = secretFingerprints["registry_password"] ?? "";
+  const roleVarsCount = Object.keys(asRecord(inventoryDoc["role_vars"])).length;
+  const hasManifestL2Pool = useMemo(
+    () =>
+      manifests.some(
+        (m) =>
+          m.enabled &&
+          (m.content.includes("CiliumLoadBalancerIPPool") ||
+            m.name.toLowerCase().includes("l2-lb")),
+      ),
+    [manifests],
+  );
 
   const hostColumns: DataTableColumn<HostRow>[] = [
     {
@@ -848,7 +908,7 @@ export function ClusterConfigTab({
                 onClick={() => setManifestsDrawerOpen(true)}
                 data-testid="custom-manifests-drawer-btn"
               >
-                自定义清单
+                {manifests.length > 0 ? `自定义清单 · ${manifests.length}` : "自定义清单"}
               </Button>
               <Button
                 variant="secondary"
@@ -915,6 +975,20 @@ export function ClusterConfigTab({
               · {w}
             </div>
           ))}
+        </div>
+      ) : null}
+
+      {view === "config" && roleVarsCount > 0 ? (
+        <div className="park-card px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-semibold">角色覆写 ({roleVarsCount})</span>
+            <span className="truncate" style={{ color: "var(--text-muted)" }}>
+              存在按角色覆盖变量，在 YAML 源码中编辑
+            </span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => setYamlDrawerOpen(true)}>
+            查看源码
+          </Button>
         </div>
       ) : null}
 
@@ -1081,6 +1155,11 @@ export function ClusterConfigTab({
                     <div>
                       <label htmlFor="studio-become-pass" className="block mb-1 text-xs font-medium">
                         提权密码
+                        {becomePassFp ? (
+                          <span className="ml-1.5 font-normal text-[11px]" style={{ color: "var(--status-ok-fg)" }}>
+                            已托管
+                          </span>
+                        ) : null}
                       </label>
                       <input
                         id="studio-become-pass"
@@ -1116,7 +1195,7 @@ export function ClusterConfigTab({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label htmlFor="studio-cp-endpoint" className="block mb-1 text-xs font-medium">
-                        控制面端点
+                        控制面 VIP:端口
                       </label>
                       <input
                         id="studio-cp-endpoint"
@@ -1228,6 +1307,13 @@ export function ClusterConfigTab({
                       />
                     </div>
                   </div>
+                  {asString(varsRec["cni_plugin"], "cilium") === "cilium" ? (
+                    <CiliumNetworkControls
+                      varsRec={varsRec}
+                      hasManifestL2Pool={hasManifestL2Pool}
+                      updateVarField={updateVarField}
+                    />
+                  ) : null}
                 </div>
               </div>
 
@@ -1254,7 +1340,7 @@ export function ClusterConfigTab({
                         id="studio-registry-url"
                         type="text"
                         value={asString(registryRec["url"])}
-                        onChange={(e) => updateNestedVarField("registry", "url", e.target.value)}
+                        onChange={(e) => updateRegistryUrl(e.target.value)}
                         placeholder="192.168.10.50:5000/rtkk"
                         className="park-input tabular-nums font-mono-code"
                       />
@@ -1283,6 +1369,11 @@ export function ClusterConfigTab({
                     <div className="sm:col-span-2">
                       <label htmlFor="studio-registry-pass" className="block mb-1 text-xs font-medium">
                         私库密码
+                        {registryPassFp ? (
+                          <span className="ml-1.5 font-normal text-[11px]" style={{ color: "var(--status-ok-fg)" }}>
+                            已托管
+                          </span>
+                        ) : null}
                       </label>
                       <input
                         id="studio-registry-pass"
@@ -1301,6 +1392,13 @@ export function ClusterConfigTab({
                     checked={asBool(registryRec["insecure"], false)}
                     onChange={(v) => updateNestedVarField("registry", "insecure", v)}
                     label="跳过私库 TLS 校验"
+                  />
+                  <RegistryMirrorControls
+                    varsRec={varsRec}
+                    registryRec={registryRec}
+                    updateVarField={updateVarField}
+                    updateNestedVarField={updateNestedVarField}
+                    onOpenMirrorsDrawer={() => setMirrorsDrawerOpen(true)}
                   />
                 </div>
 
@@ -1392,6 +1490,11 @@ export function ClusterConfigTab({
                 </div>
               </div>
             </div>
+
+            <ClusterAdvancedVarsSection
+              varsRec={varsRec}
+              updateVarField={updateVarField}
+            />
           </div>
         )}
       </StateView>
@@ -1404,28 +1507,33 @@ export function ClusterConfigTab({
         widthClass="max-w-3xl"
       >
         <div className="space-y-3 h-full flex flex-col">
-          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<Copy size={13} />}
-              onClick={() =>
-                void copyTextToClipboard(rawYaml).then((ok) =>
-                  pushToast(ok ? "success" : "error", ok ? "已复制" : "复制失败"),
-                )
-              }
-            >
-              复制
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<Save size={13} />}
-              disabled={saving}
-              onClick={() => void handleSave("yaml")}
-            >
-              {saving ? "保存中…" : "保存源码"}
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+              不含自定义清单与定时巡检策略
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Copy size={13} />}
+                onClick={() =>
+                  void copyTextToClipboard(rawYaml).then((ok) =>
+                    pushToast(ok ? "success" : "error", ok ? "已复制" : "复制失败"),
+                  )
+                }
+              >
+                复制
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Save size={13} />}
+                disabled={saving}
+                onClick={() => void handleSave("yaml")}
+              >
+                {saving ? "保存中…" : "保存源码"}
+              </Button>
+            </div>
           </div>
           <textarea
             id="cluster-raw-yaml"
@@ -1448,8 +1556,17 @@ export function ClusterConfigTab({
         side="right"
         widthClass="max-w-3xl"
       >
-        <ClusterManifestsPanel clusterId={clusterId} />
+        <ClusterManifestsPanel clusterId={clusterId} onMutated={() => void refreshManifests()} />
       </Drawer>
+
+      <RegistryMirrorsDrawer
+        open={mirrorsDrawerOpen}
+        onOpenChange={setMirrorsDrawerOpen}
+        varsRec={varsRec}
+        registryRec={registryRec}
+        updateVarField={updateVarField}
+        updateNestedVarField={updateNestedVarField}
+      />
 
       <TemplatePreviewDrawer
         open={previewOpen}
