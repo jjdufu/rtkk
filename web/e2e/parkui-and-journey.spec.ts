@@ -497,7 +497,7 @@ test.describe.serial("Park UI Multi-Cluster Offline Gates & Full Business Journe
     await expect(caDialog).toBeVisible();
     await caDialog
       .locator('textarea[placeholder="-----BEGIN CERTIFICATE-----"]')
-      .fill("-----BEGIN CERTIFICATE-----\nZTEyMy1lMmUtdGVzdC1jYQ==\n-----END CERTIFICATE-----");
+      .fill("-----BEGIN CERTIFICATE-----\nMIIBnTCCAUOgAwIBAgIUYEp7E620ZDIj87T6U32/sx4IENYwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQcnRray1lMmUtdGVzdC1jYTAgFw0yNjEyMjkwNTEzMjVaGA8y\nMTI2MTIwNTA1MTMyNVowGzEZMBcGA1UEAwwQcnRray1lMmUtdGVzdC1jYTBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABA8krlZTuh0XiGFqnOAtfE4bTrHqjv8kC0OE\nSljwWPYw2cWL5qveWU9/3/m9PbXKzSaWyiaZSbCCQhjvBw4dSdijYzBhMB0GA1Ud\nDgQWBBTU2L7hlvwMLLrc3zLmfO0zCQFcHzAfBgNVHSMEGDAWgBTU2L7hlvwMLLrc\n3zLmfO0zCQFcHzAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggq\nhkjOPQQDAgNIADBFAiEAt+rpG9YINtAjRYDbUGH/rw1/nol3nhk5lRAyMy5FX9MC\nIFL9TrTFF6jBJNDjm4H1ILcY58tothUe7AVj84XZcBcT\n-----END CERTIFICATE-----");
     await caDialog.locator("button", { hasText: "保存证书" }).click();
     await expect(caDialog).toBeHidden();
     await expect(page.getByTestId("manage-registry-ca-btn")).toContainText("已托管");
