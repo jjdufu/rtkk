@@ -1990,6 +1990,40 @@
       delay: 5
       changed_when: "false"
       tags: ["verify"]
+    - name: Verify Cilium Envoy concurrency baseline and print ingress topology contract
+      shell: |
+        set -eu
+        check_cm_key() {
+          key="$1"
+          want="$2"
+          got="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get cm cilium-config -o "jsonpath={.data['${key}']}" 2>/dev/null || true)"
+          if [ "$got" != "$want" ]; then
+            echo "cilium-config key ${key} mismatch: expected '${want}', got '${got}'" >&2
+            exit 1
+          fi
+        }
+        {{- if and (ne .cilium_node_selector_labels false) (ne .cilium_node_selector_labels "false") }}
+        check_cm_key "enable-node-selector-labels" "true"
+        {{- end }}
+        {{- if and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") }}
+        check_cm_key "proxy-cluster-max-connections" "{{ int (default "8192" .cilium_envoy_cluster_max_connections) }}"
+        check_cm_key "proxy-cluster-max-pending-requests" "{{ int (default "8192" .cilium_envoy_cluster_max_pending_requests) }}"
+        check_cm_key "proxy-cluster-max-requests" "{{ int (default "16384" .cilium_envoy_cluster_max_requests) }}"
+        check_cm_key "proxy-idle-timeout-seconds" "{{ int (default "20" .cilium_envoy_idle_timeout_seconds) }}"
+        {{- if and (ne .cilium_gateway_api_alpn_enabled false) (ne .cilium_gateway_api_alpn_enabled "false") }}
+        check_cm_key "enable-gateway-api-alpn" "true"
+        {{- end }}
+        envoy_mem_lim="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get ds cilium-envoy -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)"
+        if [ "$envoy_mem_lim" != "{{ default "2Gi" .cilium_envoy_memory_limit }}" ]; then
+          echo "cilium-envoy limits.memory mismatch: expected '{{ default "2Gi" .cilium_envoy_memory_limit }}', got '${envoy_mem_lim}'" >&2
+          exit 1
+        fi
+        {{- end }}
+        echo "=== RTKK Cluster Ingress Contract Summary (sync with workload CNP fromNodes & gateway trusted_proxies) ==="
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumnodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.addresses[0].ip}{"/32\t"}{.spec.ipam.podCIDRs}{"\n"}{end}'
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      changed_when: "false"
+      tags: ["verify"]
     - name: Verify metrics-server replicas are spread across distinct nodes
       shell: |
         set -eu

@@ -1,11 +1,16 @@
 {{- $envoyEnabled := and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") -}}
 {{- $envoyAccessLog := eq (printf "%v" (default false .cilium_envoy_access_log_enabled)) "true" -}}
+{{- $nodeSelectorLabels := and (ne .cilium_node_selector_labels false) (ne .cilium_node_selector_labels "false") -}}
+{{- $gwMode := printf "%v" (default "auto" .cilium_gateway_api_enabled) -}}
+{{- $gwAlpn := and (ne .cilium_gateway_api_alpn_enabled false) (ne .cilium_gateway_api_alpn_enabled "false") -}}
 {{- $hubbleEnabled := and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false") -}}
 {{- $multiNode := gt (len .groups.k8s_cluster) 1 -}}
 image:
   override: "{{ .registry.url }}/cilium:{{ .cilium_version }}"
   pullPolicy: "IfNotPresent"
   useDigest: false
+
+nodeSelectorLabels: {{ $nodeSelectorLabels }}
 
 resources:
   requests:
@@ -43,13 +48,61 @@ envoy:
     useDigest: false
   log:
     accessLogEnabled: {{ $envoyAccessLog }}
+  clusterMaxConnections: {{ int (default "8192" .cilium_envoy_cluster_max_connections) }}
+  clusterMaxPendingRequests: {{ int (default "8192" .cilium_envoy_cluster_max_pending_requests) }}
+  clusterMaxRequests: {{ int (default "16384" .cilium_envoy_cluster_max_requests) }}
+  idleTimeoutDurationSeconds: {{ int (default "20" .cilium_envoy_idle_timeout_seconds) }}
   resources:
     requests:
-      cpu: 50m
-      memory: 128Mi
+      cpu: {{ default "100m" .cilium_envoy_cpu_request }}
+      memory: {{ default "256Mi" .cilium_envoy_memory_request }}
     limits:
-      memory: 512Mi
+      {{- if not (empty .cilium_envoy_cpu_limit) }}
+      cpu: {{ .cilium_envoy_cpu_limit }}
+      {{- end }}
+      memory: {{ default "2Gi" .cilium_envoy_memory_limit }}
   {{- end }}
+
+{{- if $envoyEnabled }}
+{{- if eq $gwMode "true" }}
+gatewayAPI:
+  enabled: true
+  enableAlpn: {{ $gwAlpn }}
+  xffNumTrustedHops: {{ int (default "0" .cilium_gateway_api_xff_num_trusted_hops) }}
+  externalTrafficPolicy: "{{ default "Cluster" .cilium_gateway_api_external_traffic_policy }}"
+  gatewayClass:
+    create: {{ default "auto" .cilium_gateway_api_gateway_class_create }}
+  secretsNamespace:
+    create: true
+    name: "{{ default "cilium-secrets" .cilium_gateway_api_secrets_namespace }}"
+    sync: true
+{{- else if eq $gwMode "auto" }}
+{{- if .cilium_gateway_api_crds_detected }}
+{{- if eq .cilium_gateway_api_crds_detected.stdout "present" }}
+gatewayAPI:
+  enabled: true
+  enableAlpn: {{ $gwAlpn }}
+  xffNumTrustedHops: {{ int (default "0" .cilium_gateway_api_xff_num_trusted_hops) }}
+  externalTrafficPolicy: "{{ default "Cluster" .cilium_gateway_api_external_traffic_policy }}"
+  gatewayClass:
+    create: {{ default "auto" .cilium_gateway_api_gateway_class_create }}
+  secretsNamespace:
+    create: true
+    name: "{{ default "cilium-secrets" .cilium_gateway_api_secrets_namespace }}"
+    sync: true
+{{- else if $gwAlpn }}
+extraConfig:
+  enable-gateway-api-alpn: "true"
+{{- end }}
+{{- else if $gwAlpn }}
+extraConfig:
+  enable-gateway-api-alpn: "true"
+{{- end }}
+{{- else if $gwAlpn }}
+extraConfig:
+  enable-gateway-api-alpn: "true"
+{{- end }}
+{{- end }}
 
 ipam:
   mode: "cluster-pool"

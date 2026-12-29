@@ -491,6 +491,25 @@ kubectl get pods -A
 | `pki/` | 本地签发并缓存的集群 CA 与组件证书（由 `vars.pki_dir` 指定） |
 | `rtkk_bak/` | 部署收尾阶段自动拉取的控制面配置与关键状态备份 |
 
+### 8.1 高并发 Cilium（Gateway API + Envoy）与节点内核基线
+
+新装与扩容节点默认固化以下生产参数（均支持通过 `vars` 按需覆盖）：
+
+- **Cilium `ConfigMap/cilium-config`**：
+  - `enable-node-selector-labels: "true"`（支撑 `CiliumNetworkPolicy` 的 `fromNodes` 规则）
+  - `proxy-cluster-max-connections: "8192"`、`proxy-cluster-max-pending-requests: "8192"`、`proxy-cluster-max-requests: "16384"`
+  - `proxy-idle-timeout-seconds: "20"`（低于后端 30s 空闲读超时，避免后端抢先断连）
+  - `enable-gateway-api-alpn: "true"`（当集群已安装 Gateway API CRDs 且 `cilium_gateway_api_enabled` 为 `auto`/`true` 时，原生启用 `gatewayAPI` 与 HTTP/2 ALPN；未装 CRD 时安全预置 ALPN 键且无重复键冲突）
+- **`DaemonSet/cilium-envoy` 资源配额**：默认 `requests: cpu=100m, memory=256Mi`，`limits: memory=2Gi`（默认不设低 CPU 硬限）。
+- **节点内核 `sysctl`（持久化至 `/etc/sysctl.d/99-zz-rtkk-k8s.conf`，自动预加载 `nf_conntrack`）**：`net.core.somaxconn=32768`、`net.core.netdev_max_backlog=32768`、`net.ipv4.tcp_max_syn_backlog=32768`、`net.ipv4.ip_local_port_range="10000 65535"`、`net.ipv4.tcp_tw_reuse=1`、`net.ipv4.tcp_fin_timeout=30`、`net.netfilter.nf_conntrack_max=524288`、`net.core.rmem_max=16777216`、`net.core.wmem_max=16777216`、`fs.inotify.max_user_instances=8192`。
+
+### 8.2 业务侧入口契约对齐
+
+新装或重建集群若变更了入口节点池的节点 IP 或 Pod CIDR，Play 10 验收摘要会输出各节点的 **单机 IP（`/32`）** 与 **CiliumNode Pod CIDR**，交付业务侧同步核对：
+
+1. 入站 `CiliumNetworkPolicy` 的 `fromNodes` 节点标签选择器与入口节点池标签一致（Cilium Native Routing 下 `cilium-envoy` 跨节点回源可能使用宿主机 `remote-node` IP）。
+2. 业务网关的 `trusted_proxies` 同时包含入口节点池的 **CiliumNode Pod CIDR** 与 **节点单机 `/32` IP**，确保跨节点 Envoy 转发保留真实 `X-Forwarded-For` 客户端 IP。
+
 ---
 
 ## 9. 运维准备与安全指南

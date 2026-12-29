@@ -64,8 +64,12 @@
     dirty_bytes='{{ int (default "268435456" .sysctl_vm_dirty_bytes) }}'
     max_map_count='{{ int (default "262144" .sysctl_vm_max_map_count) }}'
     somaxconn='{{ int (default "32768" .sysctl_net_somaxconn) }}'
+    netdev_backlog='{{ int (default "32768" .sysctl_netdev_max_backlog) }}'
     syn_backlog='{{ int (default "32768" .sysctl_tcp_max_syn_backlog) }}'
     conntrack_max='{{ int (default "524288" .sysctl_nf_conntrack_max) }}'
+    rmem_max='{{ int (default "16777216" .sysctl_net_rmem_max) }}'
+    wmem_max='{{ int (default "16777216" .sysctl_net_wmem_max) }}'
+    inotify_instances='{{ int (default "8192" .sysctl_inotify_max_user_instances) }}'
 
     conflict_re='^[[:space:]]*(net\.ipv4\.ip_forward|net\.bridge\.bridge-nf-call-ip6?tables|net\.ipv4\.conf\.[^=]+\.rp_filter|net\.ipv4\.conf\.[^=]+\.accept_redirects|net\.ipv6\.conf\.[^=]+\.disable_ipv6|vm\.(swappiness|overcommit_memory|dirty_ratio|dirty_background_ratio|dirty_bytes|dirty_background_bytes|max_map_count|vfs_cache_pressure|min_free_kbytes)|fs\.(inotify\.max_user_instances|inotify\.max_user_watches|fanotify\.max_queued_events)|net\.core\.(somaxconn|netdev_max_backlog|rmem_max|wmem_max|default_qdisc)|net\.ipv4\.(tcp_max_syn_backlog|tcp_syncookies|tcp_tw_reuse|tcp_fin_timeout|tcp_synack_retries|tcp_syn_retries|tcp_fastopen|tcp_keepalive_time|tcp_keepalive_intvl|tcp_keepalive_probes|tcp_rmem|tcp_wmem|tcp_max_orphans|tcp_max_tw_buckets|ip_local_port_range|ip_local_reserved_ports|tcp_congestion_control)|net\.netfilter\.nf_conntrack_max)[[:space:]]*='
 
@@ -158,17 +162,17 @@
       if [ "${mem_total_kb:-0}" -ge 4194304 ] 2>/dev/null; then
         printf 'vm.min_free_kbytes = 65536\n'
       fi
-      printf 'fs.inotify.max_user_instances = 8192\n'
+      printf 'fs.inotify.max_user_instances = %s\n' "$inotify_instances"
       printf 'fs.inotify.max_user_watches = 524288\n'
       printf 'fs.fanotify.max_queued_events = 65536\n'
       printf 'net.netfilter.nf_conntrack_max = %s\n' "$conntrack_max"
       printf 'net.core.somaxconn = %s\n' "$somaxconn"
-      printf 'net.core.netdev_max_backlog = 32768\n'
+      printf 'net.core.netdev_max_backlog = %s\n' "$netdev_backlog"
       printf 'net.ipv4.tcp_max_syn_backlog = %s\n' "$syn_backlog"
-      printf 'net.core.rmem_max = 12582912\n'
-      printf 'net.core.wmem_max = 12582912\n'
-      printf 'net.ipv4.tcp_rmem = 4096 87380 12582912\n'
-      printf 'net.ipv4.tcp_wmem = 4096 16384 12582912\n'
+      printf 'net.core.rmem_max = %s\n' "$rmem_max"
+      printf 'net.core.wmem_max = %s\n' "$wmem_max"
+      printf 'net.ipv4.tcp_rmem = 4096 87380 %s\n' "$rmem_max"
+      printf 'net.ipv4.tcp_wmem = 4096 16384 %s\n' "$wmem_max"
       printf 'net.ipv4.ip_local_port_range = 10000 65535\n'
       printf 'net.ipv4.ip_local_reserved_ports = 30000-32767\n'
       printf 'net.ipv4.tcp_syncookies = 1\n'
@@ -197,12 +201,22 @@
     runtime_drift="false"
     cur_dr="$(sysctl -n vm.dirty_ratio 2>/dev/null || echo -1)"
     cur_so="$(sysctl -n net.core.somaxconn 2>/dev/null || echo 0)"
+    cur_nd="$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo 0)"
     cur_syn="$(sysctl -n net.ipv4.tcp_max_syn_backlog 2>/dev/null || echo 0)"
     cur_ct="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)"
+    cur_rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
+    cur_wmem="$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
+    cur_tw="$(sysctl -n net.ipv4.tcp_tw_reuse 2>/dev/null || echo 0)"
+    cur_fin="$(sysctl -n net.ipv4.tcp_fin_timeout 2>/dev/null || echo 0)"
+    cur_ino="$(sysctl -n fs.inotify.max_user_instances 2>/dev/null || echo 0)"
+    cur_port="$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | awk '{print $1" "$2}' || echo '')"
     cur_mm="$(sysctl -n vm.max_map_count 2>/dev/null || echo 0)"
     cur_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)"
-    if [ "$cur_dr" != "0" ] || [ "$cur_so" -lt "$somaxconn" ] || [ "$cur_syn" -lt "$syn_backlog" ] || \
-       [ "$cur_ct" -lt "$conntrack_max" ] || [ "$cur_mm" -lt "$max_map_count" ] || [ "$cur_fwd" != "1" ]; then
+    if [ "$cur_dr" != "0" ] || [ "$cur_so" -lt "$somaxconn" ] || [ "$cur_nd" -lt "$netdev_backlog" ] || \
+       [ "$cur_syn" -lt "$syn_backlog" ] || [ "$cur_ct" -lt "$conntrack_max" ] || \
+       [ "$cur_rmem" -lt "$rmem_max" ] || [ "$cur_wmem" -lt "$wmem_max" ] || \
+       [ "$cur_tw" != "1" ] || [ "$cur_fin" != "30" ] || [ "$cur_ino" -lt "$inotify_instances" ] || \
+       [ "$cur_port" != "10000 65535" ] || [ "$cur_mm" -lt "$max_map_count" ] || [ "$cur_fwd" != "1" ]; then
       runtime_drift="true"
     fi
     if [ "$has_ipv6" = "true" ] && [ "$disable_ipv6" = "true" ]; then

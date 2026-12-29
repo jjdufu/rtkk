@@ -1688,6 +1688,10 @@ fn verify_play1_baseline_sysctl_and_bg(
         "vm.dirty_bytes",
         "net.core.somaxconn",
         "net.netfilter.nf_conntrack_max",
+        "rmem_max='16777216'",
+        "wmem_max='16777216'",
+        "netdev_backlog='32768'",
+        "inotify_instances='8192'", 
     ] {
         ensure(
             rendered_sysctl.contains(needle),
@@ -2943,16 +2947,82 @@ fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), Str
                 .and_then(Value::as_u64)
                 == Some(1)
             && cil_root
+                .pointer("/nodeSelectorLabels")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && cil_root
                 .pointer("/envoy/log/accessLogEnabled")
                 .and_then(Value::as_bool)
                 == Some(false)
             && cil_root
+                .pointer("/envoy/clusterMaxConnections")
+                .and_then(Value::as_u64)
+                == Some(8192)
+            && cil_root
+                .pointer("/envoy/clusterMaxPendingRequests")
+                .and_then(Value::as_u64)
+                == Some(8192)
+            && cil_root
+                .pointer("/envoy/clusterMaxRequests")
+                .and_then(Value::as_u64)
+                == Some(16384)
+            && cil_root
+                .pointer("/envoy/idleTimeoutDurationSeconds")
+                .and_then(Value::as_u64)
+                == Some(20)
+            && cil_root
+                .pointer("/envoy/resources/requests/cpu")
+                .and_then(Value::as_str)
+                == Some("100m")
+            && cil_root
+                .pointer("/envoy/resources/requests/memory")
+                .and_then(Value::as_str)
+                == Some("256Mi")
+            && cil_root
                 .pointer("/envoy/resources/limits/memory")
                 .and_then(Value::as_str)
-                == Some("512Mi")
-            && cil_root.pointer("/envoy/resources/limits/cpu").is_none(),
+                == Some("2Gi")
+            && cil_root.pointer("/envoy/resources/limits/cpu").is_none()
+            && cil_root.pointer("/gatewayAPI").is_none()
+            && cil_root
+                .pointer("/extraConfig/enable-gateway-api-alpn")
+                .and_then(Value::as_str)
+                == Some("true"),
         &format!("unexpected cilium-values defaults:\n{cil_ha}"),
     )?;
+    // When Gateway API CRDs are detected (auto) or explicitly enabled, render native gatewayAPI without duplicate extraConfig key
+    for gw_case in ["auto_present", "explicit_true"] {
+        let mut gw_ctx = cp_ctx.clone();
+        if let Some(obj) = gw_ctx.as_object_mut() {
+            if gw_case == "auto_present" {
+                obj.insert(
+                    "cilium_gateway_api_crds_detected".to_string(),
+                    json!({ "stdout": "present" }),
+                );
+            } else {
+                obj.insert("cilium_gateway_api_enabled".to_string(), json!(true));
+            }
+        }
+        let gw_yaml = render_config_template("templates/cilium-values.yaml.gtmpl", &gw_ctx)?;
+        let gw_root = parse_multi_doc_yaml("cilium-gateway-api", &gw_yaml)?
+            .into_iter()
+            .next()
+            .ok_or("missing cilium gateway-api root")?;
+        ensure(
+            gw_root.pointer("/gatewayAPI/enabled").and_then(Value::as_bool) == Some(true)
+                && gw_root.pointer("/gatewayAPI/enableAlpn").and_then(Value::as_bool) == Some(true)
+                && gw_root
+                    .pointer("/gatewayAPI/xffNumTrustedHops")
+                    .and_then(Value::as_u64)
+                    == Some(0)
+                && gw_root
+                    .pointer("/gatewayAPI/secretsNamespace/name")
+                    .and_then(Value::as_str)
+                    == Some("cilium-secrets")
+                && gw_root.pointer("/extraConfig").is_none(),
+            &format!("gatewayAPI ({gw_case}) values invalid or duplicate extraConfig:\n{gw_yaml}"),
+        )?;
+    }
     let cil_single = render_config_template("templates/cilium-values.yaml.gtmpl", single_ctx)?;
     ensure(
         !cil_single.contains("podDisruptionBudget:"),
@@ -2976,6 +3046,8 @@ fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), Str
                     .pointer("/envoy/enabled")
                     .and_then(Value::as_bool)
                     == Some(false)
+                && no_envoy_doc.pointer("/gatewayAPI").is_none()
+                && no_envoy_doc.pointer("/extraConfig").is_none()
                 && !no_envoy_imgs.contains("cilium-envoy"),
             &format!(
                 "cilium_envoy_enabled=false must disable l7Proxy + envoy and omit cilium-envoy image:\n{no_envoy_cil}"
