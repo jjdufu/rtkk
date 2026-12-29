@@ -1,7 +1,9 @@
 {{- $envoyEnabled := and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") -}}
 {{- $envoyAccessLog := eq (printf "%v" (default false .cilium_envoy_access_log_enabled)) "true" -}}
 {{- $nodeSelectorLabels := and (ne .cilium_node_selector_labels false) (ne .cilium_node_selector_labels "false") -}}
-{{- $gwMode := printf "%v" (default "auto" .cilium_gateway_api_enabled) -}}
+{{- $gwDisabled := or (eq .cilium_gateway_api_enabled false) (eq .cilium_gateway_api_enabled "false") -}}
+{{- $gwExplicitTrue := or (eq .cilium_gateway_api_enabled true) (eq .cilium_gateway_api_enabled "true") -}}
+{{- $gwAuto := and (not $gwDisabled) (not $gwExplicitTrue) -}}
 {{- $gwAlpn := and (ne .cilium_gateway_api_alpn_enabled false) (ne .cilium_gateway_api_alpn_enabled "false") -}}
 {{- $hubbleEnabled := and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false") -}}
 {{- $multiNode := gt (len .groups.k8s_cluster) 1 -}}
@@ -64,7 +66,7 @@ envoy:
   {{- end }}
 
 {{- if $envoyEnabled }}
-{{- if eq $gwMode "true" }}
+{{- if $gwExplicitTrue }}
 gatewayAPI:
   enabled: true
   enableAlpn: {{ $gwAlpn }}
@@ -76,7 +78,7 @@ gatewayAPI:
     create: true
     name: "{{ default "cilium-secrets" .cilium_gateway_api_secrets_namespace }}"
     sync: true
-{{- else if eq $gwMode "auto" }}
+{{- else if $gwAuto }}
 {{- if .cilium_gateway_api_crds_detected }}
 {{- if eq .cilium_gateway_api_crds_detected.stdout "present" }}
 gatewayAPI:
@@ -98,9 +100,6 @@ extraConfig:
 extraConfig:
   enable-gateway-api-alpn: "true"
 {{- end }}
-{{- else if $gwAlpn }}
-extraConfig:
-  enable-gateway-api-alpn: "true"
 {{- end }}
 {{- end }}
 
@@ -125,9 +124,16 @@ autoDirectNodeRoutes: {{ ne (printf "%v" (default false .cilium_auto_direct_node
 {{- else }}
 tunnelProtocol: "{{ default "vxlan" .cilium_tunnel_protocol }}"
 {{- end }}
-{{- if ne (printf "%v" (default false .cilium_bpf_masquerade)) "false" }}
+{{- $bpfMasq := ne (printf "%v" (default false .cilium_bpf_masquerade)) "false" }}
+{{- $bpfLbAlgoAnn := and (ne .cilium_bpf_lb_algorithm_annotation false) (ne .cilium_bpf_lb_algorithm_annotation "false") }}
+{{- if or $bpfMasq $bpfLbAlgoAnn }}
 bpf:
+  {{- if $bpfMasq }}
   masquerade: true
+  {{- end }}
+  {{- if $bpfLbAlgoAnn }}
+  lbAlgorithmAnnotation: true
+  {{- end }}
 {{- end }}
 {{- if $kpr }}
 kubeProxyReplacement: "true"

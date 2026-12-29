@@ -3,6 +3,7 @@ ca_cert_validity: "867240h"
 cert_validity: "867240h"
 cluster_pool_mask_size: "24"
 cilium_node_selector_labels: true
+cilium_bpf_lb_algorithm_annotation: true
 cilium_envoy_enabled: true
 cilium_envoy_access_log_enabled: false
 cilium_envoy_cluster_max_connections: 8192

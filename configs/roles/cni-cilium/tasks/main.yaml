@@ -63,7 +63,7 @@
 - name: Detect Gateway API CRDs for Cilium Gateway API enablement
   shell: |
     set -eu
-    req_crds="gatewayclasses.gateway.networking.k8s.io gateways.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io grpcroutes.gateway.networking.k8s.io tlsroutes.gateway.networking.k8s.io referencegrants.gateway.networking.k8s.io backendtlspolicies.gateway.networking.k8s.io"
+    req_crds="gatewayclasses.gateway.networking.k8s.io gateways.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io grpcroutes.gateway.networking.k8s.io referencegrants.gateway.networking.k8s.io backendtlspolicies.gateway.networking.k8s.io"
     missing=""
     for crd in $req_crds; do
       if ! kubectl --kubeconfig=/etc/kubernetes/admin.conf get crd "$crd" >/dev/null 2>&1; then
@@ -73,14 +73,14 @@
     if [ -z "$missing" ]; then
       printf 'present'
     else
-      if [ '{{ printf "%v" (default "auto" .cilium_gateway_api_enabled) }}' = "true" ]; then
+      if [ '{{ or (eq .cilium_gateway_api_enabled true) (eq .cilium_gateway_api_enabled "true") }}' = "true" ]; then
         echo "cilium_gateway_api_enabled=true requires Gateway API CRDs to be installed first (missing: $missing)" >&2
         exit 1
       fi
       printf 'absent'
     fi
   register: cilium_gateway_api_crds_detected
-  when: 'and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") (ne (printf "%v" (default "auto" .cilium_gateway_api_enabled)) "false")'
+  when: 'and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") (ne .cilium_gateway_api_enabled false) (ne .cilium_gateway_api_enabled "false")'
   changed_when: "false"
 - name: Render Cilium Helm values file
   template:

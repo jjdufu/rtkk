@@ -1691,7 +1691,7 @@ fn verify_play1_baseline_sysctl_and_bg(
         "rmem_max='16777216'",
         "wmem_max='16777216'",
         "netdev_backlog='32768'",
-        "inotify_instances='8192'", 
+        "inotify_instances='8192'",
     ] {
         ensure(
             rendered_sysctl.contains(needle),
@@ -2983,6 +2983,10 @@ fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), Str
                 .and_then(Value::as_str)
                 == Some("2Gi")
             && cil_root.pointer("/envoy/resources/limits/cpu").is_none()
+            && cil_root
+                .pointer("/bpf/lbAlgorithmAnnotation")
+                .and_then(Value::as_bool)
+                == Some(true)
             && cil_root.pointer("/gatewayAPI").is_none()
             && cil_root
                 .pointer("/extraConfig/enable-gateway-api-alpn")
@@ -2990,44 +2994,17 @@ fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), Str
                 == Some("true"),
         &format!("unexpected cilium-values defaults:\n{cil_ha}"),
     )?;
-    // When Gateway API CRDs are detected (auto) or explicitly enabled, render native gatewayAPI without duplicate extraConfig key
-    for gw_case in ["auto_present", "explicit_true"] {
-        let mut gw_ctx = cp_ctx.clone();
-        if let Some(obj) = gw_ctx.as_object_mut() {
-            if gw_case == "auto_present" {
-                obj.insert(
-                    "cilium_gateway_api_crds_detected".to_string(),
-                    json!({ "stdout": "present" }),
-                );
-            } else {
-                obj.insert("cilium_gateway_api_enabled".to_string(), json!(true));
-            }
-        }
-        let gw_yaml = render_config_template("templates/cilium-values.yaml.gtmpl", &gw_ctx)?;
-        let gw_root = parse_multi_doc_yaml("cilium-gateway-api", &gw_yaml)?
-            .into_iter()
-            .next()
-            .ok_or("missing cilium gateway-api root")?;
-        ensure(
-            gw_root.pointer("/gatewayAPI/enabled").and_then(Value::as_bool) == Some(true)
-                && gw_root.pointer("/gatewayAPI/enableAlpn").and_then(Value::as_bool) == Some(true)
-                && gw_root
-                    .pointer("/gatewayAPI/xffNumTrustedHops")
-                    .and_then(Value::as_u64)
-                    == Some(0)
-                && gw_root
-                    .pointer("/gatewayAPI/secretsNamespace/name")
-                    .and_then(Value::as_str)
-                    == Some("cilium-secrets")
-                && gw_root.pointer("/extraConfig").is_none(),
-            &format!("gatewayAPI ({gw_case}) values invalid or duplicate extraConfig:\n{gw_yaml}"),
-        )?;
-    }
+    assert_hardening_cilium_gateway_and_bpf(cp_ctx)?;
+    assert_hardening_cilium_play10_and_crds(cp_ctx)?;
     let cil_single = render_config_template("templates/cilium-values.yaml.gtmpl", single_ctx)?;
     ensure(
         !cil_single.contains("podDisruptionBudget:"),
         "single-node cilium-values must omit operator.podDisruptionBudget",
     )?;
+    assert_hardening_cilium_toggle_off(cp_ctx)
+}
+
+fn assert_hardening_cilium_toggle_off(cp_ctx: &Value) -> Result<(), String> {
     for disabled_val in [json!(false), json!("false")] {
         let mut no_envoy_ctx = cp_ctx.clone();
         if let Some(obj) = no_envoy_ctx.as_object_mut() {
@@ -3076,6 +3053,133 @@ fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), Str
         )?;
     }
     Ok(())
+}
+
+fn assert_hardening_cilium_gateway_and_bpf(cp_ctx: &Value) -> Result<(), String> {
+    for gw_case in ["auto_present", "explicit_true"] {
+        let mut gw_ctx = cp_ctx.clone();
+        if let Some(obj) = gw_ctx.as_object_mut() {
+            if gw_case == "auto_present" {
+                obj.insert(
+                    "cilium_gateway_api_crds_detected".to_string(),
+                    json!({ "stdout": "present" }),
+                );
+            } else {
+                obj.insert("cilium_gateway_api_enabled".to_string(), json!(true));
+            }
+        }
+        let gw_yaml = render_config_template("templates/cilium-values.yaml.gtmpl", &gw_ctx)?;
+        let gw_root = parse_multi_doc_yaml("cilium-gateway-api", &gw_yaml)?
+            .into_iter()
+            .next()
+            .ok_or("missing cilium gateway-api root")?;
+        ensure(
+            gw_root
+                .pointer("/gatewayAPI/enabled")
+                .and_then(Value::as_bool)
+                == Some(true)
+                && gw_root
+                    .pointer("/gatewayAPI/enableAlpn")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && gw_root
+                    .pointer("/gatewayAPI/xffNumTrustedHops")
+                    .and_then(Value::as_u64)
+                    == Some(0)
+                && gw_root
+                    .pointer("/gatewayAPI/secretsNamespace/name")
+                    .and_then(Value::as_str)
+                    == Some("cilium-secrets")
+                && gw_root.pointer("/extraConfig").is_none(),
+            &format!("gatewayAPI ({gw_case}) values invalid or duplicate extraConfig:\n{gw_yaml}"),
+        )?;
+    }
+    for gw_off in [json!(false), json!("false")] {
+        let mut gw_off_ctx = cp_ctx.clone();
+        if let Some(obj) = gw_off_ctx.as_object_mut() {
+            obj.insert("cilium_gateway_api_enabled".to_string(), gw_off);
+        }
+        let gw_off_yaml =
+            render_config_template("templates/cilium-values.yaml.gtmpl", &gw_off_ctx)?;
+        let gw_off_root = parse_multi_doc_yaml("cilium-gateway-api-off", &gw_off_yaml)?
+            .into_iter()
+            .next()
+            .ok_or("missing cilium gateway-api-off root")?;
+        ensure(
+            gw_off_root.pointer("/gatewayAPI").is_none()
+                && gw_off_root.pointer("/extraConfig").is_none()
+                && gw_off_root
+                    .pointer("/bpf/lbAlgorithmAnnotation")
+                    .and_then(Value::as_bool)
+                    == Some(true),
+            &format!(
+                "cilium_gateway_api_enabled=false must omit gatewayAPI and extraConfig:\n{gw_off_yaml}"
+            ),
+        )?;
+    }
+    let mut lb_off_ctx = cp_ctx.clone();
+    if let Some(obj) = lb_off_ctx.as_object_mut() {
+        obj.insert(
+            "cilium_bpf_lb_algorithm_annotation".to_string(),
+            json!(false),
+        );
+        obj.insert("cilium_bpf_masquerade".to_string(), json!(false));
+    }
+    let lb_off_yaml = render_config_template("templates/cilium-values.yaml.gtmpl", &lb_off_ctx)?;
+    let lb_off_root = parse_multi_doc_yaml("cilium-lb-algo-off", &lb_off_yaml)?
+        .into_iter()
+        .next()
+        .ok_or("missing cilium lb-algo-off root")?;
+    ensure(
+        lb_off_root.pointer("/bpf/lbAlgorithmAnnotation").is_none(),
+        &format!(
+            "cilium_bpf_lb_algorithm_annotation=false must omit bpf.lbAlgorithmAnnotation:\n{lb_off_yaml}"
+        ),
+    )
+}
+
+fn assert_hardening_cilium_play10_and_crds(cp_ctx: &Value) -> Result<(), String> {
+    let cilium_tasks =
+        std::fs::read_to_string(configs_dir().join("roles/cni-cilium/tasks/main.yaml"))
+            .map_err(|e| format!("read cni-cilium tasks failed: {e}"))?;
+    ensure(
+        !cilium_tasks.contains("tlsroutes.gateway.networking.k8s.io")
+            && cilium_tasks.contains("gatewayclasses.gateway.networking.k8s.io")
+            && cilium_tasks.contains("backendtlspolicies.gateway.networking.k8s.io"),
+        "cni-cilium CRD probe must check standard core Gateway API CRDs without requiring tlsroutes",
+    )?;
+    let deploy_pb = compile_playbook(&configs_dir().join("deploy.yaml"))?;
+    let p10_cilium_shell = deploy_pb
+        .0
+        .iter()
+        .filter_map(|p| p.tasks.as_ref())
+        .flatten()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Verify Cilium Envoy concurrency baseline"))
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing Play 10 Cilium Envoy baseline verification task")?;
+    let p10_default = render_template_string(p10_cilium_shell, &json_to_gtmpl(cp_ctx))?;
+    ensure(
+        p10_default.contains(r#"check_cm_key "enable-gateway-api-alpn" "true""#)
+            && p10_default.contains(r#"check_cm_key "bpf-lb-algorithm-annotation" "true""#)
+            && p10_default.contains(r#".spec.addresses[?(@.type=="InternalIP")].ip"#)
+            && !p10_default.contains(".spec.addresses[0].ip"),
+        &format!("Play 10 default Cilium baseline verification invalid:\n{p10_default}"),
+    )?;
+    let mut p10_gw_off_ctx = cp_ctx.clone();
+    if let Some(obj) = p10_gw_off_ctx.as_object_mut() {
+        obj.insert("cilium_gateway_api_enabled".to_string(), json!(false));
+    }
+    let p10_gw_off = render_template_string(p10_cilium_shell, &json_to_gtmpl(&p10_gw_off_ctx))?;
+    ensure(
+        !p10_gw_off.contains("enable-gateway-api-alpn"),
+        &format!(
+            "Play 10 must not check enable-gateway-api-alpn when cilium_gateway_api_enabled=false:\n{p10_gw_off}"
+        ),
+    )
 }
 
 fn assert_hardening_kubevip(cp_ctx: &Value) -> Result<(), String> {

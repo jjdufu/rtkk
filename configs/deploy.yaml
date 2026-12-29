@@ -2010,8 +2010,11 @@
         check_cm_key "proxy-cluster-max-pending-requests" "{{ int (default "8192" .cilium_envoy_cluster_max_pending_requests) }}"
         check_cm_key "proxy-cluster-max-requests" "{{ int (default "16384" .cilium_envoy_cluster_max_requests) }}"
         check_cm_key "proxy-idle-timeout-seconds" "{{ int (default "20" .cilium_envoy_idle_timeout_seconds) }}"
-        {{- if and (ne .cilium_gateway_api_alpn_enabled false) (ne .cilium_gateway_api_alpn_enabled "false") }}
+        {{- if and (ne .cilium_gateway_api_enabled false) (ne .cilium_gateway_api_enabled "false") (ne .cilium_gateway_api_alpn_enabled false) (ne .cilium_gateway_api_alpn_enabled "false") }}
         check_cm_key "enable-gateway-api-alpn" "true"
+        {{- end }}
+        {{- if and (ne .cilium_bpf_lb_algorithm_annotation false) (ne .cilium_bpf_lb_algorithm_annotation "false") }}
+        check_cm_key "bpf-lb-algorithm-annotation" "true"
         {{- end }}
         envoy_mem_lim="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get ds cilium-envoy -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)"
         if [ "$envoy_mem_lim" != "{{ default "2Gi" .cilium_envoy_memory_limit }}" ]; then
@@ -2020,7 +2023,7 @@
         fi
         {{- end }}
         echo "=== RTKK Cluster Ingress Contract Summary (sync with workload CNP fromNodes & gateway trusted_proxies) ==="
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumnodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.addresses[0].ip}{"/32\t"}{.spec.ipam.podCIDRs}{"\n"}{end}'
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumnodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.addresses[?(@.type=="InternalIP")].ip}{"/32\t"}{.spec.ipam.podCIDRs}{"\n"}{end}'
       when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
       changed_when: "false"
       tags: ["verify"]
