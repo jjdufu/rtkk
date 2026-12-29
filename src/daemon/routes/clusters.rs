@@ -650,7 +650,13 @@ fn normalize_inventory_doc(raw: &Value) -> Result<NormalizedClusterDoc, ApiError
     }
 
     let (manifests, monitoring) = parse_imported_extras(root)?;
-    let extracted_secrets = extract_and_strip_secrets(&mut vars, &mut hosts);
+    let mut extracted_secrets = extract_and_strip_secrets(&mut vars, &mut hosts);
+    for (key, val) in &mut extracted_secrets {
+        if key == "registry_ca_crt" {
+            *val = crate::cert::validate_ca_cert_bundle_pem(val)
+                .map_err(ApiError::invalid_argument)?;
+        }
+    }
     Ok(NormalizedClusterDoc {
         vars,
         hosts,

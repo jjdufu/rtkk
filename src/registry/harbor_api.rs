@@ -1,7 +1,7 @@
 //! `Harbor` v2 project, repository, and artifact management client plus `OCI` manifest existence probes.
 
 use super::RegistryConfig;
-use super::build_http_client;
+use super::build_registry_http_client;
 use super::client::{
     fetch_bearer_token, normalize_registry_host_prefix, parse_www_authenticate_bearer,
     probe_registry_base_url,
@@ -281,7 +281,7 @@ pub async fn list_harbor_projects_reconciled(
     allow_fallback: bool,
 ) -> Result<HarborProjectsOverview, String> {
     let domain = registry_domain(registry)?;
-    let client = build_http_client(registry.insecure, 4, registry.ca_cert_file.as_deref())?;
+    let client = build_registry_http_client(registry, 4)?;
     let base_url = probe_registry_base_url(&client, &domain, registry).await?;
     let default_proj_owned = default_fallback_project
         .map(str::trim)
@@ -353,7 +353,7 @@ pub async fn list_harbor_repositories(
 ) -> Result<Vec<HarborRepositoryInfo>, String> {
     let valid_proj = validate_harbor_project_name(project)?;
     let domain = registry_domain(registry)?;
-    let client = build_http_client(registry.insecure, 4, registry.ca_cert_file.as_deref())?;
+    let client = build_registry_http_client(registry, 4)?;
     let base_url = probe_registry_base_url(&client, &domain, registry).await?;
     let url =
         format!("{base_url}/api/v2.0/projects/{valid_proj}/repositories?page=1&page_size=100");
@@ -437,7 +437,7 @@ pub async fn list_harbor_artifacts(
     }
     let encoded_repo = encode_harbor_repo_segment(trimmed_repo);
     let domain = registry_domain(registry)?;
-    let client = build_http_client(registry.insecure, 4, registry.ca_cert_file.as_deref())?;
+    let client = build_registry_http_client(registry, 4)?;
     let base_url = probe_registry_base_url(&client, &domain, registry).await?;
     let url = format!(
         "{base_url}/api/v2.0/projects/{valid_proj}/repositories/{encoded_repo}/artifacts?with_tag=true&page=1&page_size=100"
@@ -550,7 +550,7 @@ pub async fn delete_harbor_artifact(
     let encoded_repo = encode_harbor_repo_segment(trimmed_repo);
     let encoded_ref = encode_single_path_segment(trimmed_ref);
     let domain = registry_domain(registry)?;
-    let client = build_http_client(registry.insecure, 4, registry.ca_cert_file.as_deref())?;
+    let client = build_registry_http_client(registry, 4)?;
     let base_url = probe_registry_base_url(&client, &domain, registry).await?;
     let url = format!(
         "{base_url}/api/v2.0/projects/{valid_proj}/repositories/{encoded_repo}/artifacts/{encoded_ref}"
@@ -587,7 +587,7 @@ pub async fn check_manifest_exists(
     reference: &str,
 ) -> Result<bool, String> {
     let domain = registry_domain(registry)?;
-    let client = build_http_client(registry.insecure, 10, registry.ca_cert_file.as_deref())?;
+    let client = build_registry_http_client(registry, 10)?;
     let base_url = probe_registry_base_url(&client, &domain, registry).await?;
     check_manifest_exists_with_client(&client, &base_url, registry, target_repository, reference)
         .await

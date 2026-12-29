@@ -1437,7 +1437,7 @@ fn verify_override_path_enabled_renders(
                 && rendered.contains(&expected_section)
                 && rendered.contains("override_path = true")
                 && rendered.contains("ca = \"/etc/containerd/certs.d/10.0.0.10/ca.crt\"")
-                && rendered.contains("skip_verify = false")
+                && !rendered.contains("skip_verify")
                 && rendered.contains("authorization = \"Basic "),
             &format!("unexpected no-fallback override_path hosts.toml for {host}:\n{rendered}"),
         )?;
@@ -2199,8 +2199,23 @@ fn phase2_addons_rbac_metrics_server_and_kubectl_kubeconfig_hygiene() -> Result<
                 == Some(true)
             && ms_yaml.contains("mountPath: /tmp")
             && ms_yaml.contains("emptyDir: {}")
-            && ms_yaml.contains("--kubelet-insecure-tls"),
-        &format!("metrics-server manifest missing required HA/tmp/APIService fields:\n{ms_yaml}"),
+            && !ms_yaml.contains("--kubelet-insecure-tls"),
+        &format!(
+            "metrics-server manifest missing required HA/tmp/APIService fields or unexpectedly sets insecure kubelet TLS:\n{ms_yaml}"
+        ),
+    )?;
+    let mut ms_insecure_ctx = ms_ctx;
+    if let Some(obj) = ms_insecure_ctx.as_object_mut() {
+        obj.insert(
+            "metrics_server_kubelet_insecure_tls".to_string(),
+            json!(true),
+        );
+    }
+    let ms_insecure_yaml =
+        render_config_template("templates/metrics-server.yaml.gtmpl", &ms_insecure_ctx)?;
+    ensure(
+        ms_insecure_yaml.contains("--kubelet-insecure-tls"),
+        "metrics_server_kubelet_insecure_tls=true must opt back into --kubelet-insecure-tls",
     )
 }
 
@@ -2894,10 +2909,11 @@ fn assert_hardening_metrics_cilium_kubevip(cp_ctx: &Value) -> Result<(), String>
         "single-node metrics-server must omit PodDisruptionBudget",
     )?;
 
-    assert_hardening_cilium_and_kubevip(cp_ctx, &single_ctx)
+    assert_hardening_cilium(cp_ctx, &single_ctx)?;
+    assert_hardening_kubevip(cp_ctx)
 }
 
-fn assert_hardening_cilium_and_kubevip(cp_ctx: &Value, single_ctx: &Value) -> Result<(), String> {
+fn assert_hardening_cilium(cp_ctx: &Value, single_ctx: &Value) -> Result<(), String> {
     let cil_ha = render_config_template("templates/cilium-values.yaml.gtmpl", cp_ctx)?;
     let cil_root = parse_multi_doc_yaml("cilium-ha-hardening", &cil_ha)?
         .into_iter()
@@ -2945,17 +2961,52 @@ fn assert_hardening_cilium_and_kubevip(cp_ctx: &Value, single_ctx: &Value) -> Re
     for disabled_val in [json!(false), json!("false")] {
         let mut no_envoy_ctx = cp_ctx.clone();
         if let Some(obj) = no_envoy_ctx.as_object_mut() {
-            obj.insert("cilium_envoy_enabled".to_string(), disabled_val);
+            obj.insert("cilium_envoy_enabled".to_string(), disabled_val.clone());
         }
         let no_envoy_cil =
             render_config_template("templates/cilium-values.yaml.gtmpl", &no_envoy_ctx)?;
+        let no_envoy_doc = parse_multi_doc_yaml("cilium-no-envoy", &no_envoy_cil)?
+            .into_iter()
+            .next()
+            .ok_or("missing cilium no-envoy root")?;
         let no_envoy_imgs = render_config_template("images.yaml", &no_envoy_ctx)?;
         ensure(
-            no_envoy_cil.contains("enabled: false") && !no_envoy_imgs.contains("cilium-envoy"),
-            "cilium_envoy_enabled=false must disable envoy and omit cilium-envoy image",
+            no_envoy_doc.pointer("/l7Proxy").and_then(Value::as_bool) == Some(false)
+                && no_envoy_doc
+                    .pointer("/envoy/enabled")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                && !no_envoy_imgs.contains("cilium-envoy"),
+            &format!(
+                "cilium_envoy_enabled=false must disable l7Proxy + envoy and omit cilium-envoy image:\n{no_envoy_cil}"
+            ),
+        )?;
+
+        let mut no_hubble_ctx = cp_ctx.clone();
+        if let Some(obj) = no_hubble_ctx.as_object_mut() {
+            obj.insert("cilium_hubble_enabled".to_string(), disabled_val);
+        }
+        let no_hubble_cil =
+            render_config_template("templates/cilium-values.yaml.gtmpl", &no_hubble_ctx)?;
+        let no_hubble_doc = parse_multi_doc_yaml("cilium-no-hubble", &no_hubble_cil)?
+            .into_iter()
+            .next()
+            .ok_or("missing cilium no-hubble root")?;
+        ensure(
+            no_hubble_doc
+                .pointer("/hubble/enabled")
+                .and_then(Value::as_bool)
+                == Some(false)
+                && no_hubble_doc.pointer("/hubble/tls").is_none(),
+            &format!(
+                "cilium_hubble_enabled=false must disable hubble and omit hubble.tls:\n{no_hubble_cil}"
+            ),
         )?;
     }
+    Ok(())
+}
 
+fn assert_hardening_kubevip(cp_ctx: &Value) -> Result<(), String> {
     let kv = render_config_template("templates/kube-vip.yaml.gtmpl", cp_ctx)?;
     let kv_doc = parse_multi_doc_yaml("kube-vip-hardening", &kv)?
         .into_iter()
@@ -2968,8 +3019,56 @@ fn assert_hardening_cilium_and_kubevip(cp_ctx: &Value, single_ctx: &Value) -> Re
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let drops: Vec<&str> = kv_doc
+        .pointer("/spec/containers/0/securityContext/capabilities/drop")
+        .and_then(Value::as_array)
+        .ok_or("missing kube-vip dropped caps")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let kv_env = kv_doc
+        .pointer("/spec/containers/0/env")
+        .and_then(Value::as_array)
+        .ok_or("missing kube-vip env")?;
+    let has_vip_nodename = kv_env.iter().any(|e| {
+        e.get("name").and_then(Value::as_str) == Some("vip_nodename")
+            && e.pointer("/valueFrom/fieldRef/fieldPath")
+                .and_then(Value::as_str)
+                == Some("spec.nodeName")
+    });
+    let has_hc_port = kv_env.iter().any(|e| {
+        e.get("name").and_then(Value::as_str) == Some("health_check_port")
+            && e.get("value").and_then(Value::as_str) == Some("2113")
+    });
+    let has_vip_cidr = kv_env
+        .iter()
+        .any(|e| e.get("name").and_then(Value::as_str) == Some("vip_cidr"));
     ensure(
         caps == vec!["NET_ADMIN", "NET_RAW"]
+            && drops == vec!["ALL"]
+            && kv_doc
+                .pointer("/spec/priorityClassName")
+                .and_then(Value::as_str)
+                == Some("system-node-critical")
+            && kv_doc
+                .pointer("/spec/securityContext/seccompProfile/type")
+                .and_then(Value::as_str)
+                == Some("RuntimeDefault")
+            && kv_doc
+                .pointer("/spec/containers/0/livenessProbe/httpGet/path")
+                .and_then(Value::as_str)
+                == Some("/healthz")
+            && kv_doc
+                .pointer("/spec/containers/0/livenessProbe/httpGet/port")
+                .and_then(Value::as_u64)
+                == Some(2113)
+            && has_vip_nodename
+            && has_hc_port
+            && !has_vip_cidr
+            && kv_doc
+                .pointer("/spec/volumes/0/hostPath/path")
+                .and_then(Value::as_str)
+                == Some("/etc/kubernetes/super-admin.conf")
             && kv_doc
                 .pointer("/spec/containers/0/resources/limits/memory")
                 .and_then(Value::as_str)
@@ -2977,15 +3076,46 @@ fn assert_hardening_cilium_and_kubevip(cp_ctx: &Value, single_ctx: &Value) -> Re
             && kv_doc
                 .pointer("/spec/containers/0/resources/limits/cpu")
                 .is_none(),
-        &format!("unexpected kube-vip caps/resources:\n{kv}"),
+        &format!("unexpected kube-vip baseline fields:\n{kv}"),
+    )?;
+    let mut kv_lp_ctx = cp_ctx.clone();
+    if let Some(obj) = kv_lp_ctx.as_object_mut() {
+        obj.insert(
+            "kube_vip_conf_ready".to_string(),
+            json!({ "stdout": "true" }),
+        );
+    }
+    let kv_lp = render_config_template("templates/kube-vip.yaml.gtmpl", &kv_lp_ctx)?;
+    let kv_lp_doc = parse_multi_doc_yaml("kube-vip-least-priv", &kv_lp)?
+        .into_iter()
+        .next()
+        .ok_or("missing kube-vip least-priv doc")?;
+    ensure(
+        kv_lp_doc
+            .pointer("/spec/volumes/0/hostPath/path")
+            .and_then(Value::as_str)
+            == Some("/etc/kubernetes/kube-vip.conf"),
+        &format!(
+            "kube_vip_conf_ready=true must switch hostPath to /etc/kubernetes/kube-vip.conf:\n{kv_lp}"
+        ),
     )
 }
 
-fn assert_hardening_openebs_and_kubeadm(cp_ctx: &Value) -> Result<(), String> {
+fn assert_hardening_openebs(cp_ctx: &Value) -> Result<(), String> {
     let lv_default = render_config_template("templates/local-volume.yaml.gtmpl", cp_ctx)?;
+    let lv_default_docs = parse_multi_doc_yaml("local-volume-default", &lv_default)?;
+    let lv_deploy = lv_default_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("Deployment"))
+        .ok_or("missing openebs Deployment")?;
     ensure(
-        lv_default.contains("memory: 256Mi") && !lv_default.contains("name: local-hdd"),
-        "default local-volume must set 256Mi limit and omit local-hdd",
+        lv_default.contains("memory: 256Mi")
+            && !lv_default.contains("name: local-hdd")
+            && lv_deploy
+                .pointer("/spec/template/spec/priorityClassName")
+                .and_then(Value::as_str)
+                == Some("system-cluster-critical"),
+        "default local-volume must set 256Mi limit, system-cluster-critical, and omit local-hdd",
     )?;
     let mut hdd_ctx = cp_ctx.clone();
     if let Some(obj) = hdd_ctx.as_object_mut() {
@@ -3004,14 +3134,78 @@ fn assert_hardening_openebs_and_kubeadm(cp_ctx: &Value) -> Result<(), String> {
             && lv_hdd.contains("XFSQuota")
             && lv_hdd.contains("storage-tier/hdd"),
         &format!("openebs_hdd_enabled=true must render HDD XFSQuota SCs:\n{lv_hdd}"),
-    )?;
+    )
+}
 
+fn assert_hardening_kubeadm(cp_ctx: &Value) -> Result<(), String> {
+    let expected_svc = cp_ctx
+        .get("service_subnet")
+        .and_then(Value::as_str)
+        .unwrap_or("10.233.64.0/18");
     let ka_default = render_config_template("templates/kubeadm-config.yaml.gtmpl", cp_ctx)?;
+    let ka_default_docs = parse_multi_doc_yaml("kubeadm-default", &ka_default)?;
+    let ka_init = ka_default_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("InitConfiguration"))
+        .ok_or("missing InitConfiguration")?;
+    let ka_cluster = ka_default_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("ClusterConfiguration"))
+        .ok_or("missing ClusterConfiguration")?;
+    let ka_kubelet = ka_default_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("KubeletConfiguration"))
+        .ok_or("missing KubeletConfiguration")?;
+    let ka_default_svc = ka_cluster
+        .pointer("/networking/serviceSubnet")
+        .and_then(Value::as_str);
+    let cm_args = ka_cluster
+        .pointer("/controllerManager/extraArgs")
+        .and_then(Value::as_array)
+        .ok_or("missing controllerManager.extraArgs")?;
+    let has_alloc_false = cm_args.iter().any(|a| {
+        a.get("name").and_then(Value::as_str) == Some("allocate-node-cidrs")
+            && a.get("value").and_then(Value::as_str) == Some("false")
+    });
+    let has_signing_dur = cm_args.iter().any(|a| {
+        a.get("name").and_then(Value::as_str) == Some("cluster-signing-duration")
+            && a.get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.ends_with('h'))
+    });
     ensure(
-        !ka_default.contains("KUBE_WATCHCACHE_CONSISTENCY_CHECKER")
+        ka_default_svc == Some(expected_svc)
+            && ka_init
+                .pointer("/patches/directory")
+                .and_then(Value::as_str)
+                == Some("/etc/kubernetes/patches")
+            && has_alloc_false
+            && has_signing_dur
+            && ka_kubelet
+                .get("rotateCertificates")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && ka_kubelet
+                .get("serverTLSBootstrap")
+                .and_then(Value::as_bool)
+                == Some(true)
+            && !ka_default.contains("KUBE_WATCHCACHE_CONSISTENCY_CHECKER")
             && !ka_default.contains("audit-log-path")
             && !ka_default.contains("encryption-provider-config"),
-        &format!("unexpected default kubeadm-config flags:\n{ka_default}"),
+        &format!(
+            "unexpected default kubeadm-config (serviceSubnet={ka_default_svc:?}):\n{ka_default}"
+        ),
+    )?;
+    let mut enc_flag_ctx = cp_ctx.clone();
+    if let Some(obj) = enc_flag_ctx.as_object_mut() {
+        obj.insert("apiserver_encryption_enabled".to_string(), json!(true));
+    }
+    let ka_enc_flag = render_config_template("templates/kubeadm-config.yaml.gtmpl", &enc_flag_ctx)?;
+    let _ = parse_multi_doc_yaml("kubeadm-enc-flag", &ka_enc_flag)?;
+    ensure(
+        ka_enc_flag.contains("encryption-provider-config")
+            && ka_enc_flag.contains("/etc/kubernetes/enc/encryption.yaml"),
+        &format!("apiserver_encryption_enabled=true must default encryption path:\n{ka_enc_flag}"),
     )?;
     let mut sec_ctx = cp_ctx.clone();
     if let Some(obj) = sec_ctx.as_object_mut() {
@@ -3022,14 +3216,22 @@ fn assert_hardening_openebs_and_kubeadm(cp_ctx: &Value) -> Result<(), String> {
         );
     }
     let ka_sec = render_config_template("templates/kubeadm-config.yaml.gtmpl", &sec_ctx)?;
-    parse_multi_doc_yaml("kubeadm-audit-enc", &ka_sec)?;
+    let ka_sec_docs = parse_multi_doc_yaml("kubeadm-audit-enc", &ka_sec)?;
+    let ka_sec_svc = ka_sec_docs
+        .iter()
+        .find(|d| d.get("kind").and_then(Value::as_str) == Some("ClusterConfiguration"))
+        .and_then(|d| {
+            d.pointer("/networking/serviceSubnet")
+                .and_then(Value::as_str)
+        });
     ensure(
-        ka_sec.contains("audit-log-path")
+        ka_sec_svc == Some(expected_svc)
+            && ka_sec.contains("audit-log-path")
             && ka_sec.contains("audit-policy-file")
             && ka_sec.contains("encryption-provider-config")
             && ka_sec.contains("apiserver-audit-logs")
             && ka_sec.contains("apiserver-encryption-config"),
-        &format!("optional audit/encryption fields missing:\n{ka_sec}"),
+        &format!("optional audit/encryption fields or serviceSubnet mismatch:\n{ka_sec}"),
     )
 }
 
@@ -3089,7 +3291,82 @@ fn assert_hardening_manifests_l2_and_play10(cp_ctx: &Value) -> Result<(), String
         "harden.yaml Stage 3a must run custom-manifests for cluster_manifests",
     )?;
 
+    assert_hardening_coredns_patch_json(cp_ctx, &deploy_pb, &harden_pb)?;
     assert_hardening_l2_yaml_and_play10(cp_ctx, &deploy_pb, p6_tasks)
+}
+
+fn assert_hardening_coredns_patch_json(
+    cp_ctx: &Value,
+    deploy_pb: &rtkk::playbook::Playbook,
+    harden_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    let deploy_shell = deploy_pb
+        .0
+        .iter()
+        .filter_map(|p| p.tasks.as_ref())
+        .flatten()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Converge CoreDNS multi-node"))
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing deploy CoreDNS multi-node patch task")?;
+    let harden_shell = harden_pb
+        .0
+        .iter()
+        .filter_map(|p| p.tasks.as_ref())
+        .flatten()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Converge CoreDNS cross-node"))
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing harden CoreDNS cross-node patch task")?;
+    for exclude_cp in [false, true] {
+        let mut ctx = cp_ctx.clone();
+        if let Some(obj) = ctx.as_object_mut() {
+            obj.insert(
+                "coredns_exclude_control_plane".to_string(),
+                json!(exclude_cp),
+            );
+        }
+        for (label, raw) in [("deploy", deploy_shell), ("harden", harden_shell)] {
+            let rendered = render_template_string(raw, &json_to_gtmpl(&ctx))?;
+            let (_, after_p) = rendered
+                .split_once("-p '")
+                .ok_or_else(|| format!("{label} CoreDNS patch missing -p quote:\n{rendered}"))?;
+            let (json_str, _) = after_p.rsplit_once('\'').ok_or_else(|| {
+                format!("{label} CoreDNS patch missing closing quote:\n{rendered}")
+            })?;
+            let parsed: Value = serde_json::from_str(json_str).map_err(|e| {
+                format!(
+                    "{label} CoreDNS patch invalid JSON (exclude_cp={exclude_cp}): {e}\n{json_str}"
+                )
+            })?;
+            ensure(
+                parsed
+                    .pointer("/spec/template/spec/topologySpreadConstraints/0/whenUnsatisfiable")
+                    .and_then(Value::as_str)
+                    == Some("DoNotSchedule"),
+                &format!("{label} CoreDNS patch missing DoNotSchedule:\n{json_str}"),
+            )?;
+            let anti_aff_is_null = parsed
+                .pointer("/spec/template/spec/affinity/podAntiAffinity")
+                .is_some_and(Value::is_null);
+            let has_node_aff = parsed
+                .pointer("/spec/template/spec/affinity/nodeAffinity")
+                .is_some();
+            ensure(
+                anti_aff_is_null && has_node_aff == exclude_cp,
+                &format!(
+                    "{label} CoreDNS affinity mismatch (exclude_cp={exclude_cp}):\n{json_str}"
+                ),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn assert_hardening_l2_yaml_and_play10(
@@ -3109,15 +3386,25 @@ fn assert_hardening_l2_yaml_and_play10(
         );
         obj.insert("coredns_exclude_control_plane".to_string(), json!(true));
     }
-    let l2_task = p6_tasks
+    let p6_cilium_block = p6_tasks
         .first()
         .and_then(|t| t.block.as_ref())
-        .and_then(|b| {
-            b.iter().find(|t| {
-                t.name
-                    .as_deref()
-                    .is_some_and(|n| n.contains("Cilium L2 LoadBalancer IP pool"))
-            })
+        .ok_or("missing cni-cilium role block in Play 6")?;
+    ensure(
+        p6_cilium_block.iter().any(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Cilium DaemonSet rollout readiness"))
+                && t.retries.unwrap_or(0) >= 12
+        }),
+        "cni-cilium must wait for daemonset/cilium rollout readiness with retries",
+    )?;
+    let l2_task = p6_cilium_block
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("Cilium L2 LoadBalancer IP pool"))
         })
         .ok_or("missing L2 pool render task in cni-cilium")?;
     let l2_content_raw = l2_task
@@ -3150,9 +3437,368 @@ fn assert_hardening_l2_yaml_and_play10(
     let p10_idx = deploy_pb
         .0
         .iter()
-        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 10")))
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 10 -")))
         .ok_or("missing Play 10 in deploy.yaml")?;
-    assert_rendered_shells_valid("deploy-p10", deploy_pb, Some(&[p10_idx]), &l2_ctx)
+    let p10_tasks = deploy_pb
+        .0
+        .get(p10_idx)
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("missing Play 10 tasks")?;
+    let cidr_task = p10_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("unified Pod CIDR"))
+        })
+        .ok_or("missing Play 10 unified Pod CIDR task")?;
+    ensure(
+        cidr_task.retries.unwrap_or(0) >= 12
+            && cidr_task
+                .shell
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("cn_count") && s.contains("node_count")),
+        "Play 10 unified Pod CIDR check must retry and verify cn_count >= node_count",
+    )?;
+    assert_rendered_shells_valid("deploy-p10-l2", deploy_pb, Some(&[p10_idx]), &l2_ctx)?;
+    let mut cm_p10_ctx = cp_ctx.clone();
+    if let Some(obj) = cm_p10_ctx.as_object_mut() {
+        obj.insert("cilium_l2_announcements".to_string(), json!(true));
+        obj.insert(
+            "cluster_manifests".to_string(),
+            json!([{ "name": "10-cilium-l2-lb-pool.yaml", "is_template": false, "apply_order": 10, "uri": "manifest://10-cilium-l2-lb-pool.yaml" }]),
+        );
+    }
+    assert_rendered_shells_valid("deploy-p10-cm", deploy_pb, Some(&[p10_idx]), &cm_p10_ctx)?;
+    assert_hardening_round2_playbooks(cp_ctx, deploy_pb)
+}
+
+fn assert_hardening_round2_playbooks(
+    cp_ctx: &Value,
+    deploy_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    let mut full_ctx = cp_ctx.clone();
+    if let Some(obj) = full_ctx.as_object_mut() {
+        obj.insert("apiserver_audit_log_enabled".to_string(), json!(true));
+        obj.insert("apiserver_encryption_enabled".to_string(), json!(true));
+        obj.insert(
+            "kube_vip_conf_ready".to_string(),
+            json!({ "stdout": "true" }),
+        );
+    }
+    let etcd_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 3")))
+        .ok_or("missing Play 3")?;
+    let cp_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 4 -")))
+        .ok_or("missing Play 4")?;
+    let kv_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 4b")))
+        .ok_or("missing Play 4b")?;
+    let csr_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 5b")))
+        .ok_or("missing Play 5b")?;
+    assert_rendered_shells_valid(
+        "deploy-round2",
+        deploy_pb,
+        Some(&[etcd_play, cp_play, kv_play, csr_play]),
+        &full_ctx,
+    )?;
+
+    // Verify rendered kubeadm strategic patches & default audit policy are valid YAML
+    let p4_tasks = deploy_pb
+        .0
+        .get(cp_play)
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("missing Play 4 tasks")?;
+    for expected_dest in [
+        "/etc/kubernetes/patches/kube-apiserver0+strategic.yaml",
+        "/etc/kubernetes/patches/kube-controller-manager0+strategic.yaml",
+        "/etc/kubernetes/patches/kube-scheduler0+strategic.yaml",
+    ] {
+        let content = p4_tasks
+            .iter()
+            .filter_map(|t| t.copy.as_ref())
+            .find(|c| c.get("dest").and_then(Value::as_str) == Some(expected_dest))
+            .and_then(|c| c.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing patch task for {expected_dest}"))?;
+        let rendered = render_template_string(content, &json_to_gtmpl(&full_ctx))?;
+        let doc = parse_multi_doc_yaml(expected_dest, &rendered)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("empty patch YAML {expected_dest}"))?;
+        ensure(
+            doc.pointer("/spec/containers/0/resources/requests/memory")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.ends_with("Mi")),
+            &format!("{expected_dest} missing requests.memory:\n{rendered}"),
+        )?;
+    }
+    let audit_content = p4_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("audit policy"))
+        })
+        .and_then(|t| t.copy.as_ref())
+        .and_then(|c| c.get("content"))
+        .and_then(Value::as_str)
+        .ok_or("missing audit policy task")?;
+    let audit_rendered = render_template_string(audit_content, &json_to_gtmpl(&full_ctx))?;
+    let audit_doc = parse_multi_doc_yaml("audit-policy", &audit_rendered)?
+        .into_iter()
+        .next()
+        .ok_or("empty audit policy")?;
+    ensure(
+        audit_doc.get("apiVersion").and_then(Value::as_str) == Some("audit.k8s.io/v1")
+            && audit_doc.get("kind").and_then(Value::as_str) == Some("Policy")
+            && audit_rendered.contains("pods/exec")
+            && audit_rendered.contains("rbac.authorization.k8s.io"),
+        &format!("invalid audit policy YAML:\n{audit_rendered}"),
+    )?;
+    assert_hardening_round3_ca_etcdutl_and_verify(&full_ctx, deploy_pb)?;
+    assert_hardening_round2_auxiliary_playbooks(full_ctx)
+}
+
+fn assert_hardening_round3_ca_etcdutl_and_verify(
+    base_ctx: &Value,
+    deploy_pb: &rtkk::playbook::Playbook,
+) -> Result<(), String> {
+    let mut ca_ctx = base_ctx.clone();
+    if let Some(obj) = ca_ctx.as_object_mut()
+        && let Some(reg) = obj.get_mut("registry").and_then(Value::as_object_mut)
+    {
+        reg.insert(
+            "ca_cert_pem".to_string(),
+            json!("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n"),
+        );
+        reg.insert("insecure".to_string(), json!(true));
+        reg.insert("scheme".to_string(), json!("https"));
+    }
+
+    let runtime_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 2")))
+        .ok_or("missing Play 2")?;
+    let p2_tasks = deploy_pb
+        .0
+        .get(runtime_play)
+        .and_then(|p| p.tasks.as_ref())
+        .ok_or("missing Play 2 tasks")?;
+    let ca_pem_task = p2_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("managed CA certificate"))
+        })
+        .ok_or("missing managed CA certificate task in Play 2")?;
+    ensure(
+        eval_condition(
+            ca_pem_task.when.as_ref().ok_or("missing CA PEM when")?,
+            &ca_ctx,
+        )?,
+        "managed CA PEM task must activate when registry.ca_cert_pem is set",
+    )?;
+    let warn_task = p2_tasks
+        .iter()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("falls back to skip_verify"))
+        })
+        .ok_or("missing skip_verify warning task in Play 2")?;
+    ensure(
+        !eval_condition(warn_task.when.as_ref().ok_or("missing warn when")?, &ca_ctx)?,
+        "skip_verify warning must not fire when registry.ca_cert_pem is configured",
+    )?;
+
+    let priv_tpl = p2_tasks
+        .iter()
+        .find(|t| {
+            t.name.as_deref() == Some("Write access-restricted hosts.toml for private registry")
+        })
+        .and_then(|t| t.copy.as_ref())
+        .and_then(|c| c.get("content"))
+        .and_then(Value::as_str)
+        .ok_or("missing private hosts.toml content")?;
+    let priv_with_ca = render_template_string(priv_tpl, &json_to_gtmpl(&ca_ctx))?;
+    ensure(
+        priv_with_ca.contains("ca = \"/etc/containerd/certs.d/")
+            && !priv_with_ca.contains("skip_verify"),
+        &format!("private hosts.toml with CA must omit skip_verify:\n{priv_with_ca}"),
+    )?;
+
+    let mut no_ca_ctx = base_ctx.clone();
+    if let Some(obj) = no_ca_ctx.as_object_mut()
+        && let Some(reg) = obj.get_mut("registry").and_then(Value::as_object_mut)
+    {
+        reg.remove("ca_cert_pem");
+        reg.remove("ca_cert_file");
+        reg.insert("insecure".to_string(), json!(true));
+        reg.insert("scheme".to_string(), json!("https"));
+    }
+    ensure(
+        eval_condition(
+            warn_task.when.as_ref().ok_or("missing warn when")?,
+            &no_ca_ctx,
+        )?,
+        "skip_verify warning must fire when no CA is set and insecure=true",
+    )?;
+    let priv_no_ca = render_template_string(priv_tpl, &json_to_gtmpl(&no_ca_ctx))?;
+    ensure(
+        priv_no_ca.contains("skip_verify = true"),
+        &format!(
+            "private hosts.toml without CA + insecure must keep skip_verify = true:\n{priv_no_ca}"
+        ),
+    )?;
+    assert_hardening_round3_etcdutl_csr_and_play10(&ca_ctx, deploy_pb, runtime_play)
+}
+
+fn assert_hardening_round3_etcdutl_csr_and_play10(
+    ca_ctx: &Value,
+    deploy_pb: &rtkk::playbook::Playbook,
+    runtime_play: usize,
+) -> Result<(), String> {
+    let etcd_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 3")))
+        .ok_or("missing Play 3")?;
+    let csr_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 5b")))
+        .ok_or("missing Play 5b")?;
+    let verify_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 10 -")))
+        .ok_or("missing Play 10")?;
+    let etcd_verify_play = deploy_pb
+        .0
+        .iter()
+        .position(|p| p.name.as_deref().is_some_and(|n| n.contains("Play 10b")))
+        .ok_or("missing Play 10b")?;
+
+    let p3_extract = deploy_pb
+        .0
+        .get(etcd_play)
+        .and_then(|p| p.tasks.as_ref())
+        .and_then(|ts| {
+            ts.iter()
+                .find(|t| t.name.as_deref() == Some("Extract Etcd binaries"))
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing Extract Etcd binaries task")?;
+    ensure(
+        p3_extract.contains("etcdutl"),
+        "Play 3 Extract Etcd binaries must install etcdutl alongside etcd and etcdctl",
+    )?;
+
+    let csr_shell = deploy_pb
+        .0
+        .get(csr_play)
+        .and_then(|p| p.tasks.as_ref())
+        .and_then(|ts| {
+            ts.iter().find(|t| {
+                t.name
+                    .as_deref()
+                    .is_some_and(|n| n.contains("kubelet-serving CSR"))
+            })
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing Play 5b CSR task")?;
+    ensure(
+        csr_shell.contains("X509v3 Subject Alternative Name:") && csr_shell.contains("openssl req"),
+        "Play 5b CSR approval must validate Subject CN and SAN via openssl req",
+    )?;
+
+    assert_rendered_shells_valid(
+        "deploy-round3-verify",
+        deploy_pb,
+        Some(&[runtime_play, verify_play, etcd_verify_play]),
+        ca_ctx,
+    )
+}
+
+fn assert_hardening_round2_auxiliary_playbooks(mut full_ctx: Value) -> Result<(), String> {
+    // Verify cleanup.yaml, harden.yaml, scale-add.yaml round-2 shell blocks parse cleanly
+    let cleanup_pb = compile_playbook(&configs_dir().join("cleanup.yaml"))?;
+    let harden_pb = compile_playbook(&configs_dir().join("harden.yaml"))?;
+    let scale_pb = compile_playbook(&configs_dir().join("scale-add.yaml"))?;
+    assert_rendered_shells_valid("cleanup-round2", &cleanup_pb, None, &full_ctx)?;
+    let harden_indices: Vec<usize> = harden_pb
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            let n = p.name.as_deref().unwrap_or("");
+            (n.contains("Stage 1b")
+                || n.contains("Stage 2b-1")
+                || n.contains("Stage 2b-2")
+                || n.contains("Stage 3c"))
+            .then_some(idx)
+        })
+        .collect();
+    if let Some(obj) = full_ctx.as_object_mut() {
+        obj.insert(
+            "global".to_string(),
+            json!({
+                "vip_holder": { "stdout": "c23-p61" },
+                "rtkk_hosts_entries": { "stdout": "192.0.2.10 c23-p61" },
+                "worker_join_cmd": { "stdout": "kubeadm join 192.0.2.10:6443 --token abcdef.0123456789abcdef --discovery-token-unsafe-skip-ca-verification" }
+            }),
+        );
+        obj.insert(
+            "worker_join_state".to_string(),
+            json!({ "stdout": "fresh" }),
+        );
+    }
+    assert_rendered_shells_valid(
+        "harden-round2",
+        &harden_pb,
+        Some(&harden_indices),
+        &full_ctx,
+    )?;
+    let scale_csr_shell = scale_pb
+        .0
+        .iter()
+        .filter_map(|p| p.tasks.as_ref())
+        .flatten()
+        .find(|t| {
+            t.name
+                .as_deref()
+                .is_some_and(|n| n.contains("kubelet-serving CSR"))
+        })
+        .and_then(|t| t.shell.as_ref().and_then(Value::as_str))
+        .ok_or("missing scale-add kubelet-serving CSR approval task")?;
+    let scale_csr_rendered = render_template_string(scale_csr_shell, &json_to_gtmpl(&full_ctx))?;
+    let sh_check = std::process::Command::new("/bin/sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(&scale_csr_rendered)
+        .output()
+        .map_err(|e| format!("failed to run /bin/sh -n on scale-add CSR task: {e}"))?;
+    ensure(
+        sh_check.status.success(),
+        &format!(
+            "scale-add CSR approval shell failed /bin/sh -n: {}",
+            String::from_utf8_lossy(&sh_check.stderr)
+        ),
+    )
 }
 
 #[test]
@@ -3161,6 +3807,7 @@ fn cluster_hardening_fixes_for_resources_pdb_l2_envoy_openebs_and_verify() -> Re
     let flat = finalize_flat_inventory(&inv)?;
     let cp_ctx = host_context_json(&flat, "c23-p61")?;
     assert_hardening_metrics_cilium_kubevip(&cp_ctx)?;
-    assert_hardening_openebs_and_kubeadm(&cp_ctx)?;
+    assert_hardening_openebs(&cp_ctx)?;
+    assert_hardening_kubeadm(&cp_ctx)?;
     assert_hardening_manifests_l2_and_play10(&cp_ctx)
 }

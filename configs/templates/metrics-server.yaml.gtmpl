@@ -146,7 +146,7 @@ spec:
             - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
             - --kubelet-use-node-status-port
             - --metric-resolution=15s
-            {{- if ne (printf "%v" (default true .metrics_server_kubelet_insecure_tls)) "false" }}
+            {{- if eq (printf "%v" (default false .metrics_server_kubelet_insecure_tls)) "true" }}
             - --kubelet-insecure-tls
             {{- end }}
           ports:

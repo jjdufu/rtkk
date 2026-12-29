@@ -2,7 +2,7 @@
   command: "mkdir -p /etc/kubernetes/addons /etc/kubernetes/pki/cilium"
 - name: Detect existing Cilium CA on first control plane for store continuity
   shell: "if [ -s /etc/kubernetes/pki/cilium/ca.crt ] && [ -s /etc/kubernetes/pki/cilium/ca.key ]; then printf 'present'; fi"
-  when: 'eq .inventory_hostname .first_control_plane'
+  when: 'and (eq .inventory_hostname .first_control_plane) (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
   register: existing_cilium_ca
   changed_when: "false"
 - name: Fetch existing Cilium CA certificate into cilium namespace
@@ -10,13 +10,13 @@
     src: "/etc/kubernetes/pki/cilium/ca.crt"
     dest: "pki://cilium/ca#cert"
   run_once: true
-  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") }}{{- else -}}false{{- end -}}'
+  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false") }}{{- else -}}false{{- end -}}'
 - name: Fetch existing Cilium CA private key into cilium namespace
   fetch:
     src: "/etc/kubernetes/pki/cilium/ca.key"
     dest: "pki://cilium/ca#key"
   run_once: true
-  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") }}{{- else -}}false{{- end -}}'
+  when: '{{- if .existing_cilium_ca -}}{{ and (eq .inventory_hostname .first_control_plane) (eq .existing_cilium_ca.stdout "present") (ne (printf "%v" (default false .force_reinstall)) "true") (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false") }}{{- else -}}false{{- end -}}'
 - name: Generate Cilium internal CA certificate and key
   gen_cert:
     cn: "Cilium CA"
@@ -26,6 +26,7 @@
     is_ca: true
     state: '{{ if eq (printf "%v" (default false .force_reinstall)) "true" }}always{{ else }}ifnotpresent{{ end }}'
     date: '{{ default (default "867240h" .cert_validity) .ca_cert_validity }}'
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Generate Hubble server TLS certificate and key
   gen_cert:
     cn: "*.default.hubble-grpc.cilium.io"
@@ -42,18 +43,23 @@
       - "*.kube-system.hubble-grpc.cilium.io"
       - "127.0.0.1"
       - "localhost"
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Encode Cilium CA certificate as base64
   shell: "base64 -w 0 /etc/kubernetes/pki/cilium/ca.crt"
   register: cilium_ca_crt
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Encode Cilium CA private key as base64
   shell: "base64 -w 0 /etc/kubernetes/pki/cilium/ca.key"
   register: cilium_ca_key
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Encode Hubble server TLS certificate as base64
   shell: "base64 -w 0 /etc/kubernetes/pki/cilium/hubble-server.crt"
   register: hubble_tls_crt
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Encode Hubble server TLS private key as base64
   shell: "base64 -w 0 /etc/kubernetes/pki/cilium/hubble-server.key"
   register: hubble_tls_key
+  when: 'and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false")'
 - name: Render Cilium Helm values file
   template:
     src: "templates/cilium-values.yaml.gtmpl"
@@ -97,6 +103,17 @@
 - name: Wait for Cilium operator deployment rollout readiness
   shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status deployment/cilium-operator --timeout=20s"
   retries: 24
+  delay: 5
+  changed_when: "false"
+- name: Wait for Cilium DaemonSet rollout readiness
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status daemonset/cilium --timeout=30s"
+  retries: 18
+  delay: 5
+  changed_when: "false"
+- name: Wait for Cilium Envoy DaemonSet rollout readiness
+  shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system rollout status daemonset/cilium-envoy --timeout=30s"
+  when: 'and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false")'
+  retries: 12
   delay: 5
   changed_when: "false"
 - name: Remove kube-proxy DaemonSet and ConfigMap when Cilium KPR or L2 is enabled

@@ -1154,3 +1154,101 @@ pub fn generate_certificate_in_memory(
         metadata,
     })
 }
+
+/// Validates a custom registry root/intermediate `CA` certificate `PEM` bundle.
+///
+/// Rejects unparseable `PEM`, expired/not-yet-valid certificates, and any leaf certificate
+/// whose `X509v3 Basic Constraints` does not set `CA:TRUE`.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when the bundle contains no valid certificates,
+/// fails `X.509` parsing, is outside its validity window, or includes a non-`CA` certificate.
+pub fn validate_ca_cert_bundle_pem(raw_pem: &str) -> Result<String, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let trimmed = raw_pem.trim();
+    if trimmed.is_empty() {
+        return Err("CA certificate PEM payload cannot be empty".to_owned());
+    }
+
+    let mut normalized_blocks = Vec::new();
+    let mut rest = trimmed;
+    while let Some(start) = rest.find(BEGIN) {
+        let from_begin = rest
+            .get(start..)
+            .ok_or_else(|| "Invalid PEM slice boundary".to_owned())?;
+        let end_rel = from_begin.find(END).ok_or_else(|| {
+            "Malformed PEM certificate: missing END CERTIFICATE footer".to_owned()
+        })?;
+        let block_end = end_rel + END.len();
+        let block = from_begin
+            .get(..block_end)
+            .ok_or_else(|| "Invalid PEM block boundary".to_owned())?
+            .trim();
+        let (_, pem_obj) = x509_parser::pem::parse_x509_pem(block.as_bytes())
+            .map_err(|e| format!("Failed to parse CA certificate PEM: {e}"))?;
+        let cert = pem_obj
+            .parse_x509()
+            .map_err(|e| format!("Failed to parse CA X.509 certificate: {e}"))?;
+        if !cert.validity().is_valid() {
+            return Err(format!(
+                "CA certificate '{}' is expired or not yet valid",
+                cert.subject()
+            ));
+        }
+        if !cert.is_ca() {
+            return Err(format!(
+                "Certificate '{}' is not a CA certificate (Basic Constraints CA:TRUE required; do not upload a leaf server certificate)",
+                cert.subject()
+            ));
+        }
+        normalized_blocks.push(block.to_owned());
+        rest = from_begin.get(block_end..).unwrap_or("");
+    }
+
+    if normalized_blocks.is_empty() {
+        return Err("Payload does not contain a valid X.509 PEM certificate".to_owned());
+    }
+    Ok(format!("{}\n", normalized_blocks.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_certificate_in_memory, validate_ca_cert_bundle_pem};
+
+    #[test]
+    fn validate_ca_cert_bundle_accepts_ca_and_rejects_leaf() -> Result<(), String> {
+        let ca = generate_certificate_in_memory("test-harbor-root-ca", &[], true, 8760, None)
+            .map_err(|e| e.to_string())?;
+        let normalized = validate_ca_cert_bundle_pem(&ca.cert_pem)?;
+        if !normalized.contains("BEGIN CERTIFICATE") || !normalized.ends_with('\n') {
+            return Err(format!("unexpected normalized CA PEM: {normalized}"));
+        }
+
+        let leaf = generate_certificate_in_memory(
+            "192.168.26.3",
+            &["192.168.26.3".to_owned()],
+            false,
+            8760,
+            Some((&ca.cert_pem, &ca.key_pem)),
+        )
+        .map_err(|e| e.to_string())?;
+        let Err(leaf_err) = validate_ca_cert_bundle_pem(&leaf.cert_pem) else {
+            return Err("leaf cert with CA:FALSE must be rejected".to_owned());
+        };
+        if !leaf_err.contains("CA:TRUE") {
+            return Err(format!("expected CA:TRUE error, got: {leaf_err}"));
+        }
+
+        if validate_ca_cert_bundle_pem(
+            "-----BEGIN CERTIFICATE-----\nnot-valid\n-----END CERTIFICATE-----",
+        )
+        .is_ok()
+        {
+            return Err("invalid base64 PEM must be rejected".to_owned());
+        }
+        Ok(())
+    }
+}

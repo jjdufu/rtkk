@@ -6,6 +6,8 @@ localAPIEndpoint:
 nodeRegistration:
   criSocket: unix:///var/run/containerd/containerd.sock
   imagePullPolicy: IfNotPresent
+patches:
+  directory: /etc/kubernetes/patches
 ---
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: ClusterConfiguration
@@ -31,12 +33,17 @@ networking:
   dnsDomain: {{ default "cluster.local" .cluster_domain }}
   podSubnet: {{ default "10.233.0.0/18" .pod_subnet }}
   serviceSubnet: {{ default "10.233.64.0/18" .service_subnet }}
-{{- $auditEnabled := eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true" -}}
-{{- $auditLogPath := default "/var/log/kubernetes/audit/audit.log" .apiserver_audit_log_path -}}
-{{- $auditLogDir := default (regexReplaceAll "/[^/]+$" $auditLogPath "") .apiserver_audit_log_dir -}}
-{{- $auditPolicyFile := default "/etc/kubernetes/audit/policy.yaml" .apiserver_audit_policy_file -}}
-{{- $encPath := default "" .apiserver_encryption_config_path -}}
-{{- $encEnabled := not (empty $encPath) -}}
+{{- $isCilium := eq (default "cilium" .cni_plugin) "cilium" }}
+{{- $allocRaw := printf "%v" (default "" .kube_controller_allocate_node_cidrs) }}
+{{- $allocCidrs := ternary (eq $allocRaw "true") (not $isCilium) (or (eq $allocRaw "true") (eq $allocRaw "false")) }}
+{{- $auditEnabled := eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true" }}
+{{- $auditLogPath := default "/var/log/kubernetes/audit/audit.log" .apiserver_audit_log_path }}
+{{- $auditLogDir := default (regexReplaceAll "/[^/]+$" $auditLogPath "") .apiserver_audit_log_dir }}
+{{- $auditPolicyFile := default "/etc/kubernetes/audit/policy.yaml" .apiserver_audit_policy_file }}
+{{- $encFlag := eq (printf "%v" (default false .apiserver_encryption_enabled)) "true" }}
+{{- $encPathRaw := default "" .apiserver_encryption_config_path }}
+{{- $encEnabled := or $encFlag (not (empty $encPathRaw)) }}
+{{- $encPath := default "/etc/kubernetes/enc/encryption.yaml" $encPathRaw }}
 # Optional apiserver audit logging (default off; watch disk usage) and Secret encryption
 # at rest (default off; losing encryption keys renders stored Secrets unreadable).
 apiServer:
@@ -83,10 +90,18 @@ apiServer:
       pathType: File
 {{- end }}
 {{- end }}
+controllerManager:
+  extraArgs:
+    - name: allocate-node-cidrs
+      value: "{{ $allocCidrs }}"
+    - name: cluster-signing-duration
+      value: "{{ durationHours (default (default "867240h" .cert_validity_hours_str) .cert_validity) }}"
 ---
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: systemd
+rotateCertificates: true
+serverTLSBootstrap: {{ ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false" }}
 clusterDNS:
   - {{ default "10.233.64.10" .cluster_dns_ip }}
 clusterDomain: {{ default "cluster.local" .cluster_domain }}

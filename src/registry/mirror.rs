@@ -1,7 +1,7 @@
 //! Public registry transparent mirror project definitions, target resolver, and `Harbor` project bootstrapper.
 
 use super::RegistryConfig;
-use super::build_http_client;
+use super::build_registry_http_client;
 use super::client::{normalize_registry_host_prefix, probe_registry_base_url};
 use super::pull::parse_image_ref;
 use serde_json::Value;
@@ -418,7 +418,7 @@ pub async fn ensure_harbor_mirror_projects(
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "registry.url host is empty".to_string())?;
-    let http_client = build_http_client(registry.insecure, 15, registry.ca_cert_file.as_deref())?;
+    let http_client = build_registry_http_client(registry, 15)?;
     let base_url = probe_registry_base_url(&http_client, domain, registry).await?;
     let mut outcome = HarborMirrorSyncOutcome {
         base_url: base_url.clone(),

@@ -178,19 +178,53 @@
       command: 'mkdir -p /etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
       when: 'eq .worker_join_state.stdout "fresh"'
       tags: ["scale-add"]
+    - name: Write private registry managed CA certificate to fresh Worker
+      copy:
+        content: "{{ .registry.ca_cert_pem }}"
+        dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/ca.crt'
+        mode: "0644"
+      when: 'and (eq .worker_join_state.stdout "fresh") (not (empty (default "" (index . "registry" "ca_cert_pem"))))'
+      tags: ["scale-add"]
     - name: Copy private registry custom CA certificate to fresh Worker
       copy:
         src: "{{ .registry.ca_cert_file }}"
         dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/ca.crt'
         mode: "0644"
-      when: 'and (eq .worker_join_state.stdout "fresh") (not (empty (default "" (index . "registry" "ca_cert_file"))))'
+      when: 'and (eq .worker_join_state.stdout "fresh") (empty (default "" (index . "registry" "ca_cert_pem"))) (not (empty (default "" (index . "registry" "ca_cert_file"))))'
+      tags: ["scale-add"]
+    - name: Verify private registry CA certificate and trust in OS store on fresh Worker
+      shell: |
+        set -eu
+        reg_host='{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+        ca_src="/etc/containerd/certs.d/${reg_host}/ca.crt"
+        if [ ! -s "$ca_src" ]; then
+          echo "registry CA certificate missing or empty: $ca_src" >&2
+          exit 1
+        fi
+        if ! openssl x509 -in "$ca_src" -noout -text 2>/dev/null | grep -Fq "CA:TRUE"; then
+          rm -f "$ca_src"
+          echo "registry CA certificate $ca_src lacks Basic Constraints CA:TRUE; refusing to install leaf certificate as CA" >&2
+          exit 1
+        fi
+        install -d -m 0755 /usr/local/share/ca-certificates
+        install -m 0644 "$ca_src" /usr/local/share/ca-certificates/harbor-root-ca.crt
+        update-ca-certificates
+      when: 'and (eq .worker_join_state.stdout "fresh") (or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))))'
+      tags: ["scale-add"]
+    - name: Warn when private registry TLS falls back to skip_verify without CA on fresh Worker
+      shell: |
+        reg_host='{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+        echo "WARNING: private registry CA certificate not provided for ${reg_host}; falling back to skip_verify = true in /etc/containerd/certs.d/*/hosts.toml"
+      when: '{{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}{{- $scheme := default "auto" (index . "registry" "scheme") -}}{{- $insecure := ne (printf "%v" (default false (index . "registry" "insecure"))) "false" -}}{{ and (eq .worker_join_state.stdout "fresh") (not $hasCa) (ne $scheme "http") $insecure }}'
+      changed_when: "false"
       tags: ["scale-add"]
     - name: Write HTTPS hosts.toml for public registries on fresh Worker
       copy:
         content: |
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" (default "" (index . "registry" "url"))))) 0 -}}
-          {{- $hasCa := and (not (empty $regHost)) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
+          {{- $hasCa := and (not (empty $regHost)) (or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file"))))) -}}
           {{- $insecure := ne (printf "%v" (default false .public_registries_insecure)) "false" -}}
+          {{- $effectiveInsecure := and $insecure (not $hasCa) -}}
           {{- $authEnabled := ne (printf "%v" (default false .public_registries_auth)) "false" -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $useAuth := and $authEnabled (not (empty $authBasic)) -}}
@@ -210,21 +244,20 @@
           {{- if and $hasCa (regexMatch "^https://" $primary) }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
           {{- end }}
-          {{- if $insecure }}
+          {{- if $effectiveInsecure }}
             skip_verify = true
           {{- end }}
           {{- if $useAuth }}
             [host."{{ $primary }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and $insecure (regexMatch "^https://" $primary) }}
+          {{- if and $effectiveInsecure (regexMatch "^https://" $primary) }}
           {{- $httpFallback := printf "http://%s" (trimPrefix "https://" $primary) }}
           [host."{{ $httpFallback }}"]
             capabilities = ["pull", "resolve"]
           {{- if $overridePath }}
             override_path = true
           {{- end }}
-            skip_verify = true
           {{- if $useAuth }}
             [host."{{ $httpFallback }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -241,9 +274,9 @@
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $rawScheme := default "auto" .registry.scheme -}}
           {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
           {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
-          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $allowFallback := eq (printf "%v" (default false .public_registry_mirrors_fallback)) "true" -}}
           {{- if $allowFallback }}
@@ -254,17 +287,17 @@
             override_path = true
           {{- if and (eq $scheme "https") $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if and (eq $scheme "https") $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ $skipVerify }}
           {{- if not (empty $authBasic) }}
             [host."{{ $scheme }}://{{ $regHost }}/v2/{{ .item.project }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and (eq $rawScheme "auto") $insecure }}
+          {{- if and (eq $rawScheme "auto") $effectiveSkip }}
           [host."http://{{ $regHost }}/v2/{{ .item.project }}"]
             capabilities = ["pull", "resolve"]
             override_path = true
-            skip_verify = true
           {{- if not (empty $authBasic) }}
             [host."http://{{ $regHost }}/v2/{{ .item.project }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -281,9 +314,9 @@
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $rawScheme := default "auto" .registry.scheme -}}
           {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
           {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
-          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $defaultProj := default "external" .public_registry_default_mirror_project -}}
           [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}"]
@@ -291,17 +324,17 @@
             override_path = true
           {{- if and (eq $scheme "https") $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if and (eq $scheme "https") $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ $skipVerify }}
           {{- if not (empty $authBasic) }}
             [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and (eq $rawScheme "auto") $insecure }}
+          {{- if and (eq $rawScheme "auto") $effectiveSkip }}
           [host."http://{{ $regHost }}/v2/{{ $defaultProj }}"]
             capabilities = ["pull", "resolve"]
             override_path = true
-            skip_verify = true
           {{- if not (empty $authBasic) }}
             [host."http://{{ $regHost }}/v2/{{ $defaultProj }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -316,12 +349,13 @@
         content: |
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $scheme := default "auto" .registry.scheme -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
+          {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- if eq $scheme "http" }}
           server = "http://{{ $regHost }}"
           [host."http://{{ $regHost }}"]
             capabilities = ["pull", "resolve"]
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."http://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
           {{- else if eq $scheme "https" }}
@@ -330,8 +364,9 @@
             capabilities = ["pull", "resolve"]
           {{- if $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."https://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
           {{- else }}
@@ -340,15 +375,17 @@
             capabilities = ["pull", "resolve"]
           {{- if $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."https://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
+          {{- if not $hasCa }}
           [host."http://{{ $regHost }}"]
             capabilities = ["pull", "resolve"]
-            skip_verify = true
             [host."http://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
+          {{- end }}
           {{- end }}
         dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/hosts.toml'
         mode: "0600"
@@ -425,6 +462,8 @@
         content: |
           apiVersion: kubelet.config.k8s.io/v1beta1
           kind: KubeletConfiguration
+          rotateCertificates: true
+          serverTLSBootstrap: {{ ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false" }}
           systemReserved:
             cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
             memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
@@ -474,6 +513,95 @@
       delay: 3
       changed_when: "false"
       when: 'eq .worker_join_state.stdout "fresh"'
+      tags: ["scale-add"]
+    - name: Approve newly joined Worker kubelet-serving CSR and verify CA-signed TLS
+      shell: |
+        set -eu
+        target_ip='{{ default "" .ip }}'
+        inv_host='{{ .inventory_hostname }}'
+        k8s_node="$inv_host"
+        if [ -n "$target_ip" ]; then
+          found="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null | awk -v ip="$target_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+          if [ -n "$found" ]; then k8s_node="$found"; fi
+        fi
+        verify_kubelet_csr() {
+          _csr_name="$1"
+          _req_b64="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get csr "$_csr_name" -o jsonpath='{.spec.request}' 2>/dev/null || true)"
+          [ -n "$_req_b64" ] || return 1
+          _csr_subj="$(printf '%s' "$_req_b64" | base64 -d 2>/dev/null | openssl req -noout -subject -nameopt RFC2253 2>/dev/null || true)"
+          case ",${_csr_subj#subject=}," in
+            *",CN=system:node:${k8s_node},"*) ;;
+            *)
+              echo "Refusing CSR ${_csr_name}: subject '${_csr_subj}' does not match CN=system:node:${k8s_node}" >&2
+              return 1
+              ;;
+          esac
+          _san_line="$(printf '%s' "$_req_b64" | base64 -d 2>/dev/null | openssl req -noout -text 2>/dev/null | awk '/X509v3 Subject Alternative Name:/{getline; print; exit}')"
+          if [ -z "$_san_line" ]; then
+            echo "Refusing CSR ${_csr_name}: missing X509v3 Subject Alternative Name" >&2
+            return 1
+          fi
+          _san_cnt=0
+          _old_ifs="$IFS"
+          set -f
+          IFS=','
+          for _raw_ent in $_san_line; do
+            IFS="$_old_ifs"
+            _ent="$(printf '%s' "$_raw_ent" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            if [ -z "$_ent" ]; then
+              IFS=','
+              continue
+            fi
+            _san_cnt=$((_san_cnt + 1))
+            case "$_ent" in
+              DNS:*)
+                _dns="${_ent#DNS:}"
+                if [ "$_dns" != "$k8s_node" ] && [ "$_dns" != "$inv_host" ]; then
+                  set +f
+                  echo "Refusing CSR ${_csr_name}: unexpected DNS SAN '${_dns}'" >&2
+                  return 1
+                fi
+                ;;
+              "IP Address:"*)
+                _ip="${_ent#IP Address:}"
+                if [ -z "$target_ip" ] || [ "$_ip" != "$target_ip" ]; then
+                  set +f
+                  echo "Refusing CSR ${_csr_name}: unexpected IP SAN '${_ip}'" >&2
+                  return 1
+                fi
+                ;;
+              *)
+                set +f
+                echo "Refusing CSR ${_csr_name}: unsupported SAN entry '${_ent}'" >&2
+                return 1
+                ;;
+            esac
+            IFS=','
+          done
+          IFS="$_old_ifs"
+          set +f
+          [ "$_san_cnt" -ge 1 ]
+        }
+        pending="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get csr -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.signerName}{"|"}{.spec.username}{"|"}{range .status.conditions[*]}{.type}{","}{end}{"\n"}{end}' 2>/dev/null || true)"
+        printf '%s\n' "$pending" | while IFS='|' read -r csr_name signer uname conds; do
+          [ -n "$csr_name" ] || continue
+          [ "$signer" = "kubernetes.io/kubelet-serving" ] || continue
+          [ -z "$conds" ] || continue
+          if [ "$uname" = "system:node:${k8s_node}" ] && verify_kubelet_csr "$csr_name"; then
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf certificate approve "$csr_name"
+          fi
+        done
+        if [ -n "$target_ip" ]; then
+          if ! openssl s_client -connect "${target_ip}:10250" -CAfile /etc/kubernetes/pki/ca.crt -verify_return_error </dev/null >/dev/null 2>&1; then
+            echo "kubelet serving TLS not yet CA-verified on ${target_ip}:10250" >&2
+            exit 1
+          fi
+        fi
+      delegate_to: "{{ .first_control_plane }}"
+      retries: 18
+      delay: 5
+      changed_when: "false"
+      when: 'and (eq .worker_join_state.stdout "fresh") (ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false")'
       tags: ["scale-add"]
     - name: Archive encrypted Worker kubelet configuration snapshot
       fetch:

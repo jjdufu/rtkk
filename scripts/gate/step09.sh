@@ -58,7 +58,20 @@ test_sqlite_wal_and_encrypted_at_rest() {
   local secret_reg_pw="ULTRA-SECRET-REG-PW-STEP09-7721"
   local secret_passphrase="ULTRA-SECRET-KEY-PASSPHRASE-5519"
   local secret_key_marker="STEP09-PRIVATE-KEY-UNIQUE-MATERIAL-ABCD1234"
-  local secret_ca_marker="STEP09-REGISTRY-CA-UNIQUE-MATERIAL-WXYZ9876"
+  local ca_pem_file="${GATE_TMP_DIR}/step09-reg-ca.crt"
+  local ca_key_file="${GATE_TMP_DIR}/step09-reg-ca.key"
+  local leaf_pem_file="${GATE_TMP_DIR}/step09-reg-leaf.crt"
+  local leaf_key_file="${GATE_TMP_DIR}/step09-reg-leaf.key"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout "$ca_key_file" -out "$ca_pem_file" \
+    -subj "/CN=step09-registry-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout "$leaf_key_file" -out "$leaf_pem_file" \
+    -subj "/CN=10.0.1.3" \
+    -addext "basicConstraints=critical,CA:FALSE" >/dev/null 2>&1
+  local secret_ca_marker
+  secret_ca_marker="$(sed -n '2p' "$ca_pem_file" | tr -d '\r\n')"
 
   local ccode cid
   ccode="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters" \
@@ -88,11 +101,17 @@ test_sqlite_wal_and_encrypted_at_rest() {
     }')")"
   assert_eq "$kcode" "200" "PUT ssh-key with passphrase must return 200"
 
+  local bad_cacode
+  bad_cacode="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/registry-ca" \
+    -H "$auth_hdr" -H "Content-Type: text/plain" \
+    --data-binary "@${leaf_pem_file}")"
+  assert_eq "$bad_cacode" "400" "PUT registry-ca with non-CA leaf cert must return 400"
+
   local cacode
   cacode="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/registry-ca" \
     -H "$auth_hdr" -H "Content-Type: text/plain" \
-    --data-binary "-----BEGIN CERTIFICATE-----\n${secret_ca_marker}\n-----END CERTIFICATE-----")"
-  assert_eq "$cacode" "200" "PUT registry-ca must return 200"
+    --data-binary "@${ca_pem_file}")"
+  assert_eq "$cacode" "200" "PUT registry-ca with CA:TRUE cert must return 200"
 
   local pki_code
   pki_code="$(http_status POST "${GATE_BASE_URL}/api/v1/clusters/${cid}/pki/generate" \
@@ -390,9 +409,17 @@ test_v007_yaml_import_and_agent_curl() {
     -d '{"private_key_pem":"-----BEGIN OPENSSH PRIVATE KEY-----\nUk9VTkRUUklQLUtFWS0xMjM=\n-----END OPENSSH PRIVATE KEY-----","passphrase":"roundtrip-pass"}')"
   assert_eq "$key_code" "200" "PUT ssh-key before export must return 200"
 
+  local rt_ca_file="${GATE_TMP_DIR}/step09-rt-ca.crt"
+  local rt_ca_key="${GATE_TMP_DIR}/step09-rt-ca.key"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout "$rt_ca_key" -out "$rt_ca_file" \
+    -subj "/CN=step09-roundtrip-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1
+  local rt_ca_marker
+  rt_ca_marker="$(sed -n '2p' "$rt_ca_file" | tr -d '\r\n')"
   ca_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/secrets/registry-ca" \
     -H "$auth_hdr" -H "Content-Type: text/plain" \
-    --data-binary $'-----BEGIN CERTIFICATE-----\nUk9VTkRUUklQLUNBLTQ1Ng==\n-----END CERTIFICATE-----')"
+    --data-binary "@${rt_ca_file}")"
   assert_eq "$ca_code" "200" "PUT registry-ca before export must return 200"
 
   mf_code="$(http_status PUT "${GATE_BASE_URL}/api/v1/clusters/${cid}/manifests/10-roundtrip.yaml" \
@@ -414,7 +441,7 @@ test_v007_yaml_import_and_agent_curl() {
   assert_contains "$(cat "$exp_file")" "change-me" "exported YAML must preserve passwords for 1-click re-import"
   assert_contains "$(cat "$exp_file")" "Uk9VTkRUUklQLUtFWS0xMjM=" "exported YAML must preserve ssh_private_key_pem"
   assert_contains "$(cat "$exp_file")" "roundtrip-pass" "exported YAML must preserve ssh_private_key_passphrase"
-  assert_contains "$(cat "$exp_file")" "Uk9VTkRUUklQLUNBLTQ1Ng==" "exported YAML must preserve registry.ca_cert_pem"
+  assert_contains "$(cat "$exp_file")" "$rt_ca_marker" "exported YAML must preserve registry.ca_cert_pem"
   assert_contains "$(cat "$exp_file")" "10-roundtrip.yaml" "exported YAML must preserve custom manifests"
   assert_not_contains "$(cat "$exp_file")" "********" "exported YAML must not contain mask placeholders"
 

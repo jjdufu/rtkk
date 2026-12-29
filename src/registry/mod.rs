@@ -126,12 +126,25 @@ fn split_pem_certificates(pem_bytes: &[u8]) -> Vec<Vec<u8>> {
     certs
 }
 
-fn build_http_client(
-    insecure: bool,
+fn build_registry_http_client(
+    registry: &RegistryConfig,
     timeout_secs: u64,
-    ca_cert_file: Option<&str>,
 ) -> Result<reqwest::Client, String> {
-    build_http_client_with_pem(insecure, timeout_secs, ca_cert_file, None)
+    let has_custom_ca = registry
+        .ca_cert_pem
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || registry
+            .ca_cert_file
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let effective_insecure = registry.insecure && !has_custom_ca;
+    build_http_client_with_pem(
+        effective_insecure,
+        timeout_secs,
+        registry.ca_cert_file.as_deref(),
+        registry.ca_cert_pem.as_deref(),
+    )
 }
 
 fn build_http_client_with_pem(
@@ -194,12 +207,7 @@ async fn push_extracted_images(
     registry: &RegistryConfig,
     http_timeout_secs: u64,
 ) -> Result<(), String> {
-    let http_client = build_http_client_with_pem(
-        registry.insecure,
-        http_timeout_secs,
-        registry.ca_cert_file.as_deref(),
-        registry.ca_cert_pem.as_deref(),
-    )?;
+    let http_client = build_registry_http_client(registry, http_timeout_secs)?;
     let domain = &images_to_push
         .first()
         .ok_or("no images to push")?
@@ -514,12 +522,7 @@ pub async fn ping_registry_endpoint(registry: &RegistryConfig) -> RegistryPingRe
     let elapsed_ms =
         |s: std::time::Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (domain, project) = split_registry_domain_and_project(&registry.url);
-    let http_client = match build_http_client_with_pem(
-        registry.insecure,
-        10,
-        registry.ca_cert_file.as_deref(),
-        registry.ca_cert_pem.as_deref(),
-    ) {
+    let http_client = match build_registry_http_client(registry, 10) {
         Ok(c) => c,
         Err(e) => {
             return RegistryPingReport {
@@ -1003,9 +1006,7 @@ pub async fn plan_transparent_mirrors(
     let Some(domain) = normalized.split('/').next().filter(|s| !s.is_empty()) else {
         return Ok(plans);
     };
-    let Ok(http_client) =
-        build_http_client(registry.insecure, 10, registry.ca_cert_file.as_deref())
-    else {
+    let Ok(http_client) = build_registry_http_client(registry, 10) else {
         return Ok(plans);
     };
     let Ok(base_url) = client::probe_registry_base_url(&http_client, domain, registry).await else {

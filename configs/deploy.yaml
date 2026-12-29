@@ -498,19 +498,53 @@
     - name: Create certs.d directory for private registry
       command: 'mkdir -p /etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
       tags: ["containerd", "registry"]
+    - name: Write private registry managed CA certificate when configured
+      copy:
+        content: "{{ .registry.ca_cert_pem }}"
+        dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/ca.crt'
+        mode: "0644"
+      when: 'not (empty (default "" (index . "registry" "ca_cert_pem")))'
+      tags: ["containerd", "registry"]
     - name: Copy private registry custom CA certificate when configured
       copy:
         src: "{{ .registry.ca_cert_file }}"
         dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/ca.crt'
         mode: "0644"
-      when: 'not (empty (default "" (index . "registry" "ca_cert_file")))'
+      when: 'and (empty (default "" (index . "registry" "ca_cert_pem"))) (not (empty (default "" (index . "registry" "ca_cert_file"))))'
+      tags: ["containerd", "registry"]
+    - name: Verify private registry CA certificate and trust in OS store
+      shell: |
+        set -eu
+        reg_host='{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+        ca_src="/etc/containerd/certs.d/${reg_host}/ca.crt"
+        if [ ! -s "$ca_src" ]; then
+          echo "registry CA certificate missing or empty: $ca_src" >&2
+          exit 1
+        fi
+        if ! openssl x509 -in "$ca_src" -noout -text 2>/dev/null | grep -Fq "CA:TRUE"; then
+          rm -f "$ca_src"
+          echo "registry CA certificate $ca_src lacks Basic Constraints CA:TRUE; refusing to install leaf certificate as CA" >&2
+          exit 1
+        fi
+        install -d -m 0755 /usr/local/share/ca-certificates
+        install -m 0644 "$ca_src" /usr/local/share/ca-certificates/harbor-root-ca.crt
+        update-ca-certificates
+      when: 'or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file"))))'
+      tags: ["containerd", "registry"]
+    - name: Warn when private registry TLS falls back to skip_verify without CA
+      shell: |
+        reg_host='{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+        echo "WARNING: private registry CA certificate not provided for ${reg_host}; falling back to skip_verify = true in /etc/containerd/certs.d/*/hosts.toml"
+      when: '{{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}{{- $scheme := default "auto" (index . "registry" "scheme") -}}{{- $insecure := ne (printf "%v" (default false (index . "registry" "insecure"))) "false" -}}{{ and (not $hasCa) (ne $scheme "http") $insecure }}'
+      changed_when: "false"
       tags: ["containerd", "registry"]
     - name: Write HTTPS hosts.toml for public registries
       copy:
         content: |
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" (default "" (index . "registry" "url"))))) 0 -}}
-          {{- $hasCa := and (not (empty $regHost)) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
+          {{- $hasCa := and (not (empty $regHost)) (or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file"))))) -}}
           {{- $insecure := ne (printf "%v" (default false .public_registries_insecure)) "false" -}}
+          {{- $effectiveInsecure := and $insecure (not $hasCa) -}}
           {{- $authEnabled := ne (printf "%v" (default false .public_registries_auth)) "false" -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $useAuth := and $authEnabled (not (empty $authBasic)) -}}
@@ -530,21 +564,20 @@
           {{- if and $hasCa (regexMatch "^https://" $primary) }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
           {{- end }}
-          {{- if $insecure }}
+          {{- if $effectiveInsecure }}
             skip_verify = true
           {{- end }}
           {{- if $useAuth }}
             [host."{{ $primary }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and $insecure (regexMatch "^https://" $primary) }}
+          {{- if and $effectiveInsecure (regexMatch "^https://" $primary) }}
           {{- $httpFallback := printf "http://%s" (trimPrefix "https://" $primary) }}
           [host."{{ $httpFallback }}"]
             capabilities = ["pull", "resolve"]
           {{- if $overridePath }}
             override_path = true
           {{- end }}
-            skip_verify = true
           {{- if $useAuth }}
             [host."{{ $httpFallback }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -561,9 +594,9 @@
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $rawScheme := default "auto" .registry.scheme -}}
           {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
           {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
-          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $allowFallback := eq (printf "%v" (default false .public_registry_mirrors_fallback)) "true" -}}
           {{- if $allowFallback }}
@@ -574,17 +607,17 @@
             override_path = true
           {{- if and (eq $scheme "https") $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if and (eq $scheme "https") $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ $skipVerify }}
           {{- if not (empty $authBasic) }}
             [host."{{ $scheme }}://{{ $regHost }}/v2/{{ .item.project }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and (eq $rawScheme "auto") $insecure }}
+          {{- if and (eq $rawScheme "auto") $effectiveSkip }}
           [host."http://{{ $regHost }}/v2/{{ .item.project }}"]
             capabilities = ["pull", "resolve"]
             override_path = true
-            skip_verify = true
           {{- if not (empty $authBasic) }}
             [host."http://{{ $regHost }}/v2/{{ .item.project }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -601,9 +634,9 @@
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $rawScheme := default "auto" .registry.scheme -}}
           {{- $scheme := ternary "http" "https" (eq $rawScheme "http") -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
           {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
-          {{- $skipVerify := ternary true false $insecure -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- $authBasic := default "" (index . "registry" "auth_basic") -}}
           {{- $defaultProj := default "external" .public_registry_default_mirror_project -}}
           [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}"]
@@ -611,17 +644,17 @@
             override_path = true
           {{- if and (eq $scheme "https") $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if and (eq $scheme "https") $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ $skipVerify }}
           {{- if not (empty $authBasic) }}
             [host."{{ $scheme }}://{{ $regHost }}/v2/{{ $defaultProj }}".header]
               authorization = "Basic {{ $authBasic }}"
           {{- end }}
-          {{- if and (eq $rawScheme "auto") $insecure }}
+          {{- if and (eq $rawScheme "auto") $effectiveSkip }}
           [host."http://{{ $regHost }}/v2/{{ $defaultProj }}"]
             capabilities = ["pull", "resolve"]
             override_path = true
-            skip_verify = true
           {{- if not (empty $authBasic) }}
             [host."http://{{ $regHost }}/v2/{{ $defaultProj }}".header]
               authorization = "Basic {{ $authBasic }}"
@@ -636,12 +669,13 @@
         content: |
           {{- $regHost := index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 -}}
           {{- $scheme := default "auto" .registry.scheme -}}
-          {{- $hasCa := not (empty (default "" (index . "registry" "ca_cert_file"))) -}}
+          {{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}
+          {{- $insecure := ne (printf "%v" (default false .registry.insecure)) "false" -}}
+          {{- $effectiveSkip := and (not $hasCa) $insecure -}}
           {{- if eq $scheme "http" }}
           server = "http://{{ $regHost }}"
           [host."http://{{ $regHost }}"]
             capabilities = ["pull", "resolve"]
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."http://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
           {{- else if eq $scheme "https" }}
@@ -650,8 +684,9 @@
             capabilities = ["pull", "resolve"]
           {{- if $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."https://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
           {{- else }}
@@ -660,15 +695,17 @@
             capabilities = ["pull", "resolve"]
           {{- if $hasCa }}
             ca = "/etc/containerd/certs.d/{{ $regHost }}/ca.crt"
+          {{- else if $effectiveSkip }}
+            skip_verify = true
           {{- end }}
-            skip_verify = {{ if .registry.insecure }}true{{ else }}false{{ end }}
             [host."https://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
+          {{- if not $hasCa }}
           [host."http://{{ $regHost }}"]
             capabilities = ["pull", "resolve"]
-            skip_verify = true
             [host."http://{{ $regHost }}".header]
               authorization = "Basic {{ .registry.auth_basic }}"
+          {{- end }}
           {{- end }}
         dest: '/etc/containerd/certs.d/{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}/hosts.toml'
         mode: "0600"
@@ -745,8 +782,15 @@
         rm -rf "$staging" && mkdir -p "$staging" /usr/local/bin
         tar -C "$staging" --strip-components=1 -xzf /tmp/etcd.tar.gz
         changed="false"
-        for name in etcd etcdctl; do
+        for name in etcd etcdctl etcdutl; do
           b="$staging/$name"
+          if [ ! -f "$b" ]; then
+            if [ "$name" = "etcdutl" ]; then
+              continue
+            fi
+            echo "missing required etcd binary: $b" >&2
+            exit 1
+          fi
           dst="/usr/local/bin/$name"
           if [ ! -f "$dst" ] || ! cmp -s "$b" "$dst"; then
             tmp="/usr/local/bin/.rtkk-tmp-${name}.$$"
@@ -842,6 +886,28 @@
         src: "templates/etcd.service.gtmpl"
         dest: "/etc/systemd/system/etcd.service"
         mode: "0644"
+    - name: Archive residual Etcd snapshots before fresh cluster initialization
+      shell: |
+        set -eu
+        if [ -d /var/lib/etcd/member ]; then
+          exit 0
+        fi
+        dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"
+        if [ -n "$dir" ] && [ -d "$dir" ]; then
+          found=""
+          for f in "$dir"/*.db "$dir"/*.db.tmp; do
+            if [ -f "$f" ]; then found="1"; break; fi
+          done
+          if [ -n "$found" ]; then
+            arch="$dir/archived-predeploy-$(date +%Y%m%d-%H%M%S)"
+            install -d -m 0700 "$arch"
+            for f in "$dir"/*.db "$dir"/*.db.tmp; do
+              if [ -f "$f" ]; then mv -f -- "$f" "$arch/"; fi
+            done
+            printf 'archived'
+          fi
+        fi
+      changed_when: 'eq .stdout "archived"'
     - name: Enable and start Etcd cluster service
       systemd:
         name: etcd
@@ -923,12 +989,161 @@
         enabled: true
         daemon_reload: true
     - name: Create Kubernetes configuration and Etcd client PKI directories
-      command: "mkdir -p /etc/kubernetes/pki /etc/kubernetes/manifests /etc/kubernetes/kubelet.conf.d /etc/ssl/etcd/ssl"
+      command: "mkdir -p /etc/kubernetes/pki /etc/kubernetes/manifests /etc/kubernetes/addons /etc/kubernetes/kubelet.conf.d /etc/kubernetes/patches /etc/ssl/etcd/ssl"
+    - name: Render kubeadm strategic patch for kube-apiserver memory request
+      copy:
+        content: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kube-apiserver
+            namespace: kube-system
+          spec:
+            containers:
+              - name: kube-apiserver
+                resources:
+                  requests:
+                    cpu: "{{ default "250m" .apiserver_request_cpu }}"
+                    memory: "{{ default "512Mi" .apiserver_request_memory }}"
+        dest: "/etc/kubernetes/patches/kube-apiserver0+strategic.yaml"
+        mode: "0644"
+    - name: Render kubeadm strategic patch for kube-controller-manager memory request
+      copy:
+        content: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kube-controller-manager
+            namespace: kube-system
+          spec:
+            containers:
+              - name: kube-controller-manager
+                resources:
+                  requests:
+                    cpu: "{{ default "200m" .controller_manager_request_cpu }}"
+                    memory: "{{ default "128Mi" .controller_manager_request_memory }}"
+        dest: "/etc/kubernetes/patches/kube-controller-manager0+strategic.yaml"
+        mode: "0644"
+    - name: Render kubeadm strategic patch for kube-scheduler memory request
+      copy:
+        content: |
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: kube-scheduler
+            namespace: kube-system
+          spec:
+            containers:
+              - name: kube-scheduler
+                resources:
+                  requests:
+                    cpu: "{{ default "100m" .scheduler_request_cpu }}"
+                    memory: "{{ default "64Mi" .scheduler_request_memory }}"
+        dest: "/etc/kubernetes/patches/kube-scheduler0+strategic.yaml"
+        mode: "0644"
+    - name: Prepare API server audit log directory and policy parent directory
+      shell: |
+        set -eu
+        log_path='{{ default "/var/log/kubernetes/audit/audit.log" .apiserver_audit_log_path }}'
+        log_dir='{{ default "" .apiserver_audit_log_dir }}'
+        if [ -z "$log_dir" ]; then log_dir="$(dirname "$log_path")"; fi
+        pol_file='{{ default "/etc/kubernetes/audit/policy.yaml" .apiserver_audit_policy_file }}'
+        install -d -m 0700 "$log_dir" "$(dirname "$pol_file")"
+      when: 'eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true"'
+    - name: Render API server audit policy on control plane nodes
+      copy:
+        content: |
+          {{- if not (empty (default "" .apiserver_audit_policy_content)) }}
+          {{ .apiserver_audit_policy_content }}
+          {{- else }}
+          apiVersion: audit.k8s.io/v1
+          kind: Policy
+          omitStages:
+            - "RequestReceived"
+          rules:
+            - level: None
+              users: ["system:kube-proxy"]
+              verbs: ["watch"]
+              resources:
+                - group: ""
+                  resources: ["endpoints", "services", "services/status"]
+            - level: None
+              users: ["system:kube-controller-manager", "system:kube-scheduler", "system:kube-vip"]
+              verbs: ["get", "list", "watch", "update", "patch"]
+              resources:
+                - group: "coordination.k8s.io"
+                  resources: ["leases"]
+            - level: None
+              verbs: ["get", "list", "watch"]
+              resources:
+                - group: ""
+                  resources: ["nodes/status", "pods/status", "endpoints", "events"]
+                - group: "discovery.k8s.io"
+                  resources: ["endpointslices"]
+            - level: None
+              nonResourceURLs:
+                - /healthz*
+                - /livez*
+                - /readyz*
+                - /version
+                - /metrics
+            - level: Metadata
+              resources:
+                - group: ""
+                  resources: ["secrets", "configmaps", "pods/exec", "pods/attach", "pods/portforward"]
+                - group: "rbac.authorization.k8s.io"
+                  resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+                - group: "authentication.k8s.io"
+                  resources: ["tokenreviews"]
+            - level: Request
+              verbs: ["create", "update", "patch", "delete", "deletecollection"]
+            - level: Metadata
+          {{- end }}
+        dest: '{{ default "/etc/kubernetes/audit/policy.yaml" .apiserver_audit_policy_file }}'
+        mode: "0600"
+      when: 'eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true"'
+    - name: Ensure API server encryption configuration exists on first control plane
+      shell: |
+        set -eu
+        enc_path='{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}'
+        install -d -m 0700 "$(dirname "$enc_path")"
+        if [ -s "$enc_path" ]; then
+          exit 0
+        fi
+        umask 0077
+        key_b64="$(head -c 32 /dev/urandom | base64 -w 0)"
+        tmp="${enc_path}.tmp.$$"
+        trap 'rm -f "$tmp"' EXIT
+        cat > "$tmp" <<EOF
+        apiVersion: apiserver.config.k8s.io/v1
+        kind: EncryptionConfiguration
+        resources:
+          - resources:
+              - secrets
+            providers:
+              - aescbc:
+                  keys:
+                    - name: key1
+                      secret: ${key_b64}
+              - identity: {}
+        EOF
+        chmod 0600 "$tmp"
+        mv -f "$tmp" "$enc_path"
+        printf 'created'
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
+      changed_when: 'eq .stdout "created"'
+    - name: Persist API server encryption configuration into encrypted store
+      fetch:
+        src: '{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}'
+        dest: '{{ default "./pki" .pki_dir }}/kubernetes/apiserver-encryption-config.key'
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
     - name: Render kubelet drop-in tuning configuration on control plane nodes
       copy:
         content: |
           apiVersion: kubelet.config.k8s.io/v1beta1
           kind: KubeletConfiguration
+          rotateCertificates: true
+          serverTLSBootstrap: {{ ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false" }}
           systemReserved:
             cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
             memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
@@ -977,6 +1192,10 @@
       shell: "if [ -f /etc/kubernetes/admin.conf ]; then printf 'true'; else printf 'false'; fi"
       when: 'eq .inventory_hostname .first_control_plane'
       register: first_cp_initialized
+    - name: Detect whether least-privilege kube-vip kubeconfig already exists
+      shell: "if [ -s /etc/kubernetes/kube-vip.conf ]; then printf 'true'; else printf 'false'; fi"
+      register: kube_vip_conf_ready
+      changed_when: "false"
     - name: Deploy kube-vip static pod manifest on first control plane node
       template:
         src: "templates/kube-vip.yaml.gtmpl"
@@ -1093,8 +1312,17 @@
         dest: "/etc/kubernetes/pki/front-proxy-ca.key"
         mode: "0600"
       when: '{{- if ne .inventory_hostname .first_control_plane -}}{{ if .secondary_cp_joined }}{{ ne .secondary_cp_joined.stdout "true" }}{{ else }}true{{ end }}{{- else -}}false{{- end -}}'
+    - name: Ensure API server encryption directory exists on joining control plane nodes
+      shell: 'enc_path="{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}"; install -d -m 0700 "$(dirname "$enc_path")"'
+      when: 'and (ne .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
+    - name: Copy API server encryption configuration to joining control plane nodes
+      copy:
+        src: '{{ default "./pki" .pki_dir }}/kubernetes/apiserver-encryption-config.key'
+        dest: '{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}'
+        mode: "0600"
+      when: 'and (ne .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
     - name: Join secondary control plane nodes before deploying kube-vip
-      shell: '{{ index .hostvars .first_control_plane "join_cmd" "stdout" }} --control-plane --cri-socket=unix:///var/run/containerd/containerd.sock'
+      shell: '{{ index .hostvars .first_control_plane "join_cmd" "stdout" }} --control-plane --patches /etc/kubernetes/patches --cri-socket=unix:///var/run/containerd/containerd.sock'
       when: '{{- if ne .inventory_hostname .first_control_plane -}}{{ if .secondary_cp_joined }}{{ ne .secondary_cp_joined.stdout "true" }}{{ else }}true{{ end }}{{- else -}}false{{- end -}}'
     - name: Ensure super-admin.conf and root kubeconfig exist on secondary control plane nodes
       shell: "test -f /etc/kubernetes/super-admin.conf || cp -p /etc/kubernetes/admin.conf /etc/kubernetes/super-admin.conf; mkdir -p $HOME/.kube && cp -f /etc/kubernetes/admin.conf $HOME/.kube/config && chmod 0600 $HOME/.kube/config"
@@ -1127,6 +1355,115 @@
         install -d -m 0700 -o "$uid" -g "$gid" "$uhome/.kube"
         install -m 0600 -o "$uid" -g "$gid" /etc/kubernetes/admin.conf "$uhome/.kube/config"
       when: 'and (ne (default "root" .ansible_user) "root") (ne (printf "%v" (default false .sync_login_user_kubeconfig)) "false")'
+
+- name: Play 4b - Converge Least-Privilege kube-vip Credentials
+  hosts: kube_control_plane
+  tasks:
+    - name: Render least-privilege kube-vip control-plane RBAC manifest
+      copy:
+        content: |
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: rtkk:kube-vip-cp
+            namespace: kube-system
+          rules:
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              verbs: ["get", "list", "watch", "create", "update", "patch"]
+            - apiGroups: [""]
+              resources: ["events"]
+              verbs: ["create", "patch"]
+            - apiGroups: ["events.k8s.io"]
+              resources: ["events"]
+              verbs: ["create", "patch"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: rtkk:kube-vip-cp
+            namespace: kube-system
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: rtkk:kube-vip-cp
+          subjects:
+            - kind: User
+              name: system:kube-vip
+              apiGroup: rbac.authorization.k8s.io
+        dest: "/etc/kubernetes/addons/kube-vip-rbac.yaml"
+        mode: "0644"
+      when: 'eq .inventory_hostname .first_control_plane'
+    - name: Apply least-privilege kube-vip control-plane RBAC manifest
+      shell: "mkdir -p /etc/kubernetes/addons && kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /etc/kubernetes/addons/kube-vip-rbac.yaml"
+      when: 'eq .inventory_hostname .first_control_plane'
+      retries: 12
+      delay: 5
+    - name: Generate least-privilege kube-vip kubeconfig on control plane nodes
+      shell: |
+        set -eu
+        if [ -s /etc/kubernetes/kube-vip.conf ]; then
+          exit 0
+        fi
+        umask 0077
+        tmpcfg="$(mktemp /tmp/.rtkk-kv-cfg.XXXXXX)"
+        tmpkc="/etc/kubernetes/kube-vip.conf.tmp.$$"
+        trap 'rm -f "$tmpcfg" "$tmpkc"' EXIT
+        cat > "$tmpcfg" <<'EOF'
+        apiVersion: kubeadm.k8s.io/v1beta4
+        kind: ClusterConfiguration
+        kubernetesVersion: {{ .kube_version }}
+        controlPlaneEndpoint: "kubernetes:{{ index (splitList ":" .control_plane_endpoint) 1 }}"
+        certificatesDir: /etc/kubernetes/pki
+        EOF
+        kubeadm kubeconfig user \
+          --client-name=system:kube-vip \
+          --validity-period='{{ durationHours (default (default "867240h" .cert_validity_hours_str) .cert_validity) }}' \
+          --config="$tmpcfg" > "$tmpkc"
+        chmod 0600 "$tmpkc"
+        mv -f "$tmpkc" /etc/kubernetes/kube-vip.conf
+        printf 'created'
+      changed_when: 'eq .stdout "created"'
+    - name: Confirm least-privilege kube-vip kubeconfig presence
+      shell: "if [ -s /etc/kubernetes/kube-vip.conf ]; then printf 'true'; else printf 'false'; fi"
+      register: kube_vip_conf_ready
+      changed_when: "false"
+    - name: Switch secondary control plane kube-vip manifests to least-privilege kubeconfig
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
+        dest: "/etc/kubernetes/manifests/kube-vip.yaml"
+        mode: "0600"
+      when: 'ne .inventory_hostname .first_control_plane'
+    - name: Wait for secondary control plane kube-vip healthz after credential switch
+      shell: |
+        set -eu
+        {{- $hcPort := int (default "2113" .kube_vip_health_check_port) }}
+        {{- if gt $hcPort 1024 }}
+        curl -fsS "http://127.0.0.1:{{ $hcPort }}/healthz" >/dev/null
+        {{- end }}
+        test "$(curl -kfsS "https://127.0.0.1:{{ index (splitList ":" .control_plane_endpoint) 1 }}/readyz")" = "ok"
+      when: 'ne .inventory_hostname .first_control_plane'
+      retries: 20
+      delay: 3
+      changed_when: "false"
+    - name: Switch first control plane kube-vip manifest to least-privilege kubeconfig
+      template:
+        src: "templates/kube-vip.yaml.gtmpl"
+        dest: "/etc/kubernetes/manifests/kube-vip.yaml"
+        mode: "0600"
+      when: 'eq .inventory_hostname .first_control_plane'
+    - name: Wait for cluster VIP and first control plane kube-vip healthz after credential switch
+      shell: |
+        set -eu
+        {{- $hcPort := int (default "2113" .kube_vip_health_check_port) }}
+        {{- if gt $hcPort 1024 }}
+        curl -fsS "http://127.0.0.1:{{ $hcPort }}/healthz" >/dev/null
+        {{- end }}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw=/readyz >/dev/null
+      when: 'eq .inventory_hostname .first_control_plane'
+      retries: 24
+      delay: 3
+      changed_when: "false"
 
 - name: Play 5 - Join Kubernetes Worker Nodes
   hosts: kube_node
@@ -1163,6 +1500,8 @@
         content: |
           apiVersion: kubelet.config.k8s.io/v1beta1
           kind: KubeletConfiguration
+          rotateCertificates: true
+          serverTLSBootstrap: {{ ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false" }}
           systemReserved:
             cpu: "{{ default "200m" .kubelet_system_reserved_cpu }}"
             memory: "{{ default "256Mi" .kubelet_system_reserved_memory }}"
@@ -1209,6 +1548,111 @@
       shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf taint nodes --all node-role.kubernetes.io/control-plane- || true"
       when: 'and (eq .inventory_hostname .first_control_plane) (eq (len .groups.kube_node) 0)'
       tags: ["cni", "addons"]
+    - name: Approve inventory-verified kubelet-serving CSRs and verify CA-signed kubelet TLS
+      shell: |
+        set -eu
+        node_lines="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers -o 'custom-columns=NAME:.metadata.name,IP:.status.addresses[?(@.type=="InternalIP")].address' 2>/dev/null || true)"
+        allowed_records=""
+        node_ips=""
+        {{- range $h := .groups.k8s_cluster }}
+        h_name='{{ $h }}'
+        h_ip='{{ default "" (index $.hostvars $h "ip") }}'
+        k8s_name="$h_name"
+        if [ -n "$h_ip" ]; then
+          found="$(printf '%s\n' "$node_lines" | awk -v ip="$h_ip" '{n=split($2,a,","); for(i=1;i<=n;i++) if(a[i]==ip){print $1; exit}}')"
+          if [ -n "$found" ]; then k8s_name="$found"; fi
+          node_ips="$node_ips $h_ip"
+        fi
+        allowed_records="${allowed_records}system:node:${k8s_name}|${k8s_name}|${h_name}|${h_ip}
+        "
+        {{- end }}
+        verify_kubelet_csr() {
+          _csr_name="$1"
+          _exp_node="$2"
+          _exp_host="$3"
+          _exp_ip="$4"
+          _req_b64="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get csr "$_csr_name" -o jsonpath='{.spec.request}' 2>/dev/null || true)"
+          [ -n "$_req_b64" ] || return 1
+          _csr_subj="$(printf '%s' "$_req_b64" | base64 -d 2>/dev/null | openssl req -noout -subject -nameopt RFC2253 2>/dev/null || true)"
+          case ",${_csr_subj#subject=}," in
+            *",CN=system:node:${_exp_node},"*) ;;
+            *)
+              echo "Refusing CSR ${_csr_name}: subject '${_csr_subj}' does not match CN=system:node:${_exp_node}" >&2
+              return 1
+              ;;
+          esac
+          _san_line="$(printf '%s' "$_req_b64" | base64 -d 2>/dev/null | openssl req -noout -text 2>/dev/null | awk '/X509v3 Subject Alternative Name:/{getline; print; exit}')"
+          if [ -z "$_san_line" ]; then
+            echo "Refusing CSR ${_csr_name}: missing X509v3 Subject Alternative Name" >&2
+            return 1
+          fi
+          _san_cnt=0
+          _old_ifs="$IFS"
+          set -f
+          IFS=','
+          for _raw_ent in $_san_line; do
+            IFS="$_old_ifs"
+            _ent="$(printf '%s' "$_raw_ent" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            if [ -z "$_ent" ]; then
+              IFS=','
+              continue
+            fi
+            _san_cnt=$((_san_cnt + 1))
+            case "$_ent" in
+              DNS:*)
+                _dns="${_ent#DNS:}"
+                if [ "$_dns" != "$_exp_node" ] && [ "$_dns" != "$_exp_host" ]; then
+                  set +f
+                  echo "Refusing CSR ${_csr_name}: unexpected DNS SAN '${_dns}' (expected '${_exp_node}' or '${_exp_host}')" >&2
+                  return 1
+                fi
+                ;;
+              "IP Address:"*)
+                _ip="${_ent#IP Address:}"
+                if [ -z "$_exp_ip" ] || [ "$_ip" != "$_exp_ip" ]; then
+                  set +f
+                  echo "Refusing CSR ${_csr_name}: unexpected IP SAN '${_ip}' (expected '${_exp_ip}')" >&2
+                  return 1
+                fi
+                ;;
+              *)
+                set +f
+                echo "Refusing CSR ${_csr_name}: unsupported SAN entry '${_ent}'" >&2
+                return 1
+                ;;
+            esac
+            IFS=','
+          done
+          IFS="$_old_ifs"
+          set +f
+          [ "$_san_cnt" -ge 1 ]
+        }
+        pending="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get csr -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.signerName}{"|"}{.spec.username}{"|"}{range .status.conditions[*]}{.type}{","}{end}{"\n"}{end}' 2>/dev/null || true)"
+        printf '%s\n' "$pending" | while IFS='|' read -r csr_name signer uname conds; do
+          [ -n "$csr_name" ] || continue
+          [ "$signer" = "kubernetes.io/kubelet-serving" ] || continue
+          [ -z "$conds" ] || continue
+          rec="$(printf '%s' "$allowed_records" | awk -F'|' -v u="$uname" '$1 == u {print; exit}')"
+          if [ -n "$rec" ]; then
+            exp_node="$(printf '%s' "$rec" | cut -d'|' -f2)"
+            exp_host="$(printf '%s' "$rec" | cut -d'|' -f3)"
+            exp_ip="$(printf '%s' "$rec" | cut -d'|' -f4)"
+            if verify_kubelet_csr "$csr_name" "$exp_node" "$exp_host" "$exp_ip"; then
+              kubectl --kubeconfig=/etc/kubernetes/admin.conf certificate approve "$csr_name"
+            fi
+          fi
+        done
+        for ip in $node_ips; do
+          [ -n "$ip" ] || continue
+          if ! openssl s_client -connect "${ip}:10250" -CAfile /etc/kubernetes/pki/ca.crt -verify_return_error </dev/null >/dev/null 2>&1; then
+            echo "kubelet serving TLS not yet CA-verified on ${ip}:10250" >&2
+            exit 1
+          fi
+        done
+      when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default true .kubelet_server_tls_bootstrap)) "false")'
+      retries: 24
+      delay: 5
+      tags: ["cni", "addons", "metrics-server"]
 
 - name: Play 6 - Deploy Pluggable CNI and Cluster Addons
   hosts: kube_control_plane
@@ -1244,7 +1688,7 @@
         {{- $autoRep := ternary 3 $clusterLen (ge $clusterLen 3) -}}
         {{- $targetRep := ternary $cfgRep $autoRep (gt $cfgRep 0) -}}
         {{- $excludeCp := and (eq (printf "%v" (default false .coredns_exclude_control_plane)) "true") (ge (len .groups.kube_node) $targetRep) -}}
-        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]{{- if $excludeCp }},"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}{{- end }}}}}'
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system patch deployment coredns --type=strategic -p '{"spec":{"replicas":{{ $targetRep }},"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"DoNotSchedule","labelSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}],"affinity":{"podAntiAffinity":null{{- if $excludeCp }},"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}{{- end }} }}}}}'
       when: 'and (eq .inventory_hostname .first_control_plane) (gt (len .groups.k8s_cluster) 1)'
       tags: ["cni", "addons", "coredns"]
     - name: Render CoreDNS PodDisruptionBudget manifest
@@ -1391,6 +1835,15 @@
       fetch:
         src: "/etc/kubernetes/admin.conf"
         dest: "./rtkk_bak/nodes/{{ .ip }}/kubeconfig/admin.conf"
+    - name: Backup least-privilege kube-vip kubeconfig
+      fetch:
+        src: "/etc/kubernetes/kube-vip.conf"
+        dest: "./rtkk_bak/nodes/{{ .ip }}/kubeconfig/kube-vip.conf"
+    - name: Backup API server encryption configuration
+      fetch:
+        src: '{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}'
+        dest: "./rtkk_bak/global_pki/kubernetes/apiserver-encryption-config.yaml"
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
     - name: Backup kube-vip static pod manifest
       fetch:
         src: "/etc/kubernetes/manifests/kube-vip.yaml"
@@ -1463,7 +1916,78 @@
         {{- if $metrics }}
         check_pods "k8s-app=metrics-server" "metrics-server"
         {{- end }}
+        if [ -f /etc/kubernetes/patches/kube-apiserver0+strategic.yaml ]; then
+          for comp in kube-apiserver kube-controller-manager kube-scheduler; do
+            cp_out="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -l "component=${comp}" -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].resources.requests.memory}{"\n"}{end}')"
+            if [ -z "$cp_out" ]; then
+              echo "missing control-plane pods for $comp" >&2
+              exit 1
+            fi
+            printf '%s\n' "$cp_out" | while IFS='|' read -r cname creq; do
+              [ -n "$cname" ] || continue
+              if [ -z "$creq" ]; then
+                echo "$comp pod $cname missing resources.requests.memory" >&2
+                exit 1
+              fi
+            done
+          done
+        fi
       when: 'eq .inventory_hostname .first_control_plane'
+      retries: 12
+      delay: 5
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify kube-vip baseline security and least-privilege kubeconfig
+      shell: |
+        set -eu
+        kv_meta="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.priorityClassName}{"|"}{.spec.securityContext.seccompProfile.type}{"|"}{.spec.volumes[0].hostPath.path}{"\n"}{end}' | grep '^kube-vip-' || true)"
+        if [ -z "$kv_meta" ]; then
+          echo "missing kube-vip static pods" >&2
+          exit 1
+        fi
+        printf '%s\n' "$kv_meta" | while IFS='|' read -r kname kprio ksec kpath; do
+          [ -n "$kname" ] || continue
+          if [ "$kprio" != "system-node-critical" ] || [ "$ksec" != "RuntimeDefault" ] || [ "$kpath" != "/etc/kubernetes/kube-vip.conf" ]; then
+            echo "kube-vip pod $kname baseline mismatch: priority=$kprio seccomp=$ksec kubeconfig=$kpath" >&2
+            exit 1
+          fi
+        done
+      when: 'eq .inventory_hostname .first_control_plane'
+      retries: 6
+      delay: 5
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify unified Pod CIDR allocation without conflicting sources
+      shell: |
+        set -eu
+        node_count="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes --no-headers | sed '/^$/d' | wc -l | tr -d ' ')"
+        cn_out="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumnodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .spec.ipam.podCIDRs[*]}{.}{","}{end}{"\n"}{end}')"
+        if [ -z "$cn_out" ]; then
+          echo "missing CiliumNode objects" >&2
+          exit 1
+        fi
+        cn_count="$(printf '%s\n' "$cn_out" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$cn_count" -lt "$node_count" ]; then
+          echo "CiliumNode count ($cn_count) < Node count ($node_count); waiting for Cilium agent registration" >&2
+          exit 1
+        fi
+        printf '%s\n' "$cn_out" | while IFS='|' read -r cname cidrs; do
+          [ -n "$cname" ] || continue
+          if [ -z "$cidrs" ]; then
+            echo "CiliumNode $cname has empty spec.ipam.podCIDRs" >&2
+            exit 1
+          fi
+        done
+        if grep -Fq -- "--allocate-node-cidrs=false" /etc/kubernetes/manifests/kube-controller-manager.yaml 2>/dev/null; then
+          dup="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.podCIDR}{"\n"}{end}' | awk -F'|' '$2 != "" {print}')"
+          if [ -n "$dup" ]; then
+            echo "conflicting Node.spec.podCIDR populated under --allocate-node-cidrs=false: $dup" >&2
+            exit 1
+          fi
+        fi
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (default "cilium" .cni_plugin) "cilium")'
+      retries: 18
+      delay: 5
       changed_when: "false"
       tags: ["verify"]
     - name: Verify metrics-server replicas are spread across distinct nodes
@@ -1506,10 +2030,20 @@
         set -eu
         pools="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliumloadbalancerippools --no-headers 2>/dev/null | sed '/^$/d' | wc -l)"
         policies="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliuml2announcementpolicies --no-headers 2>/dev/null | sed '/^$/d' | wc -l)"
+        {{- if and (not (empty .cilium_l2_pool_start)) (not (empty .cilium_l2_pool_stop)) }}
         if [ "$pools" -lt 1 ] || [ "$policies" -lt 1 ]; then
           echo "Cilium L2 incomplete: pools=$pools policies=$policies" >&2
           exit 1
         fi
+        {{- else }}
+        if [ "$pools" -eq 0 ] && [ "$policies" -eq 0 ]; then
+          exit 0
+        fi
+        if [ "$pools" -lt 1 ] || [ "$policies" -lt 1 ]; then
+          echo "Cilium L2 incomplete: pools=$pools policies=$policies" >&2
+          exit 1
+        fi
+        {{- end }}
         {{- if gt (len .groups.kube_node) 0 }}
         sel="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf get ciliuml2announcementpolicies -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .spec.nodeSelector.matchExpressions[*]}{.key}={.operator};{" "}{end}{"\n"}{end}')"
         if ! printf '%s\n' "$sel" | grep -Fq "node-role.kubernetes.io/control-plane=DoesNotExist"; then
@@ -1518,6 +2052,8 @@
         fi
         {{- end }}
       when: '{{- $l2 := and (eq (default "cilium" .cni_plugin) "cilium") (ne (printf "%v" (default false .cilium_l2_announcements)) "false") -}}{{- $hasCfg := or (and (not (empty .cilium_l2_pool_start)) (not (empty .cilium_l2_pool_stop))) (not (empty .cluster_manifests)) (not (empty .custom_manifests)) -}}{{ and (eq .inventory_hostname .first_control_plane) $l2 $hasCfg }}'
+      retries: 6
+      delay: 5
       changed_when: "false"
       tags: ["verify"]
     - name: Report cluster Warning events after deployment
@@ -1527,10 +2063,169 @@
       when: 'eq .inventory_hostname .first_control_plane'
       changed_when: "false"
       tags: ["verify"]
-    - name: Verify metrics API responds to kubectl top nodes
-      shell: "kubectl --kubeconfig=/etc/kubernetes/admin.conf top nodes"
+    - name: Verify metrics API responds to kubectl top nodes and pods without insecure kubelet TLS
+      shell: |
+        set -eu
+        {{- if ne (printf "%v" (default false .metrics_server_kubelet_insecure_tls)) "true" }}
+        ms_args="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}')"
+        if printf '%s' "$ms_args" | grep -Fq -- "--kubelet-insecure-tls"; then
+          echo "metrics-server must not enable --kubelet-insecure-tls: $ms_args" >&2
+          exit 1
+        fi
+        {{- end }}
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf top nodes
+        kubectl --kubeconfig=/etc/kubernetes/admin.conf top pods -A
       when: 'and (eq .inventory_hostname .first_control_plane) (ne (printf "%v" (default false (index . "addons" "metrics_server"))) "false")'
       retries: 12
       delay: 5
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify private registry CA trust, hosts.toml permissions, and zero skip_verify
+      shell: |
+        set -eu
+        reg_host='{{ index (splitList "/" (trimPrefix "http://" (trimPrefix "https://" .registry.url))) 0 }}'
+        if [ ! -s /usr/local/share/ca-certificates/harbor-root-ca.crt ]; then
+          echo "missing installed OS registry CA: /usr/local/share/ca-certificates/harbor-root-ca.crt" >&2
+          exit 1
+        fi
+        skip_hits="$(grep -rn 'skip_verify' /etc/containerd/certs.d/ 2>/dev/null || true)"
+        if [ -n "$skip_hits" ]; then
+          echo "unexpected skip_verify entries remain under /etc/containerd/certs.d/:" >&2
+          printf '%s\n' "$skip_hits" >&2
+          exit 1
+        fi
+        for f in /etc/containerd/certs.d/*/hosts.toml; do
+          [ -f "$f" ] || continue
+          if grep -Fq 'authorization' "$f"; then
+            mode="$(stat -c '%a' "$f")"
+            if [ "$mode" != "600" ]; then
+              echo "hosts.toml with authorization must be 0600, got ${mode}: $f" >&2
+              exit 1
+            fi
+          fi
+        done
+        health_out="$(mktemp /tmp/.rtkk-reg-health.XXXXXX)"
+        trap 'rm -f "$health_out"' EXIT
+        hcode="$(curl -sS --connect-timeout 5 --max-time 10 -o "$health_out" -w '%{http_code}' "https://${reg_host}/api/v2.0/health")"
+        if [ "$hcode" = "200" ]; then
+          if ! grep -Fq "healthy" "$health_out"; then
+            echo "Harbor health endpoint did not report healthy: $(cat "$health_out")" >&2
+            exit 1
+          fi
+        elif [ "$hcode" = "404" ]; then
+          v2_code="$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "https://${reg_host}/v2/")"
+          if [ "$v2_code" != "200" ] && [ "$v2_code" != "401" ]; then
+            echo "registry HTTPS /v2/ returned unexpected HTTP ${v2_code}" >&2
+            exit 1
+          fi
+        else
+          echo "registry HTTPS health probe returned HTTP ${hcode}" >&2
+          exit 1
+        fi
+      when: '{{- $hasCa := or (not (empty (default "" (index . "registry" "ca_cert_pem")))) (not (empty (default "" (index . "registry" "ca_cert_file")))) -}}{{- $scheme := default "auto" (index . "registry" "scheme") -}}{{ and (eq .inventory_hostname .first_control_plane) $hasCa (ne $scheme "http") }}'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify API server audit log file is actively populated
+      shell: |
+        set -eu
+        audit_log='{{ default "/var/log/kubernetes/audit/audit.log" .apiserver_audit_log_path }}'
+        if [ ! -s "$audit_log" ]; then
+          echo "API server audit log missing or empty: $audit_log" >&2
+          exit 1
+        fi
+      when: 'and (eq .inventory_hostname .first_control_plane) (eq (printf "%v" (default false .apiserver_audit_log_enabled)) "true")'
+      retries: 6
+      delay: 3
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify API server Secret encryption at rest
+      shell: |
+        set -eu
+        enc_path='{{ default "/etc/kubernetes/enc/encryption.yaml" .apiserver_encryption_config_path }}'
+        if ! grep -Fq -- "--encryption-provider-config=${enc_path}" /etc/kubernetes/manifests/kube-apiserver.yaml; then
+          echo "kube-apiserver manifest missing --encryption-provider-config=${enc_path}" >&2
+          exit 1
+        fi
+        mode="$(stat -c '%a' "$enc_path")"
+        if [ "$mode" != "600" ]; then
+          echo "encryption config must have mode 0600, got ${mode}: ${enc_path}" >&2
+          exit 1
+        fi
+        if [ -x /usr/local/bin/etcdctl ]; then
+          sec="rtkk-enc-verify-$$"
+          trap 'kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system delete secret "$sec" --ignore-not-found=true >/dev/null 2>&1 || true' EXIT
+          kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system create secret generic "$sec" --from-literal=probe=ok >/dev/null
+          prefix="$(/usr/local/bin/etcdctl --endpoints={{ .etcd_endpoints_str }} --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/apiserver-etcd-client.pem --key=/etc/ssl/etcd/ssl/apiserver-etcd-client-key.pem get "/registry/secrets/kube-system/${sec}" --print-value-only | head -c 32 | tr -cd '[:print:]')"
+          expected_prefix='{{ if empty (default "" .apiserver_encryption_config_path) }}k8s:enc:aescbc:v1:{{ else }}k8s:enc:{{ end }}'
+          case "$prefix" in
+            "${expected_prefix}"*) ;;
+            *)
+              echo "newly created Secret is not encrypted with ${expected_prefix} in etcd (got prefix '${prefix}')" >&2
+              exit 1
+              ;;
+          esac
+        fi
+      when: 'and (eq .inventory_hostname .first_control_plane) (or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path))))'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify kube-controller-manager steady-state watch cache consistency
+      shell: |
+        set -eu
+        pods="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system get pods -l component=kube-controller-manager -o name 2>/dev/null || true)"
+        for p in $pods; do
+          [ -n "$p" ] || continue
+          cnt="$(kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system logs --since=30s "$p" 2>&1 | grep -Ec 'read version:.*is not as new as written version:' || true)"
+          if [ "${cnt:-0}" -gt 5 ]; then
+            echo "$p logged ${cnt} watch-cache read-version errors in the last 30s:" >&2
+            kubectl --kubeconfig=/etc/kubernetes/admin.conf -n kube-system logs --since=30s "$p" 2>&1 | grep -E 'read version:.*is not as new as written version:' | tail -n 10 >&2
+            exit 1
+          fi
+        done
+      when: 'eq .inventory_hostname .first_control_plane'
+      retries: 6
+      delay: 10
+      changed_when: "false"
+      tags: ["verify"]
+
+- name: Play 10b - Verify Etcd Snapshot and Encryption at Rest
+  hosts: etcd
+  tasks:
+    - name: Trigger initial Etcd snapshot and verify integrity
+      shell: |
+        set -eu
+        dir="{{ default "/var/backups/etcd" .etcd_snapshot_dir }}"
+        systemctl start rtkk-etcd-snapshot.service
+        latest="$(ls -1t "$dir"/etcd-*.db 2>/dev/null | head -n 1 || true)"
+        if [ -z "$latest" ] || [ ! -s "$latest" ]; then
+          echo "initial etcd snapshot not found or empty under $dir" >&2
+          exit 1
+        fi
+        mode="$(stat -c '%a' "$latest")"
+        if [ "$mode" != "600" ]; then
+          echo "etcd snapshot must have mode 0600, got ${mode}: $latest" >&2
+          exit 1
+        fi
+        if [ -x /usr/local/bin/etcdutl ]; then
+          /usr/local/bin/etcdutl snapshot status "$latest" --write-out=table
+        else
+          /usr/local/bin/etcdctl snapshot status "$latest" --write-out=table
+        fi
+      when: 'ne (printf "%v" (default true .etcd_snapshot_enabled)) "false"'
+      changed_when: "false"
+      tags: ["verify"]
+    - name: Verify encrypted Secret prefix on dedicated Etcd node
+      shell: |
+        set -eu
+        prefix="$(/usr/local/bin/etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/ssl/etcd/ssl/ca.pem --cert=/etc/ssl/etcd/ssl/etcd.pem --key=/etc/ssl/etcd/ssl/etcd-key.pem get --prefix /registry/secrets/kube-system/ --limit=1 --print-value-only | head -c 32 | tr -cd '[:print:]')"
+        expected_prefix='{{ if empty (default "" .apiserver_encryption_config_path) }}k8s:enc:aescbc:v1:{{ else }}k8s:enc:{{ end }}'
+        case "$prefix" in
+          "${expected_prefix}"*) ;;
+          *)
+            echo "kube-system Secret in etcd lacks expected encryption prefix ${expected_prefix} (got '${prefix}')" >&2
+            exit 1
+            ;;
+        esac
+      run_once: true
+      when: 'or (eq (printf "%v" (default false .apiserver_encryption_enabled)) "true") (not (empty (default "" .apiserver_encryption_config_path)))'
       changed_when: "false"
       tags: ["verify"]

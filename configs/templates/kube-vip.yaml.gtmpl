@@ -1,9 +1,14 @@
+{{- $hcPort := int (default "2113" .kube_vip_health_check_port) -}}
 apiVersion: v1
 kind: Pod
 metadata:
   name: kube-vip
   namespace: kube-system
 spec:
+  priorityClassName: system-node-critical
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - args:
         - manager
@@ -12,10 +17,12 @@ spec:
           value: "true"
         - name: port
           value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
+        - name: vip_nodename
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: vip_interface
           value: "{{- $cfg := default "" .vip_interface -}}{{- if and (not (empty $cfg)) (ne $cfg "auto") -}}{{ $cfg }}{{- else if .detected_vip_interface -}}{{ .detected_vip_interface.stdout }}{{- end -}}"
-        - name: vip_cidr
-          value: "32"
         - name: vip_subnet
           value: "32"
         - name: cp_enable
@@ -40,9 +47,25 @@ spec:
           value: '{{ index (splitList ":" .control_plane_endpoint) 1 }}'
         - name: address
           value: '{{ index (splitList ":" .control_plane_endpoint) 0 }}'
+        {{- if gt $hcPort 1024 }}
+        - name: health_check_port
+          value: "{{ $hcPort }}"
+        {{- end }}
       image: "{{ .registry.url }}/kube-vip:{{ .kube_vip_version }}"
       imagePullPolicy: IfNotPresent
       name: kube-vip
+      {{- if gt $hcPort 1024 }}
+      livenessProbe:
+        httpGet:
+          host: 127.0.0.1
+          path: /healthz
+          port: {{ $hcPort }}
+          scheme: HTTP
+        initialDelaySeconds: 15
+        periodSeconds: 15
+        timeoutSeconds: 5
+        failureThreshold: 5
+      {{- end }}
       resources:
         requests:
           cpu: 20m
@@ -54,6 +77,8 @@ spec:
           add:
             - NET_ADMIN
             - NET_RAW
+          drop:
+            - ALL
       volumeMounts:
         - mountPath: /etc/kubernetes/admin.conf
           name: kubeconfig
@@ -63,6 +88,8 @@ spec:
       ip: 127.0.0.1
   hostNetwork: true
   volumes:
+    # Bootstrap on kubeadm >= 1.29 requires super-admin.conf before cluster RBAC exists;
+    # post-bootstrap convergence switches to least-privilege /etc/kubernetes/kube-vip.conf.
     - hostPath:
-        path: /etc/kubernetes/super-admin.conf
+        path: '{{- if .kube_vip_kubeconfig_path -}}{{ .kube_vip_kubeconfig_path }}{{- else if .kube_vip_conf_ready -}}{{- if eq .kube_vip_conf_ready.stdout "true" -}}/etc/kubernetes/kube-vip.conf{{- else -}}/etc/kubernetes/super-admin.conf{{- end -}}{{- else -}}/etc/kubernetes/super-admin.conf{{- end -}}'
       name: kubeconfig

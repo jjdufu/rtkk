@@ -252,13 +252,8 @@ pub async fn put_registry_ca(
             .to_owned()
     };
 
-    let trimmed = pem.trim();
-    if !trimmed.contains("BEGIN CERTIFICATE") {
-        return Err(ApiError::invalid_argument(
-            "Payload does not appear to be a valid X.509 PEM certificate",
-        ));
-    }
-    let normalized = format!("{trimmed}\n");
+    let normalized =
+        crate::cert::validate_ca_cert_bundle_pem(&pem).map_err(ApiError::invalid_argument)?;
     state
         .store()
         .upsert_secret(&cid, "registry_ca_crt", normalized.as_bytes().to_vec())

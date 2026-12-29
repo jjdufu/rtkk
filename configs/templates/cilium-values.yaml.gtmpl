@@ -1,5 +1,6 @@
 {{- $envoyEnabled := and (ne .cilium_envoy_enabled false) (ne .cilium_envoy_enabled "false") -}}
 {{- $envoyAccessLog := eq (printf "%v" (default false .cilium_envoy_access_log_enabled)) "true" -}}
+{{- $hubbleEnabled := and (ne .cilium_hubble_enabled false) (ne .cilium_hubble_enabled "false") -}}
 {{- $multiNode := gt (len .groups.k8s_cluster) 1 -}}
 image:
   override: "{{ .registry.url }}/cilium:{{ .cilium_version }}"
@@ -30,6 +31,8 @@ operator:
     enabled: true
     maxUnavailable: 1
   {{- end }}
+
+l7Proxy: {{ $envoyEnabled }}
 
 envoy:
   enabled: {{ $envoyEnabled }}
@@ -114,7 +117,8 @@ devices:
 {{- end }}
 
 hubble:
-  enabled: true
+  enabled: {{ $hubbleEnabled }}
+{{- if $hubbleEnabled }}
   relay:
     enabled: false
   ui:
@@ -136,4 +140,5 @@ tls:
     auto:
       enabled: true
       method: "helm"
+{{- end }}
 {{- end }}

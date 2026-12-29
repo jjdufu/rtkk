@@ -169,6 +169,7 @@ spec:
         openebs.io/version: "{{ .openebs_version }}"
     spec:
       serviceAccountName: openebs-maya-operator
+      priorityClassName: system-cluster-critical
       containers:
         - name: openebs-provisioner-hostpath
           imagePullPolicy: IfNotPresent

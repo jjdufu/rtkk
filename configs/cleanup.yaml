@@ -424,6 +424,10 @@
         rm -f /etc/systemd/system/kubelet.service /etc/systemd/system/etcd.service /etc/systemd/system/rtkk-etcd-snapshot.service /etc/systemd/system/rtkk-etcd-snapshot.timer 2>/dev/null || true
         rm -rf /etc/systemd/system/kubelet.service.d 2>/dev/null || true
         rm -f /usr/local/bin/etcd* /usr/bin/kubeadm /usr/bin/kubelet /usr/bin/kubectl /usr/bin/helm 2>/dev/null || true
+        if [ -f /usr/local/share/ca-certificates/harbor-root-ca.crt ]; then
+          rm -f /usr/local/share/ca-certificates/harbor-root-ca.crt 2>/dev/null || true
+          update-ca-certificates --fresh >/dev/null 2>&1 || update-ca-certificates >/dev/null 2>&1 || true
+        fi
         rm -rf /etc/kubernetes /etc/etcd /etc/ssl/etcd /var/lib/etcd /var/lib/kubelet /var/lib/cni /var/lib/cilium /etc/cni /opt/cni /run/cilium /var/run/cilium /run/node-cache /var/run/node-cache /etc/apiserver /var/log/pods /var/log/containers 2>/dev/null || true
 
         rm -rf /root/.kube 2>/dev/null || true
@@ -458,6 +462,18 @@
 
         if [ "$wipe_backups" = "true" ] && [ -n "$etcd_snap_dir" ]; then
           safe_rm_dir "$etcd_snap_dir" || true
+        elif [ -n "$etcd_snap_dir" ] && [ -d "$etcd_snap_dir" ]; then
+          found_snap=""
+          for f in "$etcd_snap_dir"/*.db "$etcd_snap_dir"/*.db.tmp; do
+            if [ -f "$f" ]; then found_snap="1"; break; fi
+          done
+          if [ -n "$found_snap" ]; then
+            arch_dir="$etcd_snap_dir/archived-$(date +%Y%m%d-%H%M%S)"
+            install -d -m 0700 "$arch_dir" 2>/dev/null || true
+            for f in "$etcd_snap_dir"/*.db "$etcd_snap_dir"/*.db.tmp; do
+              if [ -f "$f" ]; then mv -f -- "$f" "$arch_dir/" 2>/dev/null || true; fi
+            done
+          fi
         fi
         if [ "$wipe_storage_data" = "true" ]; then
           if [ -n "$openebs_dir" ]; then
@@ -721,6 +737,18 @@
 
             if [ "$wipe_backups" = "true" ] && [ -n "$etcd_snap_dir" ]; then
               safe_rm_dir "$etcd_snap_dir" || true
+            elif [ -n "$etcd_snap_dir" ] && [ -d "$etcd_snap_dir" ]; then
+              found_snap=""
+              for f in "$etcd_snap_dir"/*.db "$etcd_snap_dir"/*.db.tmp; do
+                if [ -f "$f" ]; then found_snap="1"; break; fi
+              done
+              if [ -n "$found_snap" ]; then
+                arch_dir="$etcd_snap_dir/archived-$(date +%Y%m%d-%H%M%S)"
+                install -d -m 0700 "$arch_dir" 2>/dev/null || true
+                for f in "$etcd_snap_dir"/*.db "$etcd_snap_dir"/*.db.tmp; do
+                  if [ -f "$f" ]; then mv -f -- "$f" "$arch_dir/" 2>/dev/null || true; fi
+                done
+              fi
             fi
 
             systemctl daemon-reload >/dev/null 2>&1 || true

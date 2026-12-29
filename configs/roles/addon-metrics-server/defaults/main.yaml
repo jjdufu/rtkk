@@ -1,1 +1,1 @@
-metrics_server_kubelet_insecure_tls: true
+metrics_server_kubelet_insecure_tls: false
