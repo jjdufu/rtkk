@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.4.0](https://github.com/jjdufu/rtkk/compare/v1.3.0...v1.4.0) (2026-12-29)
+
+
+### Features
+
+* **configs:** harden Cilium Gateway API/Envoy concurrency, Envoy memory limit, and kernel sysctl baseline ([fa7ed87](https://github.com/jjdufu/rtkk/commit/fa7ed87019749906c5ad4ff5cf51f6409dd5cec5))
+* **security:** harden kube-vip RBAC, apiserver audit/encryption, registry CA trust, and Play 10 checks ([67e82ca](https://github.com/jjdufu/rtkk/commit/67e82cab8755ad5a430fc41b2f2196ab5ad3831f))
+* **web:** consolidate JobLogViewer tabs/transfers and extract ClusterConfigAdvanced ([985f9c6](https://github.com/jjdufu/rtkk/commit/985f9c63dae8a7e08d7bd485ab5dbf43c6a21ed9))
+
+
+### Bug Fixes
+
+* **configs:** harden K8s addon templates, fix cluster_manifests gating, and add Play 10 checks ([70b0572](https://github.com/jjdufu/rtkk/commit/70b05726f95650b420ecf79493cbd7b4c77e60f9))
+* **configs:** remove tlsroutes CRD hard-check, fix gateway_api_enabled=false ALPN leak, filter InternalIP, and align bpf.lbAlgorithmAnnotation ([f074343](https://github.com/jjdufu/rtkk/commit/f07434327580e897d1a31edde90994e9673c9e6b))
+* **e2e:** use valid self-signed X.509 CA PEM in registry CA E2E test ([3cca614](https://github.com/jjdufu/rtkk/commit/3cca6147812263ac9e6ce5e4100d236075eba1b3))
+
 ## [1.3.0](https://github.com/jjdufu/rtkk/compare/v1.2.0...v1.3.0) (2026-12-16)
 
 
